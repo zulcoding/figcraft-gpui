@@ -258,7 +258,7 @@ impl Document {
         let old_index = {
             let siblings = match old_parent {
                 None => &self.nodes,
-                Some(p) => &self.find(p).map(|n| &n.children).unwrap_or(&EMPTY),
+                Some(p) => self.find(p).map(|n| &n.children).unwrap_or(&EMPTY),
             };
             siblings.iter().position(|n| n.id == id)
         };
