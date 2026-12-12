@@ -166,11 +166,39 @@ impl Document {
 
     /// Topmost node at a document-space point, or `None`.
     /// Later siblings are on top; children are on top of their frame.
+    /// Hit-testing respects frame clipping: a child spilling outside an
+    /// ancestor frame is not hit on its clipped (invisible) part.
     pub fn hit_test(&self, px: f32, py: f32) -> Option<u64> {
-        fn walk(nodes: &[Node], px: f32, py: f32) -> Option<u64> {
+        fn in_clip(clip: Option<(f32, f32, f32, f32)>, px: f32, py: f32) -> bool {
+            match clip {
+                None => true,
+                Some((x, y, w, h)) => px >= x && px <= x + w && py >= y && py <= y + h,
+            }
+        }
+        fn walk(
+            nodes: &[Node],
+            px: f32,
+            py: f32,
+            clip: Option<(f32, f32, f32, f32)>,
+        ) -> Option<u64> {
+            if !in_clip(clip, px, py) {
+                return None;
+            }
             for n in nodes.iter().rev() {
-                if let Some(hit) = walk(&n.children, px, py) {
-                    return Some(hit);
+                let child_clip = if n.kind == NodeKind::Frame {
+                    crate::combine_clip(clip, (n.x, n.y, n.w, n.h))
+                } else {
+                    clip
+                };
+                // combine_clip returns None both for "unclipped" input
+                // handling and for empty intersection; a frame always
+                // produces Some unless the intersection is empty, in
+                // which case children are fully clipped out.
+                let children_visible = n.kind != NodeKind::Frame || child_clip.is_some();
+                if children_visible {
+                    if let Some(hit) = walk(&n.children, px, py, child_clip) {
+                        return Some(hit);
+                    }
                 }
                 if n.contains(px, py) {
                     return Some(n.id);
@@ -178,7 +206,7 @@ impl Document {
             }
             None
         }
-        walk(&self.nodes, px, py)
+        walk(&self.nodes, px, py, None)
     }
 
     /// Parent id of a node, or `None` for top-level nodes / unknown ids.
@@ -292,6 +320,28 @@ mod tests {
         let child = doc.create_child(frame, NodeKind::Rectangle, 10.0, 10.0, 50.0, 50.0).unwrap();
         assert_eq!(doc.hit_test(20.0, 20.0), Some(child));
         assert_eq!(doc.hit_test(200.0, 200.0), Some(frame));
+    }
+
+    #[test]
+    fn hit_test_respects_frame_clipping() {
+        let mut doc = Document::new();
+        let frame = doc.create(NodeKind::Frame, 0.0, 0.0, 400.0, 300.0);
+        // Child spills past the frame's right/bottom edges.
+        let child = doc
+            .create_child(frame, NodeKind::Rectangle, 350.0, 250.0, 200.0, 200.0)
+            .unwrap();
+        // Inside frame, over child: hit.
+        assert_eq!(doc.hit_test(375.0, 275.0), Some(child));
+        // Outside frame, over the clipped spill: no hit (not child, not frame).
+        assert_eq!(doc.hit_test(450.0, 275.0), None);
+        assert_eq!(doc.hit_test(375.0, 350.0), None);
+        // Nested frame: inner child clipped by both frames.
+        let inner = doc.create_child(frame, NodeKind::Frame, 300.0, 200.0, 200.0, 200.0).unwrap();
+        let inner_child = doc
+            .create_child(inner, NodeKind::Rectangle, 350.0, 250.0, 200.0, 200.0)
+            .unwrap();
+        assert_eq!(doc.hit_test(390.0, 290.0), Some(inner_child));
+        assert_eq!(doc.hit_test(450.0, 290.0), None);
     }
 
     #[test]

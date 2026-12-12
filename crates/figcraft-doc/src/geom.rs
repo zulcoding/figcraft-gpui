@@ -114,6 +114,18 @@ mod tests {
     }
 
     #[test]
+    fn degenerate_create_drag_is_below_commit_threshold() {
+        // 0x0 drag (click without moving, or clamped release at start):
+        // app commits only when w >= 4.0 && h >= 4.0, so this commits
+        // nothing; drag state is replaced with None unconditionally.
+        let (x, y, w, h) = normalize_rect((100.0, 100.0), (100.0, 100.0));
+        assert_eq!((x, y, w, h), (100.0, 100.0, 0.0, 0.0));
+        assert!(!(w >= 4.0 && h >= 4.0));
+        let (_, _, w, h) = normalize_rect((100.0, 100.0), (102.0, 200.0));
+        assert!(!(w >= 4.0 && h >= 4.0));
+    }
+
+    #[test]
     fn combine_clip_nested_frames() {
         let outer = (0.0, 0.0, 400.0, 300.0);
         let inner = (300.0, 200.0, 400.0, 300.0);
