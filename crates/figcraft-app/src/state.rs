@@ -121,6 +121,8 @@ pub(crate) struct CraftApp {
     pub(crate) doc: Document,
     pub(crate) history: History,
     pub(crate) selection: Vec<u64>,
+    /// Internal copy/paste clipboard (not the OS clipboard).
+    pub(crate) clipboard: Clipboard,
     pub(crate) tool: Tool,
     pub(crate) pan: (f32, f32),
     pub(crate) zoom: f32,
@@ -149,6 +151,7 @@ impl CraftApp {
             doc,
             history: History::new(),
             selection: Vec::new(),
+            clipboard: Clipboard::default(),
             tool: Tool::Select,
             pan: (40.0, 20.0),
             zoom: 1.0,
@@ -218,6 +221,163 @@ impl CraftApp {
             self.doc.remove(id);
         }
         self.status = format!("Deleted {count} node(s)");
+        cx.notify();
+    }
+
+    // -- duplicate / copy / paste / z-order / reparent ---------------------
+    // Each mutating op snapshots once, so it is a single undo step;
+    // no-op ops record no history entry.
+    pub(crate) fn duplicate_selection(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.doc.clone();
+        let new_ids = self.doc.duplicate(&self.selection);
+        if new_ids.is_empty() {
+            self.status = "Nothing to duplicate".to_string();
+        } else {
+            self.history.push_snapshot(snapshot);
+            self.status = format!("Duplicated {} node(s)", new_ids.len());
+            self.selection = new_ids;
+        }
+        cx.notify();
+    }
+    pub(crate) fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        let clip = self.doc.copy(&self.selection);
+        if clip.is_empty() {
+            self.status = "Nothing to copy".to_string();
+        } else {
+            self.status = format!("Copied {} node(s)", clip.nodes.len());
+            self.clipboard = clip;
+        }
+        cx.notify();
+    }
+    pub(crate) fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.clipboard.is_empty() {
+            self.status = "Clipboard is empty".to_string();
+            cx.notify();
+            return;
+        }
+        // Paste into a single selected Frame; a single non-frame
+        // selection pastes as its sibling; otherwise root.
+        let target = self.single_selection();
+        let snapshot = self.doc.clone();
+        let clip = self.clipboard.clone();
+        let new_ids = self.doc.paste(&clip, target);
+        if new_ids.is_empty() {
+            self.status = "Nothing to paste".to_string();
+        } else {
+            self.history.push_snapshot(snapshot);
+            self.status = format!("Pasted {} node(s)", new_ids.len());
+            self.selection = new_ids;
+        }
+        cx.notify();
+    }
+    pub(crate) fn apply_z_order(&mut self, op: ZOrder, cx: &mut Context<Self>) {
+        let snapshot = self.doc.clone();
+        if self.doc.z_order(&self.selection, op) {
+            self.history.push_snapshot(snapshot);
+            self.status = match op {
+                ZOrder::BringForward => "Brought forward".to_string(),
+                ZOrder::SendBackward => "Sent backward".to_string(),
+                ZOrder::BringToFront => "Brought to front".to_string(),
+                ZOrder::SendToBack => "Sent to back".to_string(),
+            };
+        } else {
+            self.status = "Already at the edge".to_string();
+        }
+        cx.notify();
+    }
+    /// Reparent every top-level selected node to `new_parent`
+    /// (None = root), preserving world positions, as one undo step.
+    /// Returns how many nodes actually moved.
+    pub(crate) fn reparent_selection(
+        &mut self,
+        new_parent: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let roots = self.doc.top_level_ids(&self.selection);
+        let snapshot = self.doc.clone();
+        let mut moved = 0;
+        for id in roots {
+            if self.doc.reparent_node(id, new_parent, None) {
+                moved += 1;
+            }
+        }
+        if moved > 0 {
+            self.history.push_snapshot(snapshot);
+            self.status = format!("Reparented {moved} node(s)");
+        } else {
+            self.status = "Cannot reparent there".to_string();
+        }
+        cx.notify();
+        moved
+    }
+    /// Layers "into frame": move the selection into the nearest
+    /// usable Frame — a sibling frame of the first selected node if
+    /// one exists, otherwise the first frame that is not selected,
+    /// not a descendant of the selection, and not already the parent
+    /// of every selected node. World positions are preserved.
+    pub(crate) fn reparent_selection_into_frame(&mut self, cx: &mut Context<Self>) {
+        let roots = self.doc.top_level_ids(&self.selection);
+        let usable = |frame_id: u64| {
+            !roots.contains(&frame_id)
+                && !roots.iter().any(|&r| self.doc.is_descendant(r, frame_id))
+                && !roots
+                    .iter()
+                    .all(|&r| self.doc.parent_id(r) == Some(frame_id))
+        };
+        let sibling_frame = roots.first().and_then(|&first| {
+            let parent = self.doc.parent_id(first);
+            let siblings: Vec<u64> = match parent {
+                None => self.doc.nodes.iter().map(|n| n.id).collect(),
+                Some(p) => self
+                    .doc
+                    .find(p)
+                    .map(|n| n.children.iter().map(|c| c.id).collect())
+                    .unwrap_or_default(),
+            };
+            siblings.into_iter().find(|&id| {
+                id != first
+                    && self.doc.find(id).map(|n| n.kind) == Some(NodeKind::Frame)
+                    && usable(id)
+            })
+        });
+        let target = sibling_frame.or_else(|| {
+            self.doc
+                .flatten()
+                .iter()
+                .find(|n| n.kind == NodeKind::Frame && usable(n.id))
+                .map(|n| n.id)
+        });
+        match target {
+            Some(frame_id) => {
+                self.reparent_selection(Some(frame_id), cx);
+            }
+            None => {
+                self.status = "No frame to move into".to_string();
+                cx.notify();
+            }
+        }
+    }
+    /// Layers "out": move each top-level selected node to its
+    /// grandparent (or root), preserving world positions.
+    pub(crate) fn reparent_selection_out(&mut self, cx: &mut Context<Self>) {
+        let roots = self.doc.top_level_ids(&self.selection);
+        let snapshot = self.doc.clone();
+        let mut moved = 0;
+        for id in roots {
+            let Some(parent) = self.doc.parent_id(id) else {
+                continue;
+            };
+            let grandparent = self.doc.parent_id(parent);
+            if self.doc.reparent_node(id, grandparent, None) {
+                moved += 1;
+            }
+        }
+        if moved > 0 {
+            self.history.push_snapshot(snapshot);
+            self.status = format!("Moved {moved} node(s) out");
+        } else {
+            self.status = "Already at top level".to_string();
+        }
         cx.notify();
     }
     pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
@@ -407,6 +567,24 @@ impl CraftApp {
                     self.selection = self.doc.flatten().iter().map(|n| n.id).collect();
                     self.status = format!("Selected {} nodes", self.selection.len());
                     cx.notify();
+                }
+                "d" => self.duplicate_selection(cx),
+                "c" => self.copy_selection(cx),
+                "v" => self.paste_clipboard(cx),
+                // Shift+] may report as "}" on some layouts.
+                "]" | "}" => {
+                    if m.shift || key == "}" {
+                        self.apply_z_order(ZOrder::BringToFront, cx);
+                    } else {
+                        self.apply_z_order(ZOrder::BringForward, cx);
+                    }
+                }
+                "[" | "{" => {
+                    if m.shift || key == "{" {
+                        self.apply_z_order(ZOrder::SendToBack, cx);
+                    } else {
+                        self.apply_z_order(ZOrder::SendBackward, cx);
+                    }
                 }
                 _ => {}
             }
