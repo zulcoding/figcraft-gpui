@@ -177,7 +177,7 @@ impl CraftApp {
                                 .child(
                                     "Click a shape to select it. Drag on the canvas with a \
                                      shape tool to create. Middle-drag or Space-drag to pan, \
-                                     Ctrl+wheel to zoom. Ctrl+S saves, Ctrl+E exports SVG."
+                                     Ctrl+wheel to zoom. Ctrl+S saves, Ctrl+E exports SVG, Ctrl+Shift+E exports PNG (2x)."
                                         .to_string(),
                                 ),
                         )

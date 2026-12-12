@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 figcraft-doc = { path = "../figcraft-doc" }
+figcraft-export = { path = "../figcraft-export" }
 # GPUI v0.3.0 — exact pin recorded in README.md and TASK-MVP-001.md.
 # crates.io gpui 0.2.2 is stale; the standalone repo is the source of truth.
 gpui = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }

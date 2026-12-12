@@ -10,6 +10,7 @@ backup-mvp2/
 # Transient document outputs from running the app
 document.craft.json
 document.svg
+document.png
 *.craft.json
 
 # Transfer tarball used for InstaBox migration

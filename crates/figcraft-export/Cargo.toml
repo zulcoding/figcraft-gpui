@@ -1,0 +1,14 @@
+[package]
+name = "figcraft-export"
+version = "0.1.0"
+edition = "2021"
+description = "PNG export for Figcraft-GPUI (SVG -> resvg + tiny-skia), isolated from figcraft-doc"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+figcraft-doc = { path = "../figcraft-doc" }
+# Isolated here so figcraft-doc stays dependency-light. Minimal
+# features: text + system fonts for <text> nodes; no svgz /
+# raster-images (our SVG has no embedded raster images).
+resvg = { version = "0.51.0", default-features = false, features = ["text", "system-fonts"] }
+tiny-skia = "0.12.0"

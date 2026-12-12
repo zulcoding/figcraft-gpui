@@ -74,7 +74,7 @@ fn write_node(out: &mut String, node: &crate::Node, depth: usize) {
         }
         NodeKind::Text => {
             out.push_str(&format!(
-                "{indent}<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"{:.1}\" fill=\"{fill}\"{opacity_attr}>{}</text>\n",
+                "{indent}<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"{:.1}\" fill=\"{fill}\"{opacity_attr}>{}</text>\n",
                 node.x,
                 node.y + node.font_size,
                 node.font_size,

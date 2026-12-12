@@ -561,7 +561,15 @@ impl CraftApp {
                 }
                 "y" => self.redo(cx),
                 "s" => self.save(cx),
-                "e" => self.export_svg(cx),
+                // Ctrl+Shift+E = PNG; plain Ctrl+E = SVG. Some
+                // layouts report Shift+E as "E".
+                "e" | "E" => {
+                    if m.shift || key == "E" {
+                        self.export_png(cx);
+                    } else {
+                        self.export_svg(cx);
+                    }
+                }
                 "o" => self.load(cx),
                 "a" => {
                     self.selection = self.doc.flatten().iter().map(|n| n.id).collect();

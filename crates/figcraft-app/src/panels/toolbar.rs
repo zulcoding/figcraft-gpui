@@ -6,6 +6,7 @@ pub(crate) enum ActionKind {
     Save,
     Load,
     ExportSvg,
+    ExportPng,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -59,6 +60,7 @@ impl CraftApp {
             ActionKind::Save => self.save(cx),
             ActionKind::Load => self.load(cx),
             ActionKind::ExportSvg => self.export_svg(cx),
+            ActionKind::ExportPng => self.export_png(cx),
             ActionKind::ZoomIn => self.zoom_centered(1.25, cx),
             ActionKind::ZoomOut => self.zoom_centered(0.8, cx),
             ActionKind::ZoomReset => {
@@ -98,6 +100,7 @@ impl CraftApp {
             .child(self.action_button("Save", ActionKind::Save, cx))
             .child(self.action_button("Load", ActionKind::Load, cx))
             .child(self.action_button("Export SVG", ActionKind::ExportSvg, cx))
+            .child(self.action_button("Export PNG", ActionKind::ExportPng, cx))
             .child(div().w(px(8.0)))
             .child(self.action_button("−", ActionKind::ZoomOut, cx))
             .child(
