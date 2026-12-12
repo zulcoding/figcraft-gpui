@@ -465,3 +465,24 @@ fn reparent_handler_preserves_world_position(cx: &mut TestAppContext) {
         assert_eq!(app.doc.parent_id(rect), Some(frame));
     });
 }
+
+#[gpui::test]
+fn ctrl_shift_e_exports_png_file(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    let path = CraftApp::png_path();
+    let _ = std::fs::remove_file(&path);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let mut ev = ctrl_key("e");
+        ev.keystroke.modifiers.shift = true;
+        app.on_key_down(&ev, window, cx);
+        assert!(app.status.contains("Exported PNG (2x)"), "status: {}", app.status);
+    });
+    let bytes = std::fs::read(&path).expect("document.png written");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "PNG magic bytes");
+    // IHDR width/height are big-endian u32 at bytes 16..24.
+    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    assert!(width > 0 && height > 0, "dimensions {width}x{height}");
+}

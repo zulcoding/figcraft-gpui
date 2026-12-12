@@ -1510,6 +1510,7 @@ name = "figcraft-app"
 version = "0.1.0"
 dependencies = [
  "figcraft-doc",
+ "figcraft-export",
  "gpui",
  "gpui_platform",
 ]

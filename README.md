@@ -107,7 +107,12 @@ packages are wiped — re-install them with `./restore-deps.sh`
 - Properties panel edits name, x, y, w, h, fill colour (swatches + hex
   field), and text content for text nodes.
 - Export: **SVG** (`document.svg`, Ctrl+E / toolbar button), with frame
-  children clipped via `<clipPath>`.
+  children clipped via `<clipPath>`; **PNG** (`document.png`,
+  Ctrl+Shift+E / toolbar button) at **2x scale, transparent
+  background**, rendered headlessly by the isolated
+  `crates/figcraft-export` crate (document SVG -> resvg + tiny-skia;
+  system fonts for text nodes, 1x/2x/3x and solid-background options
+  in its API).
 - Frame children are **clipped to frame bounds** on canvas (GPUI content
   mask; text overlays via an overflow-hidden wrapper). Selection outlines
   are not clipped, so a spilling child stays selectable.
@@ -125,9 +130,6 @@ packages are wiped — re-install them with `./restore-deps.sh`
 - Prototyping / interactions
 - Multiplayer / collaboration / CRDT sync
 - `.fig` import (or any Figma file import)
-- PNG export (SVG only for now; deferred to a separate spike —
-  recommended approach: SVG -> resvg + tiny-skia -> PNG in a separate
-  `figcraft-export` crate; not part of MVP-2 hardening)
 - Text editing on-canvas with IME (text content is edited via the
   Properties panel; the mini text fields support basic Latin typing,
   Backspace, Enter to commit, Escape to cancel — no IME/composition)
@@ -153,7 +155,8 @@ figcraft-gpui/
 ├── upstream-figcraft/          # REFERENCE ONLY — upstream repo, untouched
 ├── crates/
 │   ├── figcraft-doc/           # pure-Rust document model + tests
-│   │   └── src/{lib,color,node,document,geom,handles,history,svg}.rs
+│   │   └── src/{lib,color,node,document,geom,handles,history,svg,edit}.rs
+│   ├── figcraft-export/        # PNG export (resvg + tiny-skia, isolated)
 │   └── figcraft-app/           # GPUI binary (figcraft-gpui)
 │       └── src/{main,state,canvas,io}.rs + panels/{toolbar,layers,properties}.rs
 └── target/                     # cargo build output (not committed)
