@@ -1,0 +1,119 @@
+#[allow(unused_imports)]
+use crate::*;
+
+impl CraftApp {
+    pub(crate) fn layer_rows(
+        &self,
+        nodes: &[Node],
+        depth: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<Stateful<Div>> {
+        let mut rows = Vec::new();
+        for node in nodes {
+            let id = node.id;
+            let selected = self.selection.contains(&id);
+            let kind_bg = match node.kind {
+                NodeKind::Frame => rgb(0x52525b),
+                NodeKind::Rectangle => rgb(0x3b82f6),
+                NodeKind::Ellipse => rgb(0xf59e0b),
+                NodeKind::Text => rgb(0x22c55e),
+            };
+            let row = div()
+                .id(format!("layer-{id}"))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .pl(px(8.0 + depth as f32 * 16.0))
+                .bg(if selected { rgb(ACCENT) } else { rgb(BG_PANEL) })
+                .hover(|this| {
+                    this.bg(if selected {
+                        rgb(ACCENT)
+                    } else {
+                        rgb(0x2e2e32)
+                    })
+                })
+                .child(
+                    div()
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .bg(kind_bg)
+                        .text_xs()
+                        .text_color(rgb(0xffffff))
+                        .child(node.kind.icon().to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .text_color(rgb(TEXT))
+                        .truncate()
+                        .child(node.name.clone()),
+                )
+                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                    if ev.modifiers().shift {
+                        if this.selection.contains(&id) {
+                            this.selection.retain(|&i| i != id);
+                        } else {
+                            this.selection.push(id);
+                        }
+                    } else {
+                        this.selection = vec![id];
+                    }
+                    // Double-click rename: activate the Name field on the
+                    // completed click, not on mouse-down. Activating on
+                    // mouse-down set active_field but focus was then lost,
+                    // so keystrokes never reached the field (MVP-2 live
+                    // test found this; field showed active but typing and
+                    // Backspace/Return had no effect).
+                    if ev.click_count() == 2 {
+                        this.selection = vec![id];
+                        this.activate_field(FieldId::Name, window, cx);
+                    }
+                    cx.notify();
+                }));
+            rows.push(row);
+            rows.extend(self.layer_rows(&node.children, depth + 1, cx));
+        }
+        rows
+    }
+    pub(crate) fn render_layers(&self, cx: &mut Context<Self>) -> Div {
+        let rows = self.layer_rows(&self.doc.nodes.clone(), 0, cx);
+        div()
+            .w(px(224.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG_PANEL))
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .text_sm()
+                    .text_color(rgb(TEXT))
+                    .child("Layers".to_string())
+                    .child(format!("{}", self.doc.node_count())),
+            )
+            .child(
+                div()
+                    .id("layers-list")
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+    }
+}

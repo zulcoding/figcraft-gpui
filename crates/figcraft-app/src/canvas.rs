@@ -1,0 +1,736 @@
+#[allow(unused_imports)]
+use crate::*;
+
+#[derive(Clone)]
+pub(crate) struct PaintItem {
+    pub(crate) id: u64,
+    pub(crate) kind: NodeKind,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) w: f32,
+    pub(crate) h: f32,
+    pub(crate) fill: Rgba,
+    /// Inherited clip from ancestor frames, in world coords.
+    /// `None` = unclipped. Applied via GPUI `with_content_mask`.
+    pub(crate) clip: Option<Rect>,
+    /// True when ancestor clips intersect to nothing: paint nothing
+    /// (selection outline is still drawn so the node stays selectable).
+    pub(crate) clipped_out: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct PaintData {
+    pub(crate) items: Vec<PaintItem>,
+    pub(crate) selection: Vec<u64>,
+    pub(crate) pan: (f32, f32),
+    pub(crate) zoom: f32,
+    pub(crate) preview: Option<(NodeKind, (f32, f32, f32, f32))>,
+    pub(crate) marquee: Option<(f32, f32, f32, f32)>,
+}
+
+// ---------------------------------------------------------------------------
+// App state
+// ---------------------------------------------------------------------------
+
+impl CraftApp {
+    pub(crate) fn canvas_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_field.is_some() {
+            let active = self.active_field.unwrap();
+            self.commit_field(active);
+        }
+        let root = self.focus_handle.clone();
+        window.focus(&root, cx);
+
+        let (sx, sy) = pt(ev.position);
+        let (wx, wy) = self.screen_to_world(sx, sy);
+
+        if self.space_held {
+            self.drag = Drag::Pan { last: (sx, sy) };
+            cx.notify();
+            return;
+        }
+
+        match self.tool {
+            Tool::Select => {
+                // Resize handle first (single selection only).
+                let handle_hit = if self.selection.len() == 1 {
+                    self.doc.find(self.selection[0]).and_then(|node| {
+                        let tol = 6.0 / self.zoom;
+                        hit_handle(node, wx, wy, tol)
+                            .map(|h| (h, (node.x, node.y, node.w, node.h), node.id))
+                    })
+                } else {
+                    None
+                };
+                if let Some((handle, rect, id)) = handle_hit {
+                    self.drag = Drag::Resize {
+                        handle,
+                        orig: rect,
+                        start_world: (wx, wy),
+                        id,
+                        snapshot: self.doc.clone(),
+                    };
+                    cx.notify();
+                    return;
+                }
+
+                if let Some(hit) = self.doc.hit_test(wx, wy) {
+                    if ev.modifiers.shift {
+                        if self.selection.contains(&hit) {
+                            self.selection.retain(|&i| i != hit);
+                        } else {
+                            self.selection.push(hit);
+                        }
+                    } else if !self.selection.contains(&hit) {
+                        self.selection = vec![hit];
+                    }
+                    self.drag = Drag::Move {
+                        last_world: (wx, wy),
+                        snapshot: self.doc.clone(),
+                    };
+                } else {
+                    if !ev.modifiers.shift {
+                        self.selection.clear();
+                    }
+                    self.drag = Drag::Marquee {
+                        start: (wx, wy),
+                        cur: (wx, wy),
+                    };
+                }
+            }
+            tool => {
+                let kind = tool.kind().unwrap();
+                self.drag = Drag::Create {
+                    kind,
+                    start: (wx, wy),
+                    cur: (wx, wy),
+                };
+            }
+        }
+        cx.notify();
+    }
+    pub(crate) fn canvas_mouse_down_middle(
+        &mut self,
+        ev: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (sx, sy) = pt(ev.position);
+        self.drag = Drag::Pan { last: (sx, sy) };
+        cx.notify();
+    }
+    pub(crate) fn canvas_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (sx, sy) = pt(ev.position);
+        let (wx, wy) = self.screen_to_world(sx, sy);
+        let top_ids = self.top_level_selection();
+        match &mut self.drag {
+            Drag::None => return,
+            Drag::Pan { last } => {
+                self.pan.0 += sx - last.0;
+                self.pan.1 += sy - last.1;
+                *last = (sx, sy);
+            }
+            Drag::Create { cur, .. } => {
+                *cur = (wx, wy);
+            }
+            Drag::Move { last_world, .. } => {
+                let dx = wx - last_world.0;
+                let dy = wy - last_world.1;
+                *last_world = (wx, wy);
+                for id in &top_ids {
+                    self.doc.move_node(*id, dx, dy);
+                }
+            }
+            Drag::Resize {
+                handle,
+                orig,
+                start_world,
+                id,
+                ..
+            } => {
+                let (ox, oy, ow, oh) = *orig;
+                let dx = wx - start_world.0;
+                let dy = wy - start_world.1;
+                let (ml, mt, mr, mb) = handle.edges();
+                let mut x = ox;
+                let mut y = oy;
+                let mut w = ow;
+                let mut h = oh;
+                if ml {
+                    x = ox + dx;
+                    w = ow - dx;
+                }
+                if mr {
+                    w = ow + dx;
+                }
+                if mt {
+                    y = oy + dy;
+                    h = oh - dy;
+                }
+                if mb {
+                    h = oh + dy;
+                }
+                // Keep at least 1pt and keep the opposite edge fixed.
+                if w < 1.0 {
+                    if ml {
+                        x = ox + ow - 1.0;
+                    }
+                    w = 1.0;
+                }
+                if h < 1.0 {
+                    if mt {
+                        y = oy + oh - 1.0;
+                    }
+                    h = 1.0;
+                }
+                let id = *id;
+                self.doc.set_rect(id, x, y, w, h);
+            }
+            Drag::Marquee { cur, .. } => {
+                *cur = (wx, wy);
+            }
+        }
+        cx.notify();
+    }
+    pub(crate) fn canvas_mouse_up(
+        &mut self,
+        ev: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A drag whose mouse-up lands outside the canvas element arrives
+        // here via on_mouse_up_out. Use the actual release position,
+        // clamped to the canvas rect in world coords, so a create/marquee
+        // drag commits with sane bounds instead of being silently dropped
+        // (GPUI v0.3.0 has no on_mouse_move_out, so the preview does not
+        // track outside the canvas, but the commit position is exact).
+        let (sx, sy) = pt(ev.position);
+        let (wx, wy) = self.screen_to_world(sx, sy);
+        let (_, _, cw, ch) = self.canvas_rect.get();
+        let canvas_world: Rect = (
+            (-self.pan.0) / self.zoom,
+            (-self.pan.1) / self.zoom,
+            cw / self.zoom,
+            ch / self.zoom,
+        );
+        let clamped = clamp_point_to_rect((wx, wy), canvas_world);
+        match &mut self.drag {
+            Drag::Create { cur, .. } | Drag::Marquee { cur, .. } => {
+                *cur = clamped;
+            }
+            _ => {}
+        }
+        let drag = std::mem::replace(&mut self.drag, Drag::None);
+        match drag {
+            Drag::None | Drag::Pan { .. } => {}
+            Drag::Create { kind, start, cur } => {
+                let (x, y, w, h) = normalize(start, cur);
+                if w >= 4.0 && h >= 4.0 {
+                    self.history.commit(&self.doc);
+                    // Parent into a frame when the drag started inside one.
+                    let parent = if kind == NodeKind::Frame {
+                        None
+                    } else {
+                        self.doc.hit_test(start.0, start.1).filter(|&id| {
+                            self.doc
+                                .find(id)
+                                .map(|n| n.kind == NodeKind::Frame)
+                                .unwrap_or(false)
+                        })
+                    };
+                    let id = match parent {
+                        Some(pid) => self
+                            .doc
+                            .create_child(pid, kind, x, y, w, h)
+                            .unwrap_or_else(|| self.doc.create(kind, x, y, w, h)),
+                        None => self.doc.create(kind, x, y, w, h),
+                    };
+                    self.selection = vec![id];
+                    self.status = format!("Created {}", kind.label());
+                }
+            }
+            Drag::Move { snapshot, .. } | Drag::Resize { snapshot, .. } => {
+                if self.doc != snapshot {
+                    self.history.push_snapshot(snapshot);
+                    self.status = "Moved".to_string();
+                }
+            }
+            Drag::Marquee { start, cur } => {
+                let (x, y, w, h) = normalize(start, cur);
+                if w >= 4.0 && h >= 4.0 {
+                    let hits: Vec<u64> = self
+                        .doc
+                        .flatten()
+                        .iter()
+                        .filter(|n| n.x < x + w && n.right() > x && n.y < y + h && n.bottom() > y)
+                        .map(|n| n.id)
+                        .collect();
+                    self.selection = hits;
+                    self.status = format!("Selected {} nodes", self.selection.len());
+                }
+            }
+        }
+        cx.notify();
+    }
+    pub(crate) fn canvas_scroll(
+        &mut self,
+        ev: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // GPUI scroll delta: wheel-up reports positive y on Linux/X11
+        // (verified live in MVP-2: 3 wheel-up notches at Lines y=+3 each
+        // zoomed OUT to 26% with the old negative sign). Positive delta
+        // must zoom in. 0.05/line gives ~16% per 3-line notch.
+        let (dx, dy, factor) = match ev.delta {
+            ScrollDelta::Pixels(p) => (f32p(p.x), f32p(p.y), (f32p(p.y) * 0.002).exp()),
+            ScrollDelta::Lines(p) => (p.x * 24.0, p.y * 24.0, (p.y * 0.05).exp()),
+        };
+        if ev.modifiers.control || ev.modifiers.platform {
+            let (sx, sy) = pt(ev.position);
+            let (ox, oy, _, _) = self.canvas_rect.get();
+            self.zoom_at(sx - ox, sy - oy, factor);
+            self.status = format!("Zoom {:.0}%", self.zoom * 100.0);
+        } else {
+            // Wheel-up (positive delta) moves content down, wheel-down
+            // moves it up, matching document scrolling.
+            self.pan.0 += dx;
+            self.pan.1 += dy;
+        }
+        cx.notify();
+    }
+    /// Collect paint items depth-first, carrying the inherited clip from
+    /// ancestor frames so frame children are clipped to frame bounds.
+    pub(crate) fn collect_paint_items(
+        nodes: &[Node],
+        clip: Option<Rect>,
+        clipped_out: bool,
+        out: &mut Vec<PaintItem>,
+    ) {
+        for n in nodes {
+            out.push(PaintItem {
+                id: n.id,
+                kind: n.kind,
+                x: n.x,
+                y: n.y,
+                w: n.w,
+                h: n.h,
+                fill: to_gpui(n.fill),
+                clip,
+                clipped_out,
+            });
+            if n.kind == NodeKind::Frame && !n.children.is_empty() {
+                let frame_rect = (n.x, n.y, n.w, n.h);
+                if clipped_out {
+                    Self::collect_paint_items(&n.children, clip, true, out);
+                } else {
+                    match combine_clip(clip, frame_rect) {
+                        Some(child_clip) => {
+                            Self::collect_paint_items(&n.children, Some(child_clip), false, out)
+                        }
+                        None => Self::collect_paint_items(&n.children, clip, true, out),
+                    }
+                }
+            }
+        }
+    }
+    /// Text nodes are real text elements positioned over the canvas,
+    /// clipped to ancestor frames via an overflow-hidden wrapper.
+    pub(crate) fn collect_text_overlays(
+        &self,
+        nodes: &[Node],
+        clip: Option<Rect>,
+        clipped_out: bool,
+        out: &mut Vec<Div>,
+    ) {
+        let zoom = self.zoom;
+        for n in nodes {
+            if n.kind == NodeKind::Text && !clipped_out {
+                let (sx, sy) = self.world_to_screen(n.x, n.y);
+                let text_el = div()
+                    .w(px((n.w * zoom).max(1.0)))
+                    .h(px((n.h * zoom).max(1.0)))
+                    .text_size(px((n.font_size * zoom).max(1.0)))
+                    .text_color(to_gpui(n.fill))
+                    .child(n.text.clone());
+                match clip {
+                    None => out.push(
+                        div().absolute().left(px(sx)).top(px(sy)).child(text_el),
+                    ),
+                    Some((cx0, cy0, cw, ch)) => {
+                        let (clip_sx, clip_sy) = self.world_to_screen(cx0, cy0);
+                        out.push(
+                            div()
+                                .absolute()
+                                .left(px(clip_sx))
+                                .top(px(clip_sy))
+                                .w(px((cw * zoom).max(0.0)))
+                                .h(px((ch * zoom).max(0.0)))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(sx - clip_sx))
+                                        .top(px(sy - clip_sy))
+                                        .child(text_el),
+                                ),
+                        );
+                    }
+                }
+            }
+            if n.kind == NodeKind::Frame && !n.children.is_empty() {
+                let frame_rect = (n.x, n.y, n.w, n.h);
+                if clipped_out {
+                    self.collect_text_overlays(&n.children, clip, true, out);
+                } else {
+                    match combine_clip(clip, frame_rect) {
+                        Some(child_clip) => {
+                            self.collect_text_overlays(&n.children, Some(child_clip), false, out)
+                        }
+                        None => self.collect_text_overlays(&n.children, clip, true, out),
+                    }
+                }
+            }
+        }
+    }
+    pub(crate) fn render_canvas(&self, cx: &mut Context<Self>) -> Div {
+        let zoom = self.zoom;
+        let pan = self.pan;
+
+        // Data cloned into the paint closure.
+        let mut items: Vec<PaintItem> = Vec::new();
+        Self::collect_paint_items(&self.doc.nodes, None, false, &mut items);
+        let preview = match &self.drag {
+            Drag::Create { kind, start, cur } => Some((*kind, normalize(*start, *cur))),
+            _ => None,
+        };
+        let marquee = match &self.drag {
+            Drag::Marquee { start, cur } => Some(normalize(*start, *cur)),
+            _ => None,
+        };
+        let data = PaintData {
+            items,
+            selection: self.selection.clone(),
+            pan,
+            zoom,
+            preview,
+            marquee,
+        };
+
+        // Text nodes are real text elements positioned over the canvas.
+        let mut text_overlays: Vec<Div> = Vec::new();
+        self.collect_text_overlays(&self.doc.nodes, None, false, &mut text_overlays);
+
+        let rect_cell = self.canvas_rect.clone();
+        let canvas_el = gpui::canvas(
+            move |bounds, _, _| {
+                rect_cell.set((
+                    f32p(bounds.origin.x),
+                    f32p(bounds.origin.y),
+                    f32p(bounds.size.width),
+                    f32p(bounds.size.height),
+                ));
+            },
+            move |bounds, _, window, _| {
+                paint_canvas(bounds, &data, window);
+            },
+        )
+        .size_full();
+
+        div()
+            .flex_1()
+            .relative()
+            .overflow_hidden()
+            .bg(rgb(BG_APP))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev, window, cx| {
+                    this.canvas_mouse_down(ev, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, ev, window, cx| {
+                    this.canvas_mouse_down_middle(ev, window, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev, window, cx| {
+                this.canvas_mouse_move(ev, window, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev, window, cx| {
+                    this.canvas_mouse_up(ev, window, cx);
+                }),
+            )
+            // Middle-button release must also end the drag: without this,
+            // a middle-drag pan leaked (Drag::Pan stayed set) and every
+            // later mouse move kept panning the canvas with no button held.
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, ev, window, cx| {
+                    this.canvas_mouse_up(ev, window, cx);
+                }),
+            )
+            // Release outside the canvas element (over a panel / toolbar)
+            // must also end/commit the drag; canvas_mouse_up clamps the
+            // release position to the canvas rect.
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, ev, window, cx| {
+                    this.canvas_mouse_up(ev, window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Middle,
+                cx.listener(|this, ev, window, cx| {
+                    this.canvas_mouse_up(ev, window, cx);
+                }),
+            )
+            .on_scroll(cx.listener(|this, ev, window, cx| {
+                this.canvas_scroll(ev, window, cx);
+            }))
+            .child(canvas_el)
+            .children(text_overlays)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canvas painting (GPU quads / paths via GPUI)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn paint_canvas(bounds: Bounds<Pixels>, data: &PaintData, window: &mut Window) {
+    let ox = f32p(bounds.origin.x);
+    let oy = f32p(bounds.origin.y);
+    let w = f32p(bounds.size.width);
+    let h = f32p(bounds.size.height);
+    let zoom = data.zoom;
+    let (pan_x, pan_y) = data.pan;
+    let sx = |wx: f32| ox + wx * zoom + pan_x;
+    let sy = |wy: f32| oy + wy * zoom + pan_y;
+
+    // Dot grid (adaptive spacing so dots never crowd together).
+    let mut step = 24.0f32;
+    while step * zoom < 16.0 {
+        step *= 2.0;
+    }
+    let dot = Rgba {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 0.15,
+    };
+    let x0 = (-pan_x) / zoom;
+    let x1 = (w - pan_x) / zoom;
+    let y0 = (-pan_y) / zoom;
+    let y1 = (h - pan_y) / zoom;
+    let mut gx = (x0 / step).floor() * step;
+    while gx <= x1 {
+        let mut gy = (y0 / step).floor() * step;
+        while gy <= y1 {
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(px(sx(gx) - 1.0), px(sy(gy) - 1.0)),
+                    size: size(px(2.0), px(2.0)),
+                },
+                dot,
+            ));
+            gy += step;
+        }
+        gx += step;
+    }
+
+    // Shapes. Frame children carry an inherited clip rect (world coords)
+    // and are painted under a GPUI content mask for that rect, so a child
+    // extending beyond its frame is not visible outside the frame.
+    // Selection outlines below are intentionally NOT clipped.
+    for item in &data.items {
+        if item.kind == NodeKind::Text || item.clipped_out {
+            continue; // text drawn as elements on top; clipped-out paints nothing
+        }
+        let b = Bounds {
+            origin: point(px(sx(item.x)), px(sy(item.y))),
+            size: size(px(item.w * zoom), px(item.h * zoom)),
+        };
+        let paint_one = |window: &mut Window| match item.kind {
+            NodeKind::Rectangle => {
+                window.paint_quad(fill(b, item.fill));
+            }
+            NodeKind::Frame => {
+                window.paint_quad(quad(
+                    b,
+                    px(0.0),
+                    item.fill,
+                    px(1.0),
+                    rgb(0x52525b),
+                    Default::default(),
+                ));
+            }
+            NodeKind::Ellipse => {
+                let cxp = sx(item.x + item.w / 2.0);
+                let cyp = sy(item.y + item.h / 2.0);
+                let rx = item.w * zoom / 2.0;
+                let ry = item.h * zoom / 2.0;
+                let mut builder = PathBuilder::fill();
+                builder.move_to(point(px(cxp + rx), px(cyp)));
+                builder.arc_to(
+                    point(px(rx), px(ry)),
+                    px(0.0),
+                    false,
+                    false,
+                    point(px(cxp - rx), px(cyp)),
+                );
+                builder.arc_to(
+                    point(px(rx), px(ry)),
+                    px(0.0),
+                    false,
+                    false,
+                    point(px(cxp + rx), px(cyp)),
+                );
+                builder.close();
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, item.fill);
+                }
+            }
+            NodeKind::Text => unreachable!(),
+        };
+        match item.clip {
+            Some((cx0, cy0, cw, ch)) => {
+                let mask = ContentMask {
+                    bounds: Bounds {
+                        origin: point(px(sx(cx0)), px(sy(cy0))),
+                        size: size(px(cw * zoom), px(ch * zoom)),
+                    },
+                };
+                window.with_content_mask(Some(mask), |window| paint_one(window));
+            }
+            None => paint_one(window),
+        }
+    }
+
+    // Selection outlines + resize handles.
+    let accent = rgb(ACCENT);
+    for id in &data.selection {
+        let Some(item) = data.items.iter().find(|i| i.id == *id) else {
+            continue;
+        };
+        let b = Bounds {
+            origin: point(px(sx(item.x)), px(sy(item.y))),
+            size: size(px(item.w * zoom), px(item.h * zoom)),
+        };
+        window.paint_quad(quad(
+            b,
+            px(0.0),
+            gpui::transparent_black(),
+            px(1.5),
+            accent,
+            Default::default(),
+        ));
+        let node = Node::new(item.id, item.kind, String::new(), item.x, item.y, item.w, item.h);
+        for handle in Handle::ALL {
+            let (hx, hy) = handle_position(&node, handle);
+            let (hsx, hsy) = (sx(hx), sy(hy));
+            window.paint_quad(quad(
+                Bounds {
+                    origin: point(px(hsx - 4.0), px(hsy - 4.0)),
+                    size: size(px(8.0), px(8.0)),
+                },
+                px(0.0),
+                rgb(0xffffff),
+                px(1.0),
+                accent,
+                Default::default(),
+            ));
+        }
+    }
+
+    // Drag-create preview.
+    if let Some((kind, (x, y, w, h))) = data.preview {
+        let b = Bounds {
+            origin: point(px(sx(x)), px(sy(y))),
+            size: size(px(w * zoom), px(h * zoom)),
+        };
+        match kind {
+            NodeKind::Ellipse => {
+                let cxp = sx(x + w / 2.0);
+                let cyp = sy(y + h / 2.0);
+                let rx = w * zoom / 2.0;
+                let ry = h * zoom / 2.0;
+                let mut builder = PathBuilder::stroke(px(1.5)).with_style(gpui::PathStyle::Stroke(
+                    gpui::StrokeOptions {
+                        line_width: 1.5,
+                        ..Default::default()
+                    },
+                ));
+                builder.move_to(point(px(cxp + rx), px(cyp)));
+                builder.arc_to(
+                    point(px(rx), px(ry)),
+                    px(0.0),
+                    false,
+                    false,
+                    point(px(cxp - rx), px(cyp)),
+                );
+                builder.arc_to(
+                    point(px(rx), px(ry)),
+                    px(0.0),
+                    false,
+                    false,
+                    point(px(cxp + rx), px(cyp)),
+                );
+                builder.close();
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, accent);
+                }
+            }
+            _ => {
+                window.paint_quad(quad(
+                    b,
+                    px(0.0),
+                    gpui::transparent_black(),
+                    px(1.5),
+                    accent,
+                    Default::default(),
+                ));
+            }
+        }
+    }
+
+    // Marquee selection.
+    if let Some((x, y, w, h)) = data.marquee {
+        let b = Bounds {
+            origin: point(px(sx(x)), px(sy(y))),
+            size: size(px(w * zoom), px(h * zoom)),
+        };
+        window.paint_quad(fill(
+            b,
+            Rgba {
+                r: 0.05,
+                g: 0.6,
+                b: 1.0,
+                a: 0.12,
+            },
+        ));
+        window.paint_quad(quad(
+            b,
+            px(0.0),
+            gpui::transparent_black(),
+            px(1.0),
+            accent,
+            Default::default(),
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------

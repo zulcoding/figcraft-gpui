@@ -1,0 +1,195 @@
+#[allow(unused_imports)]
+use crate::*;
+
+pub(crate) const SWATCHES: [Color; 8] = [
+    Color::rgb(0x3b, 0x82, 0xf6),
+    Color::rgb(0xef, 0x44, 0x44),
+    Color::rgb(0xf5, 0x9e, 0x0b),
+    Color::rgb(0x22, 0xc5, 0x5e),
+    Color::rgb(0xa8, 0x55, 0xf7),
+    Color::rgb(0xec, 0x48, 0x99),
+    Color::rgb(0xe4, 0xe4, 0xe7),
+    Color::rgb(0x18, 0x18, 0x1b),
+];
+
+impl CraftApp {
+    pub(crate) fn field(&self, id: FieldId, display: String, cx: &mut Context<Self>) -> Stateful<Div> {
+        let f = &self.fields[id.idx()];
+        let text = if f.active {
+            f.buffer.clone()
+        } else {
+            display
+        };
+        let focus = f.focus.clone();
+        div()
+            .id(format!("field-{id:?}"))
+            .flex()
+            .items_center()
+            .px_2()
+            .h(px(28.0))
+            .flex_1()
+            .bg(rgb(BG_FIELD))
+            .rounded_md()
+            .border_1()
+            .border_color(if f.active { rgb(ACCENT) } else { rgb(BORDER) })
+            .text_sm()
+            .text_color(rgb(TEXT))
+            .child(text)
+            .track_focus(&focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.activate_field(id, window, cx);
+                }),
+            )
+            .on_key_down(cx.listener(move |this, ev, window, cx| {
+                this.field_key_down(id, ev, window, cx);
+            }))
+    }
+    pub(crate) fn labeled_field(&self, label: &str, id: FieldId, cx: &mut Context<Self>) -> Div {
+        let display = self.field_value(id);
+        // Long labels ("Name", "Text") need a wider gutter than "X"/"Y"/"#".
+        let label_w = if label.len() > 1 { 40.0 } else { 16.0 };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(label_w))
+                    .text_sm()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(label.to_string()),
+            )
+            .child(self.field(id, display, cx))
+    }
+    pub(crate) fn render_properties(&self, cx: &mut Context<Self>) -> Div {
+        let mut panel = div()
+            .w(px(264.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .bg(rgb(BG_PANEL))
+            .border_l_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(TEXT))
+                    .child("Properties".to_string()),
+            );
+
+        match self.single_selection() {
+            Some(sel) => {
+                let Some(node) = self.doc.find(sel).cloned() else {
+                    return panel;
+                };
+                panel = panel
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(format!("{} · id {}", node.kind.label(), node.id)),
+                    )
+                    .child(self.labeled_field("Name", FieldId::Name, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(self.labeled_field("X", FieldId::X, cx))
+                            .child(self.labeled_field("Y", FieldId::Y, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(self.labeled_field("W", FieldId::W, cx))
+                            .child(self.labeled_field("H", FieldId::H, cx)),
+                    );
+                if node.kind == NodeKind::Text {
+                    panel = panel.child(self.labeled_field("Text", FieldId::Text, cx));
+                }
+                // Fill swatches + hex field.
+                let mut swatches = div().flex().flex_row().gap_2();
+                for color in SWATCHES {
+                    let current = node.fill == color;
+                    swatches = swatches.child(
+                        div()
+                            .id(format!("swatch-{}", color.to_hex()))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded_md()
+                            .bg(to_gpui(color))
+                            .border_1()
+                            .border_color(if current {
+                                rgb(0xffffff)
+                            } else {
+                                rgb(BORDER)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(sel) = this.single_selection() {
+                                    this.history.commit(&this.doc);
+                                    this.doc.set_fill(sel, color);
+                                    this.status = format!("Fill {}", color.to_hex());
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                panel = panel
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child("Fill".to_string()),
+                    )
+                    .child(swatches)
+                    .child(self.labeled_field("#", FieldId::Hex, cx))
+                    .child(self.action_button("Delete", ActionKind::Delete, cx));
+            }
+            None => {
+                if self.selection.len() > 1 {
+                    panel = panel
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(TEXT))
+                                .child(format!("{} nodes selected", self.selection.len())),
+                        )
+                        .child(self.action_button("Delete", ActionKind::Delete, cx));
+                } else {
+                    panel = panel
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(TEXT_MUTED))
+                                .child("No selection".to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(
+                                    "Click a shape to select it. Drag on the canvas with a \
+                                     shape tool to create. Middle-drag or Space-drag to pan, \
+                                     Ctrl+wheel to zoom. Ctrl+S saves, Ctrl+E exports SVG."
+                                        .to_string(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(format!("{} nodes in document", self.doc.node_count())),
+                        );
+                }
+            }
+        }
+        panel
+    }
+}
