@@ -96,7 +96,14 @@ packages are wiped — re-install them with `./restore-deps.sh`
   frame); undo/redo (Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y); JSON save/load
   (`document.craft.json` in the working directory, Ctrl+S / Ctrl+O).
 - Layers panel lists nodes (indented for children), click to select,
-  double-click to rename.
+  double-click to rename. Header controls act on the selection:
+  **↑ Fwd / ↓ Back / ⇑ Front / ⇓ Rear** (sibling z-order) and
+  **⇥ Into frame / ⇤ Out** (reparenting, world position preserved).
+- **Duplicate (Ctrl+D)**, **copy/paste (Ctrl+C / Ctrl+V**, internal
+  clipboard — paste into a selected frame lands inside it, otherwise
+  as a sibling/root at +16/+16), **z-order (Ctrl+] / Ctrl+[**,
+  Ctrl+Shift+] / Ctrl+Shift+[ for front/back). Every operation is a
+  single undo step.
 - Properties panel edits name, x, y, w, h, fill colour (swatches + hex
   field), and text content for text nodes.
 - Export: **SVG** (`document.svg`, Ctrl+E / toolbar button), with frame
