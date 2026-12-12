@@ -231,7 +231,10 @@ fn drag_create_commits_and_selects_new_node(cx: &mut TestAppContext) {
         assert_eq!(app.selection.len(), 1);
         let node = app.doc.find(app.selection[0]).unwrap();
         assert_eq!(node.kind, NodeKind::Rectangle);
-        assert_eq!((node.x, node.y, node.w, node.h), (800.0, 100.0, 150.0, 150.0));
+        assert_eq!(
+            (node.x, node.y, node.w, node.h),
+            (800.0, 100.0, 150.0, 150.0)
+        );
         assert!(matches!(app.drag, Drag::None));
     });
 }
@@ -249,7 +252,10 @@ fn drag_create_release_outside_canvas_clamps(cx: &mut TestAppContext) {
         app.canvas_mouse_up(&up(2000.0, 2000.0), window, cx);
         assert_eq!(app.doc.node_count(), 5);
         let node = app.doc.find(app.selection[0]).unwrap();
-        assert_eq!((node.x, node.y, node.w, node.h), (700.0, 500.0, 300.0, 300.0));
+        assert_eq!(
+            (node.x, node.y, node.w, node.h),
+            (700.0, 500.0, 300.0, 300.0)
+        );
     });
 }
 
@@ -336,7 +342,10 @@ fn resize_handle_drag_resizes_node(cx: &mut TestAppContext) {
         app.canvas_mouse_move(&moved(380.0, 290.0), window, cx);
         app.canvas_mouse_up(&up(380.0, 290.0), window, cx);
         let node = app.doc.find(rect).unwrap();
-        assert_eq!((node.x, node.y, node.w, node.h), (140.0, 120.0, 240.0, 170.0));
+        assert_eq!(
+            (node.x, node.y, node.w, node.h),
+            (140.0, 120.0, 240.0, 170.0)
+        );
         assert!(matches!(app.drag, Drag::None));
     });
 }
@@ -369,7 +378,11 @@ fn ctrl_d_duplicates_with_offset_selects_clone_and_undoes(cx: &mut TestAppContex
         assert_eq!(app.selection.len(), 1);
         let clone = app.selection[0];
         assert_ne!(clone, rect);
-        assert_eq!(app.doc.parent_id(clone), Some(frame), "clone stays in frame");
+        assert_eq!(
+            app.doc.parent_id(clone),
+            Some(frame),
+            "clone stays in frame"
+        );
         let node = app.doc.find(clone).unwrap();
         assert_eq!((node.x, node.y), (156.0, 136.0), "starter rect +16/+16");
         // One Ctrl+Z removes exactly the duplicate.
@@ -476,7 +489,11 @@ fn ctrl_shift_e_exports_png_file(cx: &mut TestAppContext) {
         let mut ev = ctrl_key("e");
         ev.keystroke.modifiers.shift = true;
         app.on_key_down(&ev, window, cx);
-        assert!(app.status.contains("Exported PNG (2x)"), "status: {}", app.status);
+        assert!(
+            app.status.contains("Exported PNG (2x)"),
+            "status: {}",
+            app.status
+        );
     });
     let bytes = std::fs::read(&path).expect("document.png written");
     let _ = std::fs::remove_file(&path);

@@ -1,7 +1,6 @@
 #[allow(unused_imports)]
 use crate::*;
 
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Tool {
     Select,
@@ -115,7 +114,6 @@ pub(crate) enum Drag {
 // Paint data (cloned into the canvas paint closure each frame)
 // ---------------------------------------------------------------------------
 
-
 pub(crate) struct CraftApp {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) doc: Document,
@@ -135,7 +133,6 @@ pub(crate) struct CraftApp {
     pub(crate) canvas_rect: Rc<Cell<(f32, f32, f32, f32)>>,
 }
 
-
 impl CraftApp {
     pub(crate) fn new(cx: &mut App) -> Self {
         // Starter content so the first open is not an empty canvas.
@@ -143,7 +140,9 @@ impl CraftApp {
         let frame = doc.create(NodeKind::Frame, 100.0, 80.0, 640.0, 480.0);
         doc.create_child(frame, NodeKind::Rectangle, 140.0, 120.0, 200.0, 140.0);
         doc.create_child(frame, NodeKind::Ellipse, 400.0, 140.0, 160.0, 160.0);
-        let text = doc.create_child(frame, NodeKind::Text, 140.0, 320.0, 320.0, 40.0).unwrap();
+        let text = doc
+            .create_child(frame, NodeKind::Text, 140.0, 320.0, 320.0, 40.0)
+            .unwrap();
         doc.set_text(text, "Hello, Figcraft GPUI");
 
         Self {
@@ -441,7 +440,12 @@ impl CraftApp {
             FieldId::Hex => n.fill.to_hex(),
         }
     }
-    pub(crate) fn activate_field(&mut self, id: FieldId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn activate_field(
+        &mut self,
+        id: FieldId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(active) = self.active_field {
             if active != id {
                 self.commit_field(active);
@@ -543,7 +547,12 @@ impl CraftApp {
             }
         }
     }
-    pub(crate) fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_field.is_some() {
             return; // the focused field handles its own keys
         }
@@ -624,7 +633,12 @@ impl CraftApp {
             _ => {}
         }
     }
-    pub(crate) fn on_key_up(&mut self, ev: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_key_up(
+        &mut self,
+        ev: &KeyUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if (ev.keystroke.key == "space" || ev.keystroke.key == " ") && self.space_held {
             self.space_held = false;
             cx.notify();

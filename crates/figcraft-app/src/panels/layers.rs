@@ -28,13 +28,7 @@ impl CraftApp {
                 .py_1()
                 .pl(px(8.0 + depth as f32 * 16.0))
                 .bg(if selected { rgb(ACCENT) } else { rgb(BG_PANEL) })
-                .hover(|this| {
-                    this.bg(if selected {
-                        rgb(ACCENT)
-                    } else {
-                        rgb(0x2e2e32)
-                    })
-                })
+                .hover(|this| this.bg(if selected { rgb(ACCENT) } else { rgb(0x2e2e32) }))
                 .child(
                     div()
                         .w(px(18.0))
@@ -124,18 +118,26 @@ impl CraftApp {
                     .flex()
                     .flex_row()
                     .gap_1()
-                    .child(self.layer_control("layer-forward", "\u{2191} Fwd", cx, |app, cx| {
-                        app.apply_z_order(ZOrder::BringForward, cx)
-                    }))
-                    .child(self.layer_control("layer-backward", "\u{2193} Back", cx, |app, cx| {
-                        app.apply_z_order(ZOrder::SendBackward, cx)
-                    }))
-                    .child(self.layer_control("layer-front", "\u{21d1} Front", cx, |app, cx| {
-                        app.apply_z_order(ZOrder::BringToFront, cx)
-                    }))
-                    .child(self.layer_control("layer-rear", "\u{21d3} Rear", cx, |app, cx| {
-                        app.apply_z_order(ZOrder::SendToBack, cx)
-                    })),
+                    .child(
+                        self.layer_control("layer-forward", "\u{2191} Fwd", cx, |app, cx| {
+                            app.apply_z_order(ZOrder::BringForward, cx)
+                        }),
+                    )
+                    .child(
+                        self.layer_control("layer-backward", "\u{2193} Back", cx, |app, cx| {
+                            app.apply_z_order(ZOrder::SendBackward, cx)
+                        }),
+                    )
+                    .child(
+                        self.layer_control("layer-front", "\u{21d1} Front", cx, |app, cx| {
+                            app.apply_z_order(ZOrder::BringToFront, cx)
+                        }),
+                    )
+                    .child(
+                        self.layer_control("layer-rear", "\u{21d3} Rear", cx, |app, cx| {
+                            app.apply_z_order(ZOrder::SendToBack, cx)
+                        }),
+                    ),
             )
             .child(
                 div()
@@ -148,9 +150,11 @@ impl CraftApp {
                         cx,
                         |app, cx| app.reparent_selection_into_frame(cx),
                     ))
-                    .child(self.layer_control("layer-out", "\u{21e4} Out", cx, |app, cx| {
-                        app.reparent_selection_out(cx)
-                    })),
+                    .child(
+                        self.layer_control("layer-out", "\u{21e4} Out", cx, |app, cx| {
+                            app.reparent_selection_out(cx)
+                        }),
+                    ),
             )
     }
     pub(crate) fn render_layers(&self, cx: &mut Context<Self>) -> Div {

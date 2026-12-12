@@ -364,9 +364,7 @@ impl CraftApp {
                     .text_color(to_gpui(n.fill))
                     .child(n.text.clone());
                 match clip {
-                    None => out.push(
-                        div().absolute().left(px(sx)).top(px(sy)).child(text_el),
-                    ),
+                    None => out.push(div().absolute().left(px(sx)).top(px(sy)).child(text_el)),
                     Some((cx0, cy0, cw, ch)) => {
                         let (clip_sx, clip_sy) = self.world_to_screen(cx0, cy0);
                         out.push(
@@ -636,7 +634,15 @@ pub(crate) fn paint_canvas(bounds: Bounds<Pixels>, data: &PaintData, window: &mu
             accent,
             Default::default(),
         ));
-        let node = Node::new(item.id, item.kind, String::new(), item.x, item.y, item.w, item.h);
+        let node = Node::new(
+            item.id,
+            item.kind,
+            String::new(),
+            item.x,
+            item.y,
+            item.w,
+            item.h,
+        );
         for handle in Handle::ALL {
             let (hx, hy) = handle_position(&node, handle);
             let (hsx, hsy) = (sx(hx), sy(hy));

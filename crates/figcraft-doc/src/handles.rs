@@ -75,7 +75,15 @@ mod tests {
     use crate::NodeKind;
 
     fn node() -> Node {
-        Node::new(1, NodeKind::Rectangle, "R".into(), 100.0, 100.0, 200.0, 100.0)
+        Node::new(
+            1,
+            NodeKind::Rectangle,
+            "R".into(),
+            100.0,
+            100.0,
+            200.0,
+            100.0,
+        )
     }
 
     #[test]

@@ -12,7 +12,12 @@ pub fn to_svg(doc: &Document) -> String {
     let (x, y, w, h) = match doc.content_bounds() {
         Some((min_x, min_y, max_x, max_y)) => {
             // 40pt padding around the content.
-            (min_x - 40.0, min_y - 40.0, (max_x - min_x) + 80.0, (max_y - min_y) + 80.0)
+            (
+                min_x - 40.0,
+                min_y - 40.0,
+                (max_x - min_x) + 80.0,
+                (max_y - min_y) + 80.0,
+            )
         }
         None => (0.0, 0.0, 800.0, 600.0),
     };
@@ -51,7 +56,10 @@ fn write_node(out: &mut String, node: &crate::Node, depth: usize) {
                 "{indent}<clipPath id=\"clip-{}\"><rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" /></clipPath>\n",
                 node.id, node.x, node.y, node.w, node.h
             ));
-            out.push_str(&format!("{indent}<g clip-path=\"url(#clip-{})\">\n", node.id));
+            out.push_str(&format!(
+                "{indent}<g clip-path=\"url(#clip-{})\">\n",
+                node.id
+            ));
             for child in &node.children {
                 write_node(out, child, depth + 1);
             }
