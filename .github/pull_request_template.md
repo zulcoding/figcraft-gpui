@@ -24,9 +24,20 @@ cargo build --workspace
 - [ ] Bug fix includes a regression test
 - [ ] UI/canvas change smoke-tested (Xvfb or real display)
 
+## Scope lock
+
+- [ ] GPUI pin unchanged (v0.3.0 / 531fd5df), or pin change discussed
+      in an issue first (link: ___)
+- [ ] No unapproved `Cargo.toml` / `Cargo.lock` changes
+- [ ] No unbenchmarked performance claims (MB / ms / fps)
+- [ ] Evidence (screenshots/logs) attached in this PR description or
+      comments — no new committed `screenshots-*/` run folders
+- [ ] AI-generated code/review disclosed below
+
 ## Screenshots
 
-<!-- Required for UI/canvas changes. Delete if not applicable. -->
+<!-- Required for UI/canvas changes: attach here in the PR, do not
+     commit screenshots-*/ folders. Delete if not applicable. -->
 
 ## Known gaps / limits
 
