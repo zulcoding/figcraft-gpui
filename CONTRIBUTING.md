@@ -46,6 +46,9 @@ Aim for **0 warnings**.
   CI also gates `cargo fmt --all -- --check` (run `cargo fmt --all`
   before pushing) and
   `cargo clippy --workspace --all-targets -- -D warnings`.
+  Tip: `git config blame.ignoreRevsFile .git-blame-ignore-revs` makes
+  local `git blame` skip the repo-wide formatting commit (GitHub does
+  this automatically).
 - **GPUI is pinned** to tag `v0.3.0`, commit
   `531fd5df2f7fb9c6f8406f885c5254dfa5755ba9`. Do not change the pin
   without discussing it in an issue first — GPUI is pre-1.0 and breaks
