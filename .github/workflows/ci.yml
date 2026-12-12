@@ -23,19 +23,24 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Workspace is warning-free; keep it that way. Cargo caps lints for
-  # registry/git dependencies, so this only denies warnings in our own
-  # crates, not in GPUI or other dependencies.
-  RUSTFLAGS: "-D warnings"
 
 jobs:
   check-test:
     name: cargo check + test
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # Job-level so check/clippy/test share one fingerprint (no
+      # recompile between steps) and warnings in #[cfg(test)] code
+      # are denied too. Cargo caps lints for registry/git deps, so
+      # this only denies warnings in our own crates, not GPUI's.
+      RUSTFLAGS: "-D warnings"
+      DEBIAN_FRONTEND: noninteractive
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       # System libraries GPUI (font-kit / wayland / x11 features) needs
       # to compile and link on Linux. Same set verified on the InstaBox
@@ -57,20 +62,27 @@ jobs:
             libxkbcommon-x11-dev \
             mesa-vulkan-drivers
 
-      # Rust 1.100.1 exactly: the project requirement (see
-      # CONTRIBUTING.md). Older toolchains (e.g. 1.99) fail to build
-      # GPUI's macros (unstable `trim_prefix_suffix`, error[E0658]).
-      - name: Install Rust 1.100.1
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+      # Rust version comes from rust-toolchain.toml (single source
+      # of truth, 1.100.1 + clippy): setup-rust-toolchain installs
+      # the toolchain file when no `toolchain` input is given, and
+      # would ignore the file if one were provided.
+      - name: Install Rust (rust-toolchain.toml)
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
         with:
-          toolchain: "1.100.1"
           cache: false
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: cargo check
-        run: cargo check --workspace --locked
+        run: cargo check --workspace --all-targets --locked
 
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # NOTE: `cargo fmt --all -- --check` is deliberately not gated
+      # yet: at hardening time it reported 37 diff hunks across 12
+      # files (467 diff lines). Reformatting the whole codebase
+      # belongs in its own PR, after which this gate should be added.
       - name: cargo test
         run: cargo test --workspace --locked
