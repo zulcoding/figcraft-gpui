@@ -6,6 +6,7 @@
 
 mod color;
 mod document;
+mod edit;
 mod geom;
 mod handles;
 mod history;
@@ -14,6 +15,7 @@ mod svg;
 
 pub use color::Color;
 pub use document::Document;
+pub use edit::{Clipboard, ZOrder, DUPLICATE_OFFSET};
 pub use geom::{
     clamp_point_to_rect, clipped_child_rect, combine_clip, intersect_rect, normalize_rect, Rect,
 };
