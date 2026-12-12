@@ -1,0 +1,17 @@
+[package]
+name = "figcraft-app"
+version = "0.1.0"
+edition = "2021"
+description = "Figcraft-GPUI MVP: Figma-like canvas app in Rust-only GPUI"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "figcraft-gpui"
+path = "src/main.rs"
+
+[dependencies]
+figcraft-doc = { path = "../figcraft-doc" }
+# GPUI v0.3.0 — exact pin recorded in README.md and TASK-MVP-001.md.
+# crates.io gpui 0.2.2 is stale; the standalone repo is the source of truth.
+gpui = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0", features = ["font-kit", "wayland", "x11"] }

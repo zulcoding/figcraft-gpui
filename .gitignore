@@ -1,0 +1,16 @@
+# Rust build output
+target/
+
+# Reference clone only — not our code
+upstream-figcraft/
+
+# Pre-git manual backups
+backup-mvp2/
+
+# Transient document outputs from running the app
+document.craft.json
+document.svg
+*.craft.json
+
+# Transfer tarball used for InstaBox migration
+figcraft-gpui-mvp.tar.gz

@@ -1,0 +1,139 @@
+# Figcraft GPUI — MVP
+
+A Figma-like design canvas, built in **Rust-only GPUI** — no Electron, no
+webview, no JavaScript/TypeScript anywhere in the app. The UI is drawn by
+[GPUI](https://github.com/zed-industries/gpui) (the GPU-accelerated UI
+framework behind Zed, and behind Discord's new native client), so the whole
+app is one native binary.
+
+This is a clean-room, Figcraft-*inspired* MVP. It is **not** Figcraft itself.
+
+## How this differs from upstream Figcraft
+
+Upstream Figcraft ([github.com/storytold/figcraft](https://github.com/storytold/figcraft),
+~5,925 stars, early alpha) is also Rust, but its UI is built on
+**egui + tiny-skia** (see `upstream-figcraft/`, kept here for reference only
+— do not build it as our app, do not copy its code wholesale).
+
+Our version replaces that whole UI layer with **GPUI**:
+
+|  | Upstream Figcraft | This MVP |
+|---|---|---|
+| UI framework | egui (immediate-mode, CPU raster via tiny-skia) | GPUI (retained elements, GPU-drawn quads/paths) |
+| App shell | egui app + web (WASM) + server | Single native GPUI desktop window |
+| Document model | `figcraft-doc` etc. (egui-era crates) | New pure-Rust `figcraft-doc` crate, no UI dependency |
+
+The document model here is deliberately independent of GPUI so it can be
+unit-tested without a window.
+
+## GPUI pin (exact)
+
+- **Tag:** `v0.3.0`
+- **Commit:** `531fd5df2f7fb9c6f8406f885c5254dfa5755ba9`
+- **Repo:** `https://github.com/zed-industries/gpui`
+- Declared in `crates/figcraft-app/Cargo.toml` as a git dependency with
+  `tag = "v0.3.0"` (Cargo.lock records the exact commit). Never a moving
+  branch. GPUI is pre-1.0 and breaks API frequently, so the pin matters:
+  all UI code was written against the examples at this exact version
+  (`crates/gpui/examples/{hello_world,painting,input}.rs`).
+
+Note: crates.io `gpui 0.2.2` is stale (Oct 2025); the standalone repo is
+the source of truth. Linux needs the `font-kit`, `wayland` and `x11`
+features (enabled in `Cargo.toml`).
+
+## How to run
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo run -p figcraft-app
+```
+
+Build / test everything:
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo check --workspace
+cargo test --workspace
+cargo build --workspace
+```
+
+Linux system dependencies: fontconfig, freetype, libvulkan1,
+wayland-dev, x11-dev, libxkbcommon-dev, gcc, pkg-config. Two of these
+were NOT present on this VM and had to be installed during the build
+(`apt-get install libxkbcommon-x11-dev mesa-vulkan-drivers` — the first
+fixes a linker error for `-lxkbcommon-x11`, the second provides the
+lavapipe software Vulkan ICD so GPUI/wgpu finds an adapter). The VM has
+no display server, so the app can be smoke-tested under Xvfb:
+`xvfb-run -a cargo run -p figcraft-app`. After a VM restart those two apt
+packages are wiped — re-install them with `./restore-deps.sh`
+(`./restore-deps.sh --check-only` just reports their status).
+
+## What the MVP does
+
+- 1280×800 dark Figma-like shell: top toolbar, left **Layers** panel,
+  right **Properties** panel, central canvas.
+- Infinite canvas with dot grid; pan (middle-drag or Space-drag), zoom
+  (Ctrl+wheel, clamped 10%–800%), zoom buttons in the toolbar.
+- Tools (toolbar or keys): **Select (V), Frame (F), Rectangle (R),
+  Ellipse (O), Text (T)**. Drag on canvas to create; shapes dragged
+  inside a frame become children of that frame.
+- Select / move / resize (8 handles) / marquee-select / Shift-click
+  multi-select; **Delete** key deletes; arrow keys nudge (Shift = ×10).
+- Document model in `crates/figcraft-doc` (pure Rust, no GPUI): nodes
+  with id, kind, x/y/w/h, fill, name, text; parent/children for frames;
+  hit-testing (ellipse uses the ellipse equation, children beat their
+  frame); undo/redo (Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y); JSON save/load
+  (`document.craft.json` in the working directory, Ctrl+S / Ctrl+O).
+- Layers panel lists nodes (indented for children), click to select,
+  double-click to rename.
+- Properties panel edits name, x, y, w, h, fill colour (swatches + hex
+  field), and text content for text nodes.
+- Export: **SVG** (`document.svg`, Ctrl+E / toolbar button), with frame
+  children clipped via `<clipPath>`.
+- Frame children are **clipped to frame bounds** on canvas (GPUI content
+  mask; text overlays via an overflow-hidden wrapper). Selection outlines
+  are not clipped, so a spilling child stays selectable.
+- A create/marquee drag whose mouse-up lands **outside the canvas**
+  commits with the release position clamped to the canvas rect
+  (`on_mouse_up_out`), instead of being silently dropped.
+- Starter document on first open: one frame with a rectangle, an
+  ellipse and a "Hello, Figcraft GPUI" text node.
+
+## Explicitly out of scope for this MVP
+
+- Auto-layout
+- Components / variants / styles
+- Vector networks / pen tool / boolean ops
+- Prototyping / interactions
+- Multiplayer / collaboration / CRDT sync
+- `.fig` import (or any Figma file import)
+- PNG export (SVG only for now; deferred to a separate spike —
+  recommended approach: SVG -> resvg + tiny-skia -> PNG in a separate
+  `figcraft-export` crate; not part of MVP-2 hardening)
+- Text editing on-canvas with IME (text content is edited via the
+  Properties panel; the mini text fields support basic Latin typing,
+  Backspace, Enter to commit, Escape to cancel — no IME/composition)
+
+## Performance
+
+No performance claims are made for this MVP. Nothing here has been
+benchmarked on this machine, so there are no MB / ms / fps numbers to
+report. (Do not quote Discord/GPUI marketing numbers for this app.)
+
+## Layout
+
+```
+figcraft-gpui/
+├── Cargo.toml                  # workspace
+├── README.md                   # this file
+├── TASK-MVP-001.md             # MVP task record (status, pin, evidence)
+├── TASK-MVP-002.md             # MVP-2 hardening record + live-test evidence
+├── screenshots-mvp2/           # MVP-2 Xvfb screenshots
+├── upstream-figcraft/          # REFERENCE ONLY — upstream repo, untouched
+├── crates/
+│   ├── figcraft-doc/           # pure-Rust document model + tests
+│   │   └── src/{lib,color,node,document,geom,handles,history,svg}.rs
+│   └── figcraft-app/           # GPUI binary (figcraft-gpui)
+│       └── src/main.rs
+└── target/                     # cargo build output (not committed)
+```

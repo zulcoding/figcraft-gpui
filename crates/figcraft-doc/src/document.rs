@@ -1,0 +1,349 @@
+use serde::{Deserialize, Serialize};
+
+use crate::{Color, Node, NodeKind};
+
+/// The document: a tree of nodes. Top-level nodes are in `nodes`;
+/// frames hold their own `children`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Document {
+    pub nodes: Vec<Node>,
+    /// Monotonic id counter; always greater than every id in the tree.
+    pub next_id: u64,
+}
+
+impl Document {
+    pub fn new() -> Self {
+        Self { nodes: Vec::new(), next_id: 1 }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn default_name(&self, kind: NodeKind) -> String {
+        let count = self.flatten().iter().filter(|n| n.kind == kind).count() + 1;
+        format!("{} {}", kind.label(), count)
+    }
+
+    /// Create a top-level node and return its id.
+    pub fn create(&mut self, kind: NodeKind, x: f32, y: f32, w: f32, h: f32) -> u64 {
+        let name = self.default_name(kind);
+        let id = self.alloc_id();
+        self.nodes.push(Node::new(id, kind, name, x, y, w, h));
+        id
+    }
+
+    /// Create a child node inside the frame `parent_id`. Returns the new
+    /// id, or `None` if the parent does not exist or is not a frame.
+    pub fn create_child(
+        &mut self,
+        parent_id: u64,
+        kind: NodeKind,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) -> Option<u64> {
+        let name = self.default_name(kind);
+        let id = self.alloc_id();
+        let parent = self.find_mut(parent_id)?;
+        if parent.kind != NodeKind::Frame {
+            return None;
+        }
+        parent.children.push(Node::new(id, kind, name, x, y, w, h));
+        Some(id)
+    }
+
+    /// Depth-first list of all nodes (parents before children).
+    pub fn flatten(&self) -> Vec<&Node> {
+        let mut out = Vec::new();
+        fn walk<'a>(nodes: &'a [Node], out: &mut Vec<&'a Node>) {
+            for n in nodes {
+                out.push(n);
+                walk(&n.children, out);
+            }
+        }
+        walk(&self.nodes, &mut out);
+        out
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.flatten().len()
+    }
+
+    pub fn find(&self, id: u64) -> Option<&Node> {
+        fn walk<'a>(nodes: &'a [Node], id: u64) -> Option<&'a Node> {
+            for n in nodes {
+                if n.id == id {
+                    return Some(n);
+                }
+                if let Some(found) = walk(&n.children, id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        walk(&self.nodes, id)
+    }
+
+    pub fn find_mut(&mut self, id: u64) -> Option<&mut Node> {
+        fn walk<'a>(nodes: &'a mut [Node], id: u64) -> Option<&'a mut Node> {
+            for n in nodes {
+                if n.id == id {
+                    return Some(n);
+                }
+                if let Some(found) = walk(&mut n.children, id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        walk(&mut self.nodes, id)
+    }
+
+    /// Remove a node (and its subtree) from the document.
+    pub fn remove(&mut self, id: u64) -> Option<Node> {
+        fn walk(nodes: &mut Vec<Node>, id: u64) -> Option<Node> {
+            let mut i = 0;
+            while i < nodes.len() {
+                if nodes[i].id == id {
+                    return Some(nodes.remove(i));
+                }
+                if let Some(found) = walk(&mut nodes[i].children, id) {
+                    return Some(found);
+                }
+                i += 1;
+            }
+            None
+        }
+        walk(&mut self.nodes, id)
+    }
+
+    /// Move a node by a delta; children of a frame move with it.
+    pub fn move_node(&mut self, id: u64, dx: f32, dy: f32) {
+        if let Some(n) = self.find_mut(id) {
+            Self::move_subtree(n, dx, dy);
+        }
+    }
+
+    fn move_subtree(n: &mut Node, dx: f32, dy: f32) {
+        n.x += dx;
+        n.y += dy;
+        for c in &mut n.children {
+            Self::move_subtree(c, dx, dy);
+        }
+    }
+
+    /// Set a node's rect (position + size), clamped to a minimum of 1pt.
+    pub fn set_rect(&mut self, id: u64, x: f32, y: f32, w: f32, h: f32) {
+        if let Some(n) = self.find_mut(id) {
+            n.x = x;
+            n.y = y;
+            n.w = w.max(1.0);
+            n.h = h.max(1.0);
+        }
+    }
+
+    pub fn set_fill(&mut self, id: u64, fill: Color) {
+        if let Some(n) = self.find_mut(id) {
+            n.fill = fill;
+        }
+    }
+
+    pub fn set_name(&mut self, id: u64, name: &str) {
+        if let Some(n) = self.find_mut(id) {
+            n.name = name.to_string();
+        }
+    }
+
+    pub fn set_text(&mut self, id: u64, text: &str) {
+        if let Some(n) = self.find_mut(id) {
+            n.text = text.to_string();
+        }
+    }
+
+    /// Topmost node at a document-space point, or `None`.
+    /// Later siblings are on top; children are on top of their frame.
+    pub fn hit_test(&self, px: f32, py: f32) -> Option<u64> {
+        fn walk(nodes: &[Node], px: f32, py: f32) -> Option<u64> {
+            for n in nodes.iter().rev() {
+                if let Some(hit) = walk(&n.children, px, py) {
+                    return Some(hit);
+                }
+                if n.contains(px, py) {
+                    return Some(n.id);
+                }
+            }
+            None
+        }
+        walk(&self.nodes, px, py)
+    }
+
+    /// Parent id of a node, or `None` for top-level nodes / unknown ids.
+    pub fn parent_id(&self, id: u64) -> Option<u64> {
+        fn walk(nodes: &[Node], id: u64, parent: Option<u64>) -> Option<u64> {
+            for n in nodes {
+                if n.id == id {
+                    return parent;
+                }
+                if let Some(found) = walk(&n.children, id, Some(n.id)) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        walk(&self.nodes, id, None)
+    }
+
+    /// Bounding box of all nodes, or `None` for an empty document.
+    pub fn content_bounds(&self) -> Option<(f32, f32, f32, f32)> {
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        for n in self.flatten() {
+            min_x = min_x.min(n.x);
+            min_y = min_y.min(n.y);
+            max_x = max_x.max(n.right());
+            max_y = max_y.max(n.bottom());
+        }
+        if min_x == f32::MAX {
+            None
+        } else {
+            Some((min_x, min_y, max_x, max_y))
+        }
+    }
+
+    /// Serialize the document to pretty JSON (`.craft.json` format).
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
+        let mut doc: Self = serde_json::from_str(s)?;
+        // Keep the id counter ahead of any id present in the file.
+        let max = doc.flatten().iter().map(|n| n.id).max().unwrap_or(0);
+        doc.next_id = doc.next_id.max(max + 1);
+        Ok(doc)
+    }
+
+    pub fn save(&self, path: &std::path::Path) -> Result<(), std::io::Error> {
+        let json = self.to_json().map_err(std::io::Error::other)?;
+        std::fs::write(path, json)
+    }
+
+    pub fn load(path: &std::path::Path) -> Result<Self, std::io::Error> {
+        let s = std::fs::read_to_string(path)?;
+        Self::from_json(&s).map_err(std::io::Error::other)
+    }
+
+    /// SVG export (see `svg.rs`).
+    pub fn to_svg(&self) -> String {
+        crate::svg::to_svg(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NodeKind;
+
+    #[test]
+    fn create_find_remove() {
+        let mut doc = Document::new();
+        let a = doc.create(NodeKind::Rectangle, 0.0, 0.0, 100.0, 50.0);
+        let b = doc.create(NodeKind::Ellipse, 200.0, 0.0, 80.0, 80.0);
+        assert_eq!(doc.node_count(), 2);
+        assert_eq!(doc.find(a).unwrap().name, "Rectangle 1");
+        assert_eq!(doc.find(b).unwrap().kind, NodeKind::Ellipse);
+        assert!(doc.remove(a).is_some());
+        assert_eq!(doc.node_count(), 1);
+        assert!(doc.find(a).is_none());
+        assert!(doc.remove(9999).is_none());
+    }
+
+    #[test]
+    fn frame_children_move_together() {
+        let mut doc = Document::new();
+        let frame = doc.create(NodeKind::Frame, 0.0, 0.0, 400.0, 300.0);
+        let child = doc.create_child(frame, NodeKind::Rectangle, 10.0, 10.0, 50.0, 50.0).unwrap();
+        doc.move_node(frame, 100.0, 50.0);
+        let c = doc.find(child).unwrap();
+        assert_eq!((c.x, c.y), (110.0, 60.0));
+        assert_eq!(doc.find(frame).unwrap().x, 100.0);
+    }
+
+    #[test]
+    fn hit_test_topmost_wins() {
+        let mut doc = Document::new();
+        let _bottom = doc.create(NodeKind::Rectangle, 0.0, 0.0, 100.0, 100.0);
+        let top = doc.create(NodeKind::Rectangle, 50.0, 50.0, 100.0, 100.0);
+        assert_eq!(doc.hit_test(75.0, 75.0), Some(top));
+        assert_eq!(doc.hit_test(25.0, 25.0), Some(_bottom));
+        assert_eq!(doc.hit_test(500.0, 500.0), None);
+    }
+
+    #[test]
+    fn hit_test_prefers_child_over_frame() {
+        let mut doc = Document::new();
+        let frame = doc.create(NodeKind::Frame, 0.0, 0.0, 400.0, 300.0);
+        let child = doc.create_child(frame, NodeKind::Rectangle, 10.0, 10.0, 50.0, 50.0).unwrap();
+        assert_eq!(doc.hit_test(20.0, 20.0), Some(child));
+        assert_eq!(doc.hit_test(200.0, 200.0), Some(frame));
+    }
+
+    #[test]
+    fn json_round_trip() {
+        let mut doc = Document::new();
+        let frame = doc.create(NodeKind::Frame, 0.0, 0.0, 400.0, 300.0);
+        doc.create_child(frame, NodeKind::Text, 10.0, 10.0, 120.0, 32.0).unwrap();
+        doc.create(NodeKind::Ellipse, 500.0, 10.0, 60.0, 60.0);
+        let json = doc.to_json().unwrap();
+        let back = Document::from_json(&json).unwrap();
+        assert_eq!(back.node_count(), 3);
+        assert_eq!(back.to_json().unwrap(), json);
+        // Ids keep increasing after load.
+        let mut back = back;
+        let id = back.create(NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0);
+        assert!(id > 3);
+    }
+
+    #[test]
+    fn svg_export_contains_shapes() {
+        let mut doc = Document::new();
+        doc.create(NodeKind::Rectangle, 10.0, 20.0, 100.0, 50.0);
+        doc.create(NodeKind::Ellipse, 200.0, 20.0, 60.0, 40.0);
+        let text = doc.create(NodeKind::Text, 10.0, 100.0, 120.0, 32.0);
+        doc.set_text(text, "Hello <world> & friends");
+        let svg = doc.to_svg();
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("<rect"));
+        assert!(svg.contains("<ellipse"));
+        assert!(svg.contains("Hello &lt;world&gt; &amp; friends"));
+    }
+
+    #[test]
+    fn svg_export_does_not_duplicate_frame_children() {
+        let mut doc = Document::new();
+        let frame = doc.create(NodeKind::Frame, 0.0, 0.0, 400.0, 300.0);
+        doc.create_child(frame, NodeKind::Rectangle, 10.0, 10.0, 50.0, 50.0).unwrap();
+        let svg = doc.to_svg();
+        // The child rect must appear exactly once (nested under its frame).
+        assert_eq!(svg.matches("<rect x=\"10.0\"").count(), 1);
+        // frame rect + clipPath rect + one child rect.
+        assert_eq!(svg.matches("<rect").count(), 3);
+    }
+
+    #[test]
+    fn svg_export_clips_frame_children() {
+        let mut doc = Document::new();
+        let frame = doc.create(NodeKind::Frame, 0.0, 0.0, 400.0, 300.0);
+        doc.create_child(frame, NodeKind::Rectangle, 350.0, 250.0, 200.0, 200.0)
+            .unwrap();
+        let svg = doc.to_svg();
+        assert!(svg.contains(&format!("<clipPath id=\"clip-{frame}\">")));
+        assert!(svg.contains(&format!("clip-path=\"url(#clip-{frame})\"")));
+    }
+}
