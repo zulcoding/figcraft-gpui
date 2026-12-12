@@ -1,0 +1,342 @@
+//! Headless interaction tests (`#[gpui::test]` / `TestAppContext`).
+//!
+//! These port the key Xvfb/xdotool state-machine checks (pan, zoom,
+//! marquee, Shift-select, Delete, drag-create clamping, degenerate
+//! drags, tool switching, move/resize, undo/redo) to deterministic
+//! tests that run inside `cargo test` with no display server.
+//!
+//! Approach: a real `CraftApp` entity in a `VisualTestContext` window,
+//! driving the exact handler methods the canvas element calls
+//! (`canvas_mouse_down/move/up`, `canvas_scroll`, `on_key_down/up`)
+//! with constructed GPUI events. No app behavior was changed for
+//! testability; the only seam is setting `canvas_rect`/`pan`/`zoom`
+//! to known values inside the same update closure that drives the
+//! handlers, so a redraw cannot overwrite the canvas rect mid-gesture.
+//!
+//! Not covered here (still Xvfb/manual): actual painting/pixels,
+//! frame clipping visuals, text overlay rendering, focus/IME, and
+//! GPUI element hit-routing (`on_mouse_up_out` delivery itself — the
+//! clamp-on-release logic it feeds is covered below).
+
+use crate::*;
+use gpui::{Entity, Keystroke, Modifiers, TestAppContext, VisualTestContext};
+
+/// Canvas rect used by every test: origin (0,0), 1000x800, pan (0,0),
+/// zoom 1.0 — so screen coords == world coords unless a test says so.
+fn setup(cx: &mut TestAppContext) -> (Entity<CraftApp>, &mut VisualTestContext) {
+    cx.add_window_view(|_window, cx| CraftApp::new(cx))
+}
+
+fn reset_viewport(app: &mut CraftApp) {
+    app.canvas_rect.set((0.0, 0.0, 1000.0, 800.0));
+    app.pan = (0.0, 0.0);
+    app.zoom = 1.0;
+}
+
+fn down(x: f32, y: f32) -> MouseDownEvent {
+    MouseDownEvent {
+        button: MouseButton::Left,
+        position: point(px(x), px(y)),
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    }
+}
+
+fn down_shift(x: f32, y: f32) -> MouseDownEvent {
+    MouseDownEvent {
+        modifiers: Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        ..down(x, y)
+    }
+}
+
+fn moved(x: f32, y: f32) -> MouseMoveEvent {
+    MouseMoveEvent {
+        position: point(px(x), px(y)),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    }
+}
+
+fn up(x: f32, y: f32) -> MouseUpEvent {
+    MouseUpEvent {
+        button: MouseButton::Left,
+        position: point(px(x), px(y)),
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    }
+}
+
+fn key(name: &str) -> KeyDownEvent {
+    KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: Modifiers::default(),
+            key: name.to_string(),
+            key_char: None,
+        },
+        is_held: false,
+        prefer_character_input: false,
+    }
+}
+
+fn id_of_kind(app: &CraftApp, kind: NodeKind) -> u64 {
+    app.doc
+        .flatten()
+        .iter()
+        .find(|n| n.kind == kind)
+        .map(|n| n.id)
+        .expect("starter doc has one node of each kind")
+}
+
+#[gpui::test]
+fn pan_space_drag_exact_offset(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.space_held = true;
+        app.canvas_mouse_down(&down(100.0, 100.0), window, cx);
+        app.canvas_mouse_move(&moved(200.0, 150.0), window, cx);
+        app.canvas_mouse_up(&up(200.0, 150.0), window, cx);
+        assert_eq!(app.pan, (100.0, 50.0));
+        assert!(matches!(app.drag, Drag::None), "pan drag must reset");
+    });
+}
+
+#[gpui::test]
+fn pan_middle_drag_and_release_resets(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let mut ev = down(300.0, 300.0);
+        ev.button = MouseButton::Middle;
+        app.canvas_mouse_down_middle(&ev, window, cx);
+        app.canvas_mouse_move(&moved(260.0, 340.0), window, cx);
+        let mut release = up(260.0, 340.0);
+        release.button = MouseButton::Middle;
+        app.canvas_mouse_up(&release, window, cx);
+        assert_eq!(app.pan, (-40.0, 40.0));
+        assert!(matches!(app.drag, Drag::None), "middle-pan must not leak");
+        // A later buttonless move must not keep panning.
+        app.canvas_mouse_move(&moved(500.0, 500.0), window, cx);
+        assert_eq!(app.pan, (-40.0, 40.0));
+    });
+}
+
+#[gpui::test]
+fn zoom_clamp_and_anchor_invariant(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        // World point under the anchor must stay under the anchor.
+        let anchor = (400.0, 300.0);
+        let before = app.screen_to_world(anchor.0, anchor.1);
+        app.zoom_at(anchor.0, anchor.1, 2.0);
+        assert_eq!(app.zoom, 2.0);
+        let after = app.screen_to_world(anchor.0, anchor.1);
+        assert!((before.0 - after.0).abs() < 0.001);
+        assert!((before.1 - after.1).abs() < 0.001);
+        // Clamps: 10%..800%.
+        app.zoom_at(anchor.0, anchor.1, 100.0);
+        assert_eq!(app.zoom, 8.0);
+        app.zoom_at(anchor.0, anchor.1, 0.0001);
+        assert_eq!(app.zoom, 0.1);
+        // Ctrl+wheel up (positive lines delta) zooms IN (MVP-2 bug).
+        reset_viewport(app);
+        let ev = ScrollEvent {
+            position: point(px(400.0), px(300.0)),
+            delta: ScrollDelta::Lines(point(0.0, 3.0)),
+            modifiers: Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        app.canvas_scroll(&ev, window, cx);
+        assert!(app.zoom > 1.0, "wheel-up must zoom in, got {}", app.zoom);
+    });
+}
+
+#[gpui::test]
+fn marquee_selects_intersecting_nodes(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        // Start on empty canvas, marquee over the whole starter frame.
+        app.canvas_mouse_down(&down(50.0, 50.0), window, cx);
+        app.canvas_mouse_move(&moved(800.0, 620.0), window, cx);
+        app.canvas_mouse_up(&up(800.0, 620.0), window, cx);
+        assert_eq!(app.selection.len(), 4, "frame + 3 children");
+        assert!(matches!(app.drag, Drag::None));
+    });
+}
+
+#[gpui::test]
+fn shift_click_multi_select_and_toggle(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let rect = id_of_kind(app, NodeKind::Rectangle);
+        let ellipse = id_of_kind(app, NodeKind::Ellipse);
+        // Click rectangle centre (140..340, 120..260).
+        app.canvas_mouse_down(&down(240.0, 190.0), window, cx);
+        app.canvas_mouse_up(&up(240.0, 190.0), window, cx);
+        assert_eq!(app.selection, vec![rect]);
+        // Shift-click ellipse centre (400..560, 140..300) adds it.
+        app.canvas_mouse_down(&down_shift(480.0, 220.0), window, cx);
+        app.canvas_mouse_up(&up(480.0, 220.0), window, cx);
+        assert_eq!(app.selection.len(), 2);
+        assert!(app.selection.contains(&rect) && app.selection.contains(&ellipse));
+        // Shift-click rectangle again toggles it off.
+        app.canvas_mouse_down(&down_shift(240.0, 190.0), window, cx);
+        app.canvas_mouse_up(&up(240.0, 190.0), window, cx);
+        assert_eq!(app.selection, vec![ellipse]);
+    });
+}
+
+#[gpui::test]
+fn delete_selection_undo_redo(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, _window, cx| {
+        reset_viewport(app);
+        app.selection = vec![
+            id_of_kind(app, NodeKind::Rectangle),
+            id_of_kind(app, NodeKind::Ellipse),
+        ];
+        app.delete_selection(cx);
+        assert_eq!(app.doc.node_count(), 2);
+        assert!(app.selection.is_empty());
+        app.undo(cx);
+        assert_eq!(app.doc.node_count(), 4);
+        app.redo(cx);
+        assert_eq!(app.doc.node_count(), 2);
+        app.undo(cx);
+        assert_eq!(app.doc.node_count(), 4);
+    });
+}
+
+#[gpui::test]
+fn drag_create_commits_and_selects_new_node(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.set_tool(Tool::Rectangle, cx);
+        // Empty area right of the starter frame: top-level node.
+        app.canvas_mouse_down(&down(800.0, 100.0), window, cx);
+        app.canvas_mouse_move(&moved(950.0, 250.0), window, cx);
+        app.canvas_mouse_up(&up(950.0, 250.0), window, cx);
+        assert_eq!(app.doc.node_count(), 5);
+        assert_eq!(app.selection.len(), 1);
+        let node = app.doc.find(app.selection[0]).unwrap();
+        assert_eq!(node.kind, NodeKind::Rectangle);
+        assert_eq!((node.x, node.y, node.w, node.h), (800.0, 100.0, 150.0, 150.0));
+        assert!(matches!(app.drag, Drag::None));
+    });
+}
+
+#[gpui::test]
+fn drag_create_release_outside_canvas_clamps(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app); // canvas world rect: (0,0,1000,800)
+        app.set_tool(Tool::Rectangle, cx);
+        app.canvas_mouse_down(&down(700.0, 500.0), window, cx);
+        app.canvas_mouse_move(&moved(900.0, 700.0), window, cx);
+        // Release far outside the canvas (on_mouse_up_out path): the
+        // commit position clamps to the canvas corner (1000, 800).
+        app.canvas_mouse_up(&up(2000.0, 2000.0), window, cx);
+        assert_eq!(app.doc.node_count(), 5);
+        let node = app.doc.find(app.selection[0]).unwrap();
+        assert_eq!((node.x, node.y, node.w, node.h), (700.0, 500.0, 300.0, 300.0));
+    });
+}
+
+#[gpui::test]
+fn degenerate_drag_does_not_commit_and_resets(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.set_tool(Tool::Rectangle, cx);
+        app.canvas_mouse_down(&down(800.0, 100.0), window, cx);
+        app.canvas_mouse_up(&up(802.0, 102.0), window, cx); // 2x2 < 4x4
+        assert_eq!(app.doc.node_count(), 4, "degenerate create must not commit");
+        assert!(matches!(app.drag, Drag::None));
+        // Degenerate marquee commits nothing (empty-canvas mousedown
+        // already cleared the selection; the 1x1 release adds nothing).
+        app.set_tool(Tool::Select, cx);
+        app.selection = vec![id_of_kind(app, NodeKind::Rectangle)];
+        app.canvas_mouse_down(&down(50.0, 50.0), window, cx);
+        app.canvas_mouse_up(&up(51.0, 51.0), window, cx);
+        assert!(app.selection.is_empty());
+        assert!(matches!(app.drag, Drag::None));
+    });
+}
+
+#[gpui::test]
+fn tool_switching_via_keys(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        for (name, tool) in [
+            ("r", Tool::Rectangle),
+            ("f", Tool::Frame),
+            ("o", Tool::Ellipse),
+            ("t", Tool::Text),
+            ("v", Tool::Select),
+        ] {
+            app.on_key_down(&key(name), window, cx);
+            assert_eq!(app.tool, tool, "key {name}");
+        }
+        // Space (Linux GPUI reports "space") arms pan; key-up disarms.
+        app.on_key_down(&key("space"), window, cx);
+        assert!(app.space_held);
+        app.on_key_up(
+            &KeyUpEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: "space".to_string(),
+                    key_char: None,
+                },
+            },
+            window,
+            cx,
+        );
+        assert!(!app.space_held);
+    });
+}
+
+#[gpui::test]
+fn move_drag_moves_node_and_undo_restores(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let rect = id_of_kind(app, NodeKind::Rectangle);
+        app.canvas_mouse_down(&down(240.0, 190.0), window, cx);
+        app.canvas_mouse_move(&moved(270.0, 210.0), window, cx);
+        app.canvas_mouse_up(&up(270.0, 210.0), window, cx);
+        let node = app.doc.find(rect).unwrap();
+        assert_eq!((node.x, node.y), (170.0, 140.0), "+30/+20 move");
+        app.undo(cx);
+        let node = app.doc.find(rect).unwrap();
+        assert_eq!((node.x, node.y), (140.0, 120.0), "undo restores");
+    });
+}
+
+#[gpui::test]
+fn resize_handle_drag_resizes_node(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let rect = id_of_kind(app, NodeKind::Rectangle);
+        app.selection = vec![rect];
+        // Bottom-right handle of rect (140,120,200,140) is (340,260).
+        app.canvas_mouse_down(&down(340.0, 260.0), window, cx);
+        app.canvas_mouse_move(&moved(380.0, 290.0), window, cx);
+        app.canvas_mouse_up(&up(380.0, 290.0), window, cx);
+        let node = app.doc.find(rect).unwrap();
+        assert_eq!((node.x, node.y, node.w, node.h), (140.0, 120.0, 240.0, 170.0));
+        assert!(matches!(app.drag, Drag::None));
+    });
+}
