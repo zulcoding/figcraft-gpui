@@ -3,4 +3,5 @@ resolver = "2"
 members = [
     "crates/figcraft-doc",
     "crates/figcraft-app",
+    "crates/figcraft-export",
 ]
