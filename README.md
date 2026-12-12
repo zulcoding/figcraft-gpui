@@ -128,12 +128,22 @@ figcraft-gpui/
 ├── README.md                   # this file
 ├── TASK-MVP-001.md             # MVP task record (status, pin, evidence)
 ├── TASK-MVP-002.md             # MVP-2 hardening record + live-test evidence
+├── TASK-SPLIT-001.md           # Git baseline + main.rs split record
+├── CONTRIBUTING.md             # contribution + PR review rules
 ├── screenshots-mvp2/           # MVP-2 Xvfb screenshots
+├── screenshots-split/          # split re-verification screenshots
 ├── upstream-figcraft/          # REFERENCE ONLY — upstream repo, untouched
 ├── crates/
 │   ├── figcraft-doc/           # pure-Rust document model + tests
 │   │   └── src/{lib,color,node,document,geom,handles,history,svg}.rs
 │   └── figcraft-app/           # GPUI binary (figcraft-gpui)
-│       └── src/main.rs
+│       └── src/{main,state,canvas,io}.rs + panels/{toolbar,layers,properties}.rs
 └── target/                     # cargo build output (not committed)
 ```
+
+## Contributing
+
+Repository: https://github.com/zulcoding/figcraft-gpui — public, anyone
+can open issues and comment on / review pull requests. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for workflow, verification, and
+review rules.
