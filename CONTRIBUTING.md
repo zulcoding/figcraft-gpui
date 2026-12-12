@@ -37,10 +37,13 @@ cargo build --workspace
 
 Aim for **0 warnings**.
 
-- **Rust 1.100.1 is required.** Rust 1.99 fails to build this project:
-  GPUI's macros use the then-unstable `trim_prefix_suffix` library
-  feature (`error[E0658]`). If your default toolchain is older, install
-  1.100.1 with rustup and use a directory override.
+- **Rust 1.100.1 is required**, pinned in `rust-toolchain.toml`
+  (single source of truth for local + CI, includes clippy). Rust 1.99
+  fails to build this project: GPUI's macros use the then-unstable
+  `trim_prefix_suffix` library feature (`error[E0658]`). With rustup,
+  the toolchain file selects/installs the right version automatically.
+  CI also gates `cargo clippy --workspace --all-targets -- -D warnings`;
+  `cargo fmt` is not gated yet (pending a dedicated reformat PR).
 - **GPUI is pinned** to tag `v0.3.0`, commit
   `531fd5df2f7fb9c6f8406f885c5254dfa5755ba9`. Do not change the pin
   without discussing it in an issue first — GPUI is pre-1.0 and breaks

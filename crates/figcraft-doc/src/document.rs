@@ -74,7 +74,7 @@ impl Document {
     }
 
     pub fn find(&self, id: u64) -> Option<&Node> {
-        fn walk<'a>(nodes: &'a [Node], id: u64) -> Option<&'a Node> {
+        fn walk(nodes: &[Node], id: u64) -> Option<&Node> {
             for n in nodes {
                 if n.id == id {
                     return Some(n);
@@ -89,7 +89,7 @@ impl Document {
     }
 
     pub fn find_mut(&mut self, id: u64) -> Option<&mut Node> {
-        fn walk<'a>(nodes: &'a mut [Node], id: u64) -> Option<&'a mut Node> {
+        fn walk(nodes: &mut [Node], id: u64) -> Option<&mut Node> {
             for n in nodes {
                 if n.id == id {
                     return Some(n);
