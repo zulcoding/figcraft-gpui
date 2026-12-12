@@ -1,0 +1,4 @@
+# Pure rustfmt reformat of the whole workspace (PR #7).
+# Skip with: git blame --ignore-revs-file .git-blame-ignore-revs
+# (GitHub honours this file automatically.)
+3ac0ba50bce28aee27d9b0c419d5e7cfd0dfd51f

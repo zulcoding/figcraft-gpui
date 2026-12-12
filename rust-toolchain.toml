@@ -2,9 +2,9 @@
 # Rust 1.100.1 exactly: older toolchains (e.g. 1.99) fail to build
 # GPUI's macros (unstable `trim_prefix_suffix`, error[E0658]).
 # CI's setup-rust-toolchain reads this file when no `toolchain`
-# input is given. clippy is included for the CI lint gate;
-# rustfmt is not gated yet (see .github/workflows/ci.yml).
+# input is given. clippy + rustfmt are included for the CI lint
+# and format gates (see .github/workflows/ci.yml).
 [toolchain]
 channel = "1.100.1"
 profile = "minimal"
-components = ["clippy"]
+components = ["clippy", "rustfmt"]
