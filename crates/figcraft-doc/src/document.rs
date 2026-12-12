@@ -13,7 +13,10 @@ pub struct Document {
 
 impl Document {
     pub fn new() -> Self {
-        Self { nodes: Vec::new(), next_id: 1 }
+        Self {
+            nodes: Vec::new(),
+            next_id: 1,
+        }
     }
 
     pub(crate) fn alloc_id(&mut self) -> u64 {
@@ -296,7 +299,9 @@ mod tests {
     fn frame_children_move_together() {
         let mut doc = Document::new();
         let frame = doc.create(NodeKind::Frame, 0.0, 0.0, 400.0, 300.0);
-        let child = doc.create_child(frame, NodeKind::Rectangle, 10.0, 10.0, 50.0, 50.0).unwrap();
+        let child = doc
+            .create_child(frame, NodeKind::Rectangle, 10.0, 10.0, 50.0, 50.0)
+            .unwrap();
         doc.move_node(frame, 100.0, 50.0);
         let c = doc.find(child).unwrap();
         assert_eq!((c.x, c.y), (110.0, 60.0));
@@ -317,7 +322,9 @@ mod tests {
     fn hit_test_prefers_child_over_frame() {
         let mut doc = Document::new();
         let frame = doc.create(NodeKind::Frame, 0.0, 0.0, 400.0, 300.0);
-        let child = doc.create_child(frame, NodeKind::Rectangle, 10.0, 10.0, 50.0, 50.0).unwrap();
+        let child = doc
+            .create_child(frame, NodeKind::Rectangle, 10.0, 10.0, 50.0, 50.0)
+            .unwrap();
         assert_eq!(doc.hit_test(20.0, 20.0), Some(child));
         assert_eq!(doc.hit_test(200.0, 200.0), Some(frame));
     }
@@ -336,7 +343,9 @@ mod tests {
         assert_eq!(doc.hit_test(450.0, 275.0), None);
         assert_eq!(doc.hit_test(375.0, 350.0), None);
         // Nested frame: inner child clipped by both frames.
-        let inner = doc.create_child(frame, NodeKind::Frame, 300.0, 200.0, 200.0, 200.0).unwrap();
+        let inner = doc
+            .create_child(frame, NodeKind::Frame, 300.0, 200.0, 200.0, 200.0)
+            .unwrap();
         let inner_child = doc
             .create_child(inner, NodeKind::Rectangle, 350.0, 250.0, 200.0, 200.0)
             .unwrap();
@@ -348,7 +357,8 @@ mod tests {
     fn json_round_trip() {
         let mut doc = Document::new();
         let frame = doc.create(NodeKind::Frame, 0.0, 0.0, 400.0, 300.0);
-        doc.create_child(frame, NodeKind::Text, 10.0, 10.0, 120.0, 32.0).unwrap();
+        doc.create_child(frame, NodeKind::Text, 10.0, 10.0, 120.0, 32.0)
+            .unwrap();
         doc.create(NodeKind::Ellipse, 500.0, 10.0, 60.0, 60.0);
         let json = doc.to_json().unwrap();
         let back = Document::from_json(&json).unwrap();
@@ -378,7 +388,8 @@ mod tests {
     fn svg_export_does_not_duplicate_frame_children() {
         let mut doc = Document::new();
         let frame = doc.create(NodeKind::Frame, 0.0, 0.0, 400.0, 300.0);
-        doc.create_child(frame, NodeKind::Rectangle, 10.0, 10.0, 50.0, 50.0).unwrap();
+        doc.create_child(frame, NodeKind::Rectangle, 10.0, 10.0, 50.0, 50.0)
+            .unwrap();
         let svg = doc.to_svg();
         // The child rect must appear exactly once (nested under its frame).
         assert_eq!(svg.matches("<rect x=\"10.0\"").count(), 1);

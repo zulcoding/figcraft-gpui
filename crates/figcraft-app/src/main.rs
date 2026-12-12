@@ -4,7 +4,6 @@
 //! (GPU-accelerated, same framework as Zed / Discord's Phoenix client).
 //! The document model lives in the `figcraft-doc` crate (pure Rust).
 
-
 mod canvas;
 #[cfg(test)]
 mod interaction_tests;
@@ -31,9 +30,9 @@ use gpui_platform::application;
 #[allow(unused_imports)]
 pub(crate) use canvas::{PaintData, PaintItem};
 pub(crate) use panels::toolbar::ActionKind;
-pub(crate) use state::{CraftApp, Drag, FieldId, Tool};
 #[allow(unused_imports)]
 pub(crate) use state::TextField;
+pub(crate) use state::{CraftApp, Drag, FieldId, Tool};
 
 // ---------------------------------------------------------------------------
 // Colours (dark Figma-like theme)
@@ -140,7 +139,6 @@ impl Render for CraftApp {
     }
 }
 
-
 fn main() {
     application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
@@ -164,4 +162,3 @@ fn main() {
         cx.activate(true);
     });
 }
-

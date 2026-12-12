@@ -13,13 +13,14 @@ pub(crate) const SWATCHES: [Color; 8] = [
 ];
 
 impl CraftApp {
-    pub(crate) fn field(&self, id: FieldId, display: String, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn field(
+        &self,
+        id: FieldId,
+        display: String,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let f = &self.fields[id.idx()];
-        let text = if f.active {
-            f.buffer.clone()
-        } else {
-            display
-        };
+        let text = if f.active { f.buffer.clone() } else { display };
         let focus = f.focus.clone();
         div()
             .id(format!("field-{id:?}"))
@@ -88,12 +89,11 @@ impl CraftApp {
                     return panel;
                 };
                 panel = panel
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(format!("{} · id {}", node.kind.label(), node.id)),
-                    )
+                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
+                        "{} · id {}",
+                        node.kind.label(),
+                        node.id
+                    )))
                     .child(self.labeled_field("Name", FieldId::Name, cx))
                     .child(
                         div()
@@ -126,11 +126,7 @@ impl CraftApp {
                             .rounded_md()
                             .bg(to_gpui(color))
                             .border_1()
-                            .border_color(if current {
-                                rgb(0xffffff)
-                            } else {
-                                rgb(BORDER)
-                            })
+                            .border_color(if current { rgb(0xffffff) } else { rgb(BORDER) })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(sel) = this.single_selection() {
                                     this.history.commit(&this.doc);

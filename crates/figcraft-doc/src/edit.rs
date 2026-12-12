@@ -285,7 +285,9 @@ impl Document {
         };
         match self.siblings_mut(new_parent) {
             Some(siblings) => {
-                let at = adjusted.map(|i| i.min(siblings.len())).unwrap_or(siblings.len());
+                let at = adjusted
+                    .map(|i| i.min(siblings.len()))
+                    .unwrap_or(siblings.len());
                 siblings.insert(at, node);
                 true
             }
@@ -326,18 +328,14 @@ fn reorder_siblings(siblings: &mut Vec<Node>, selected: &[u64], op: ZOrder) -> b
         ZOrder::BringForward => {
             // Descending so a selected block moves as a unit.
             for i in (0..siblings.len().saturating_sub(1)).rev() {
-                if selected.contains(&siblings[i].id)
-                    && !selected.contains(&siblings[i + 1].id)
-                {
+                if selected.contains(&siblings[i].id) && !selected.contains(&siblings[i + 1].id) {
                     siblings.swap(i, i + 1);
                 }
             }
         }
         ZOrder::SendBackward => {
             for i in 1..siblings.len() {
-                if selected.contains(&siblings[i].id)
-                    && !selected.contains(&siblings[i - 1].id)
-                {
+                if selected.contains(&siblings[i].id) && !selected.contains(&siblings[i - 1].id) {
                     siblings.swap(i, i - 1);
                 }
             }
@@ -526,11 +524,17 @@ mod tests {
         // Cycles and invalid parents are rejected, doc unchanged.
         let before = doc.clone();
         assert!(!doc.reparent_node(frame, Some(frame), None));
-        assert!(!doc.reparent_node(frame, Some(child), None), "child is not a frame");
+        assert!(
+            !doc.reparent_node(frame, Some(child), None),
+            "child is not a frame"
+        );
         let inner = doc
             .create_child(frame, NodeKind::Frame, 120.0, 220.0, 200.0, 150.0)
             .unwrap();
-        assert!(!doc.reparent_node(frame, Some(inner), None), "into own descendant");
+        assert!(
+            !doc.reparent_node(frame, Some(inner), None),
+            "into own descendant"
+        );
         assert!(!doc.reparent_node(9999, None, None));
         assert!(!doc.reparent_node(child, Some(9999), None));
         // (inner was created after `before`, so compare node count only

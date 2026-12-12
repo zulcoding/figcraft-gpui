@@ -63,13 +63,17 @@ jobs:
             mesa-vulkan-drivers
 
       # Rust version comes from rust-toolchain.toml (single source
-      # of truth, 1.100.1 + clippy): setup-rust-toolchain installs
+      # of truth, 1.100.1 + clippy + rustfmt): setup-rust-toolchain installs
       # the toolchain file when no `toolchain` input is given, and
       # would ignore the file if one were provided.
       - name: Install Rust (rust-toolchain.toml)
         uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
         with:
           cache: false
+
+      # Format gate first: fails fast before any compilation.
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -80,9 +84,5 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # NOTE: `cargo fmt --all -- --check` is deliberately not gated
-      # yet: at hardening time it reported 37 diff hunks across 12
-      # files (467 diff lines). Reformatting the whole codebase
-      # belongs in its own PR, after which this gate should be added.
       - name: cargo test
         run: cargo test --workspace --locked

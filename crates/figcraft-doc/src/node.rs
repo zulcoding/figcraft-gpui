@@ -64,7 +64,11 @@ pub struct Node {
 
 impl Node {
     pub fn new(id: u64, kind: NodeKind, name: String, x: f32, y: f32, w: f32, h: f32) -> Self {
-        let text = if kind == NodeKind::Text { "Text".to_string() } else { String::new() };
+        let text = if kind == NodeKind::Text {
+            "Text".to_string()
+        } else {
+            String::new()
+        };
         Self {
             id,
             kind,

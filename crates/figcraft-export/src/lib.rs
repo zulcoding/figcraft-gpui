@@ -43,13 +43,19 @@ pub struct PngOptions {
 impl Default for PngOptions {
     /// 2x, transparent — the app's Ctrl+Shift+E default.
     fn default() -> Self {
-        Self { scale: 2.0, background: Background::Transparent }
+        Self {
+            scale: 2.0,
+            background: Background::Transparent,
+        }
     }
 }
 
 impl PngOptions {
     pub fn new(scale: f32) -> Self {
-        Self { scale, background: Background::Transparent }
+        Self {
+            scale,
+            background: Background::Transparent,
+        }
     }
     pub fn with_background(mut self, background: Background) -> Self {
         self.background = background;
@@ -80,7 +86,10 @@ impl fmt::Display for ExportError {
         match self {
             ExportError::EmptyDocument => write!(f, "document is empty, nothing to export"),
             ExportError::InvalidScale(s) => {
-                write!(f, "invalid PNG scale {s} (must be finite, > 0, <= {MAX_SCALE})")
+                write!(
+                    f,
+                    "invalid PNG scale {s} (must be finite, > 0, <= {MAX_SCALE})"
+                )
             }
             ExportError::InvalidDimensions { width, height } => {
                 write!(f, "invalid PNG dimensions {width}x{height}")
@@ -133,7 +142,10 @@ pub fn export_svg_to_png(svg: &str, options: PngOptions) -> Result<Vec<u8>, Expo
     if !scale.is_finite() || scale <= 0.0 || scale > MAX_SCALE {
         return Err(ExportError::InvalidScale(scale));
     }
-    let opt = usvg::Options { font_family: "sans-serif".to_string(), ..Default::default() };
+    let opt = usvg::Options {
+        font_family: "sans-serif".to_string(),
+        ..Default::default()
+    };
     // System fonts so <text> nodes render; no fonts => blank text,
     // not an error (documented in the crate docs above).
     // FontdbResolver::system() alone leaves generic families unset,
@@ -161,7 +173,10 @@ pub fn export_svg_to_png(svg: &str, options: PngOptions) -> Result<Vec<u8>, Expo
         }
         db
     });
-    let resolvers = usvg::Resolvers { font: &font_resolver, ..usvg::Resolvers::default() };
+    let resolvers = usvg::Resolvers {
+        font: &font_resolver,
+        ..usvg::Resolvers::default()
+    };
     let tree = usvg::Tree::from_data(svg.as_bytes(), &opt, &resolvers)
         .map_err(|e| ExportError::SvgParse(e.to_string()))?;
 
@@ -190,7 +205,9 @@ pub fn export_svg_to_png(svg: &str, options: PngOptions) -> Result<Vec<u8>, Expo
         tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    pixmap.encode_png().map_err(|e| ExportError::Encode(e.to_string()))
+    pixmap
+        .encode_png()
+        .map_err(|e| ExportError::Encode(e.to_string()))
 }
 
 #[cfg(test)]
@@ -263,9 +280,21 @@ mod tests {
             .unwrap();
         let pixmap = decode(&export_png(&doc, PngOptions::new(1.0)).unwrap());
         assert_eq!((pixmap.width(), pixmap.height()), (280, 280));
-        assert_eq!(pixel(&pixmap, 120, 120), (0x3b, 0x82, 0xf6, 255), "inside frame");
-        assert_eq!(pixel(&pixmap, 200, 120), (0, 0, 0, 0), "clipped spill right");
-        assert_eq!(pixel(&pixmap, 120, 200), (0, 0, 0, 0), "clipped spill below");
+        assert_eq!(
+            pixel(&pixmap, 120, 120),
+            (0x3b, 0x82, 0xf6, 255),
+            "inside frame"
+        );
+        assert_eq!(
+            pixel(&pixmap, 200, 120),
+            (0, 0, 0, 0),
+            "clipped spill right"
+        );
+        assert_eq!(
+            pixel(&pixmap, 120, 200),
+            (0, 0, 0, 0),
+            "clipped spill below"
+        );
     }
 
     #[test]
@@ -278,7 +307,10 @@ mod tests {
         let doc = rect_doc();
         for scale in [0.0, -1.0, f32::NAN, f32::INFINITY, MAX_SCALE + 1.0] {
             assert!(
-                matches!(export_png(&doc, PngOptions::new(scale)), Err(ExportError::InvalidScale(_))),
+                matches!(
+                    export_png(&doc, PngOptions::new(scale)),
+                    Err(ExportError::InvalidScale(_))
+                ),
                 "scale {scale}"
             );
         }

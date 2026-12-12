@@ -35,10 +35,7 @@ pub fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
 /// create/marquee drag whose mouse-up lands outside the canvas: the drag
 /// end is clamped to the canvas rect instead of dropping the drag.
 pub fn clamp_point_to_rect(p: (f32, f32), r: Rect) -> (f32, f32) {
-    (
-        p.0.clamp(r.0, r.0 + r.2),
-        p.1.clamp(r.1, r.1 + r.3),
-    )
+    (p.0.clamp(r.0, r.0 + r.2), p.1.clamp(r.1, r.1 + r.3))
 }
 
 /// The visible part of a frame child: the child rect intersected with its
@@ -63,8 +60,14 @@ mod tests {
 
     #[test]
     fn normalize_rect_any_direction() {
-        assert_eq!(normalize_rect((10.0, 20.0), (110.0, 70.0)), (10.0, 20.0, 100.0, 50.0));
-        assert_eq!(normalize_rect((110.0, 70.0), (10.0, 20.0)), (10.0, 20.0, 100.0, 50.0));
+        assert_eq!(
+            normalize_rect((10.0, 20.0), (110.0, 70.0)),
+            (10.0, 20.0, 100.0, 50.0)
+        );
+        assert_eq!(
+            normalize_rect((110.0, 70.0), (10.0, 20.0)),
+            (10.0, 20.0, 100.0, 50.0)
+        );
         assert_eq!(normalize_rect((5.0, 5.0), (5.0, 5.0)), (5.0, 5.0, 0.0, 0.0));
     }
 
@@ -85,8 +88,14 @@ mod tests {
             Some((140.0, 120.0, 200.0, 140.0))
         );
         // Fully outside / only touching an edge.
-        assert_eq!(intersect_rect((800.0, 0.0, 50.0, 50.0), (100.0, 80.0, 640.0, 480.0)), None);
-        assert_eq!(intersect_rect((740.0, 80.0, 50.0, 50.0), (100.0, 80.0, 640.0, 480.0)), None);
+        assert_eq!(
+            intersect_rect((800.0, 0.0, 50.0, 50.0), (100.0, 80.0, 640.0, 480.0)),
+            None
+        );
+        assert_eq!(
+            intersect_rect((740.0, 80.0, 50.0, 50.0), (100.0, 80.0, 640.0, 480.0)),
+            None
+        );
     }
 
     #[test]
@@ -130,7 +139,10 @@ mod tests {
         let outer = (0.0, 0.0, 400.0, 300.0);
         let inner = (300.0, 200.0, 400.0, 300.0);
         assert_eq!(combine_clip(None, outer), Some(outer));
-        assert_eq!(combine_clip(Some(outer), inner), Some((300.0, 200.0, 100.0, 100.0)));
+        assert_eq!(
+            combine_clip(Some(outer), inner),
+            Some((300.0, 200.0, 100.0, 100.0))
+        );
         assert_eq!(combine_clip(Some(outer), (500.0, 0.0, 10.0, 10.0)), None);
     }
 }

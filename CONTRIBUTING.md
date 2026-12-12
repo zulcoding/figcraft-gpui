@@ -30,6 +30,7 @@ All of these must pass locally:
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"   # if cargo is not on your PATH
+cargo fmt --all -- --check
 cargo check --workspace
 cargo test --workspace
 cargo build --workspace
@@ -38,12 +39,16 @@ cargo build --workspace
 Aim for **0 warnings**.
 
 - **Rust 1.100.1 is required**, pinned in `rust-toolchain.toml`
-  (single source of truth for local + CI, includes clippy). Rust 1.99
+  (single source of truth for local + CI, includes clippy + rustfmt). Rust 1.99
   fails to build this project: GPUI's macros use the then-unstable
   `trim_prefix_suffix` library feature (`error[E0658]`). With rustup,
   the toolchain file selects/installs the right version automatically.
-  CI also gates `cargo clippy --workspace --all-targets -- -D warnings`;
-  `cargo fmt` is not gated yet (pending a dedicated reformat PR).
+  CI also gates `cargo fmt --all -- --check` (run `cargo fmt --all`
+  before pushing) and
+  `cargo clippy --workspace --all-targets -- -D warnings`.
+  Tip: `git config blame.ignoreRevsFile .git-blame-ignore-revs` makes
+  local `git blame` skip the repo-wide formatting commit (GitHub does
+  this automatically).
 - **GPUI is pinned** to tag `v0.3.0`, commit
   `531fd5df2f7fb9c6f8406f885c5254dfa5755ba9`. Do not change the pin
   without discussing it in an issue first — GPUI is pre-1.0 and breaks
