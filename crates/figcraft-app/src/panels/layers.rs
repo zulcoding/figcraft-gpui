@@ -83,6 +83,76 @@ impl CraftApp {
         }
         rows
     }
+
+    /// Compact header control acting on the current selection
+    /// (z-order / reparent). Always rendered; handlers no-op with a
+    /// status message when the selection cannot move.
+    pub(crate) fn layer_control(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        action: fn(&mut CraftApp, &mut Context<CraftApp>),
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex_1()
+            .px_1()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(BG_FIELD))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_xs()
+            .text_color(rgb(TEXT))
+            .text_center()
+            .hover(|this| this.bg(rgb(0x2e2e32)))
+            .child(label.to_string())
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                action(this, cx);
+            }))
+    }
+    pub(crate) fn render_layer_controls(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_2()
+            .pb_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .child(self.layer_control("layer-forward", "\u{2191} Fwd", cx, |app, cx| {
+                        app.apply_z_order(ZOrder::BringForward, cx)
+                    }))
+                    .child(self.layer_control("layer-backward", "\u{2193} Back", cx, |app, cx| {
+                        app.apply_z_order(ZOrder::SendBackward, cx)
+                    }))
+                    .child(self.layer_control("layer-front", "\u{21d1} Front", cx, |app, cx| {
+                        app.apply_z_order(ZOrder::BringToFront, cx)
+                    }))
+                    .child(self.layer_control("layer-rear", "\u{21d3} Rear", cx, |app, cx| {
+                        app.apply_z_order(ZOrder::SendToBack, cx)
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .child(self.layer_control(
+                        "layer-into-frame",
+                        "\u{21e5} Into frame",
+                        cx,
+                        |app, cx| app.reparent_selection_into_frame(cx),
+                    ))
+                    .child(self.layer_control("layer-out", "\u{21e4} Out", cx, |app, cx| {
+                        app.reparent_selection_out(cx)
+                    })),
+            )
+    }
     pub(crate) fn render_layers(&self, cx: &mut Context<Self>) -> Div {
         let rows = self.layer_rows(&self.doc.nodes.clone(), 0, cx);
         div()
@@ -106,6 +176,7 @@ impl CraftApp {
                     .child("Layers".to_string())
                     .child(format!("{}", self.doc.node_count())),
             )
+            .child(self.render_layer_controls(cx))
             .child(
                 div()
                     .id("layers-list")

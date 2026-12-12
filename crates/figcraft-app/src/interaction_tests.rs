@@ -340,3 +340,128 @@ fn resize_handle_drag_resizes_node(cx: &mut TestAppContext) {
         assert!(matches!(app.drag, Drag::None));
     });
 }
+
+fn ctrl_key(name: &str) -> KeyDownEvent {
+    KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            key: name.to_string(),
+            key_char: None,
+        },
+        is_held: false,
+        prefer_character_input: false,
+    }
+}
+
+#[gpui::test]
+fn ctrl_d_duplicates_with_offset_selects_clone_and_undoes(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let rect = id_of_kind(app, NodeKind::Rectangle);
+        let frame = id_of_kind(app, NodeKind::Frame);
+        app.selection = vec![rect];
+        app.on_key_down(&ctrl_key("d"), window, cx);
+        assert_eq!(app.doc.node_count(), 5);
+        assert_eq!(app.selection.len(), 1);
+        let clone = app.selection[0];
+        assert_ne!(clone, rect);
+        assert_eq!(app.doc.parent_id(clone), Some(frame), "clone stays in frame");
+        let node = app.doc.find(clone).unwrap();
+        assert_eq!((node.x, node.y), (156.0, 136.0), "starter rect +16/+16");
+        // One Ctrl+Z removes exactly the duplicate.
+        app.on_key_down(&ctrl_key("z"), window, cx);
+        assert_eq!(app.doc.node_count(), 4);
+        assert!(app.doc.find(clone).is_none());
+    });
+}
+
+#[gpui::test]
+fn ctrl_c_v_pastes_sibling_and_into_selected_frame(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let rect = id_of_kind(app, NodeKind::Rectangle);
+        let frame = id_of_kind(app, NodeKind::Frame);
+        app.selection = vec![rect];
+        app.on_key_down(&ctrl_key("c"), window, cx);
+        assert_eq!(app.clipboard.nodes.len(), 1);
+        // Paste with the rect selected: sibling inside the frame, +16.
+        app.on_key_down(&ctrl_key("v"), window, cx);
+        assert_eq!(app.doc.node_count(), 5);
+        let pasted = app.selection[0];
+        assert_eq!(app.doc.parent_id(pasted), Some(frame));
+        assert_eq!(app.doc.find(pasted).unwrap().x, 156.0);
+        // Select the frame and paste again: child of the frame, bbox
+        // at frame origin + (16, 16) = (116, 96).
+        app.selection = vec![frame];
+        app.on_key_down(&ctrl_key("v"), window, cx);
+        assert_eq!(app.doc.node_count(), 6);
+        let pasted2 = app.selection[0];
+        assert_ne!(pasted2, pasted);
+        assert_eq!(app.doc.parent_id(pasted2), Some(frame));
+        let node = app.doc.find(pasted2).unwrap();
+        assert_eq!((node.x, node.y), (116.0, 96.0));
+    });
+}
+
+#[gpui::test]
+fn z_order_shortcut_changes_child_order_and_undoes(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let frame = id_of_kind(app, NodeKind::Frame);
+        let rect = id_of_kind(app, NodeKind::Rectangle);
+        let order = |app: &CraftApp| {
+            app.doc
+                .find(frame)
+                .unwrap()
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>()
+        };
+        let before = order(app);
+        assert_eq!(before[0], rect, "rect starts at the back");
+        app.selection = vec![rect];
+        app.on_key_down(&ctrl_key("]"), window, cx);
+        let after = order(app);
+        assert_eq!(after[1], rect, "Ctrl+] brings forward one step");
+        assert_eq!(after[0], before[1]);
+        app.on_key_down(&ctrl_key("z"), window, cx);
+        assert_eq!(order(app), before, "undo restores z-order");
+        // Ctrl+Shift+] (reported as "}") brings to front.
+        app.selection = vec![rect];
+        app.on_key_down(&ctrl_key("}"), window, cx);
+        assert_eq!(*order(app).last().unwrap(), rect);
+    });
+}
+
+#[gpui::test]
+fn reparent_handler_preserves_world_position(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, _window, cx| {
+        reset_viewport(app);
+        let frame = id_of_kind(app, NodeKind::Frame);
+        let rect = id_of_kind(app, NodeKind::Rectangle);
+        app.selection = vec![rect];
+        // Out of the frame to root: world coords unchanged.
+        app.reparent_selection_out(cx);
+        assert_eq!(app.doc.parent_id(rect), None);
+        let node = app.doc.find(rect).unwrap();
+        assert_eq!((node.x, node.y), (140.0, 120.0));
+        // Back into the (only) frame via the layers handler.
+        app.reparent_selection_into_frame(cx);
+        assert_eq!(app.doc.parent_id(rect), Some(frame));
+        let node = app.doc.find(rect).unwrap();
+        assert_eq!((node.x, node.y), (140.0, 120.0), "world position kept");
+        // Each reparent is one undo step.
+        app.undo(cx);
+        assert_eq!(app.doc.parent_id(rect), None);
+        app.undo(cx);
+        assert_eq!(app.doc.parent_id(rect), Some(frame));
+    });
+}
