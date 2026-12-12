@@ -14,3 +14,9 @@ document.svg
 
 # Transfer tarball used for InstaBox migration
 figcraft-gpui-mvp.tar.gz
+
+# Verification screenshot run folders: attach evidence to the PR
+# instead of committing it (see CONTRIBUTING.md). Already-tracked
+# screenshots-mvp2/ and screenshots-split/ stay tracked; this only
+# stops new run folders. Golden fixtures belong in tests/fixtures/.
+screenshots-*/

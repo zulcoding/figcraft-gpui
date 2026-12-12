@@ -9,13 +9,20 @@ logs, screenshots, or measurements, not at people.
 
 ## Workflow
 
+Branch + PR workflow is **mandatory** for all ongoing work:
+
 1. Fork the repo (or branch, if you have write access).
 2. Branch naming: `feat/<short-name>`, `fix/<short-name>`,
    `refactor/<short-name>`, `docs/<short-name>`.
 3. One PR per task/feature. Keep PRs small and focused — a reviewer
    should be able to read the whole diff.
-4. Contributors do not push directly to `main`. Maintainers merge
-   approved PRs with merge commits.
+4. `main` is branch-protected: **a pull request is required before
+   merging** (repository admin override is reserved for Rizky).
+   Maintainers merge approved PRs with merge commits.
+5. Nobody — contributors or maintainers — pushes directly to `main`
+   for normal work. Direct pushes were only for the initial bootstrap;
+   from now on they are emergency-only and must state the reason in
+   the commit message / follow-up issue.
 
 ## Before opening a PR
 
@@ -45,6 +52,23 @@ Aim for **0 warnings**.
 - UI/canvas changes need a smoke test under Xvfb (or a real display)
   with screenshot evidence attached to the PR.
 
+## Evidence belongs in the PR, not in Git history
+
+- Verification screenshots and logs belong in the **PR description or
+  PR comments** — upload/attach them there so they stay with the
+  discussion.
+- Do **not** commit run-by-run screenshot folders (`screenshots-*/`)
+  to `main`; they bloat Git history permanently for evidence that only
+  matters during review. `.gitignore` ignores `screenshots-*/` to
+  enforce this for new run folders. (The already-tracked
+  `screenshots-mvp2/` and `screenshots-split/` from bootstrap remain
+  tracked — `.gitignore` does not untrack files — but do not add new
+  run folders alongside them.)
+- The only exception is a minimal golden fixture used by automated
+  image-diffing tests. Those live with the tests (e.g.
+  `tests/fixtures/`), are as small as possible, and the PR must say
+  why the fixture is needed.
+
 ## PR description requirements
 
 Use the PR template. Every PR must state:
@@ -53,7 +77,8 @@ Use the PR template. Every PR must state:
 - **Files changed** — a short summary, not just the diff stat.
 - **Exact verification** — commands run and their output (exit codes,
   test counts). Do not paraphrase results you did not run.
-- **Screenshots** for any UI/canvas change.
+- **Screenshots** for any UI/canvas change, attached to the PR
+  itself (see "Evidence belongs in the PR" above).
 - **Known gaps / limits**, stated honestly.
 - **No performance claims** (MB / ms / fps) without a benchmark method
   and measured numbers on named hardware.
@@ -64,8 +89,22 @@ Use the PR template. Every PR must state:
   **directly on the PR** so the discussion stays with the code.
 - A score out of 100 is optional; findings are not. Findings must be
   specific: file/line, what is wrong, and what would fix it.
-- Every review ends with a clear verdict: **APPROVE** or
-  **CHANGES REQUESTED**.
+- Use the standardized verdict format so authors can tell at a glance
+  what must change before merge:
+
+  ```md
+  ## Blocking
+  - <must fix before merge, or "None">
+
+  ## Non-blocking
+  - <suggestions / follow-ups, or "None">
+
+  Score: NN/100            <!-- optional -->
+  Verdict: APPROVE         <!-- or: Verdict: CHANGES REQUESTED -->
+  ```
+
+- Every review ends with that explicit final line:
+  `Verdict: APPROVE` or `Verdict: CHANGES REQUESTED`.
 - The author addresses each finding, or rebuts it with evidence.
   Fixes get a re-review before merge.
 - Merge only after the review gate (and CI, when present) passes.
