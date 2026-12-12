@@ -57,6 +57,17 @@ cargo test --workspace
 cargo build --workspace
 ```
 
+Interaction tests: `crates/figcraft-app/src/interaction_tests.rs` holds
+headless `#[gpui::test]` / `TestAppContext` tests (pan, zoom
+clamp/anchor, marquee, Shift-select, Delete, drag-create + outside
+clamping, degenerate drags, tool keys, move/resize, undo/redo) that run
+inside `cargo test` with no display. They use GPUI's `test-support`
+feature via a **dev-dependency only** (same v0.3.0 pin), so it never
+enters the shipped binary — check with
+`cargo tree -p figcraft-app -e normal --format "{p} [{f}]"` (no
+`test-support` in the normal gpui features). Painting/pixels and frame
+clipping visuals still need the Xvfb smoke test below.
+
 Linux system dependencies: fontconfig, freetype, libvulkan1,
 wayland-dev, x11-dev, libxkbcommon-dev, gcc, pkg-config. Two of these
 were NOT present on this VM and had to be installed during the build

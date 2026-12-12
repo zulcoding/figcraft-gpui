@@ -6,6 +6,8 @@
 
 
 mod canvas;
+#[cfg(test)]
+mod interaction_tests;
 mod io;
 mod panels;
 mod state;
