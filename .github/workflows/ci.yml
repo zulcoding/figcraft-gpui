@@ -80,7 +80,7 @@ jobs:
             # Runner image may preinstall some; remove so the lane
             # truly builds without X11 dev packages present.
             sudo apt-get remove -y libxkbcommon-x11-dev libx11-dev libx11-xcb-dev || true
-            if dpkg -l libxkbcommon-x11-dev libx11-dev 2>/dev/null | grep -q '^ii'; then
+            if dpkg -l libxkbcommon-x11-dev libx11-dev libx11-xcb-dev 2>/dev/null | grep -q '^ii'; then
               echo "ERROR: X11 dev packages still installed"; exit 1
             fi
             echo "confirmed: no X11 dev packages installed"
