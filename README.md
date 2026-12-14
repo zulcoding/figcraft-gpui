@@ -26,20 +26,25 @@ Our version replaces that whole UI layer with **GPUI**:
 The document model here is deliberately independent of GPUI so it can be
 unit-tested without a window.
 
-## GPUI pin (exact)
+## GPUI Kit 1.0 (exact)
 
-- **Tag:** `v0.3.0`
-- **Commit:** `531fd5df2f7fb9c6f8406f885c5254dfa5755ba9`
-- **Repo:** `https://github.com/zed-industries/gpui`
-- Declared in `crates/figcraft-app/Cargo.toml` as a git dependency with
-  `tag = "v0.3.0"` (Cargo.lock records the exact commit). Never a moving
-  branch. GPUI is pre-1.0 and breaks API frequently, so the pin matters:
-  all UI code was written against the examples at this exact version
-  (`crates/gpui/examples/{hello_world,painting,input}.rs`).
-
-Note: crates.io `gpui 0.2.2` is stale (Oct 2025); the standalone repo is
-the source of truth. Linux needs the `font-kit`, `wayland` and `x11`
-features (enabled in `Cargo.toml`).
+- **Facade:** `gpui-kit ~1.0` (patch-only; GPUI re-export is still 0.x),
+  aliased as `gpui` in `crates/figcraft-app/Cargo.toml` so existing
+  `gpui::` call sites are unchanged. Features: `gpui-pre` (official
+  GPUI 0.3.0 backend — must be explicit with `default-features = false`,
+  `component,assets` alone fails to resolve), `component`, `assets`.
+- **Default build is Wayland + X11** (`default = ["x11"]`), like before.
+  The default binary therefore needs the **`libxkbcommon-x11`** runtime
+  library on Linux (dev package `libxkbcommon-x11-dev` to link).
+- **Wayland-only opt-out:** `cargo build --no-default-features` drops
+  X11 and the `libxkbcommon-x11` dependency entirely (verified: `ldd`
+  shows only `libxkbcommon.so.0`; native Wayland smoke under cage
+  headless, `DISPLAY` unset).
+- **Driver (QA):** `--features driver` + `GPUI_KIT_DRIVER=stdin`
+  (or `socket:<path>`) enables find/click/drag automation against
+  `test_support()` elements. Known limitation: driver `screenshot`
+  returns `render_to_image not implemented for this platform` on Linux;
+  use a compositor screenshot (grim/Xvfb grab) for visual evidence.
 
 ## How to run
 

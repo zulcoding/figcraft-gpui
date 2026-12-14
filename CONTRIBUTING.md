@@ -49,10 +49,13 @@ Aim for **0 warnings**.
   Tip: `git config blame.ignoreRevsFile .git-blame-ignore-revs` makes
   local `git blame` skip the repo-wide formatting commit (GitHub does
   this automatically).
-- **GPUI is pinned** to tag `v0.3.0`, commit
-  `531fd5df2f7fb9c6f8406f885c5254dfa5755ba9`. Do not change the pin
-  without discussing it in an issue first — GPUI is pre-1.0 and breaks
-  API frequently.
+- **GPUI Kit is pinned** `~1.0` (official GPUI 0.3.0 backend via
+  `gpui-pre`). Do not change the pin without discussing it in an issue
+  first — the GPUI re-export is still 0.x and can break in Kit minors.
+  Default build is Wayland+X11 (needs `libxkbcommon-x11` at runtime);
+  `--no-default-features` is the Wayland-only opt-out. CI gates both
+  variants. Driver QA: `--features driver`, `GPUI_KIT_DRIVER=stdin`;
+  driver screenshot is not implemented on Linux — use compositor grabs.
 - Linux system dependencies: fontconfig, freetype, libvulkan1,
   wayland/x11/xkbcommon dev packages. `./restore-deps.sh --check-only`
   reports status; `./restore-deps.sh` reinstalls the two packages that
