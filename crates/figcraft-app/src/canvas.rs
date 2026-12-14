@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use crate::*;
+use gpui::TestSupportExt;
 
 #[derive(Clone)]
 pub(crate) struct PaintItem {
@@ -401,7 +402,7 @@ impl CraftApp {
             }
         }
     }
-    pub(crate) fn render_canvas(&self, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_canvas(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let zoom = self.zoom;
         let pan = self.pan;
 
@@ -446,6 +447,7 @@ impl CraftApp {
         .size_full();
 
         div()
+            .id("canvas")
             .flex_1()
             .relative()
             .overflow_hidden()
@@ -500,6 +502,7 @@ impl CraftApp {
             }))
             .child(canvas_el)
             .children(text_overlays)
+            .test_support()
     }
 }
 

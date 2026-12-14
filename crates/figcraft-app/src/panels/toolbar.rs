@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use crate::*;
+use gpui::TestSupportExt;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActionKind {
@@ -14,7 +15,7 @@ pub(crate) enum ActionKind {
 }
 
 impl CraftApp {
-    pub(crate) fn tool_button(&self, tool: Tool, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn tool_button(&self, tool: Tool, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.tool == tool;
         div()
             .id(format!("tool-{}", tool.label()))
@@ -31,13 +32,14 @@ impl CraftApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_tool(tool, cx);
             }))
+            .test_support()
     }
     pub(crate) fn action_button(
         &self,
         label: &str,
         action: ActionKind,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> impl IntoElement {
         div()
             .id(format!("action-{label}"))
             .px_2()
@@ -54,6 +56,7 @@ impl CraftApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.do_action(action, cx);
             }))
+            .test_support()
     }
     pub(crate) fn do_action(&mut self, action: ActionKind, cx: &mut Context<Self>) {
         match action {

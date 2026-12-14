@@ -26,7 +26,19 @@ env:
 
 jobs:
   check-test:
-    name: cargo check + test
+    # Default job keeps the exact required-check name; wayland-only
+    # variant proves the build without libxkbcommon-x11 (spike F1).
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: cargo check + test
+            features: ""
+            x11_dev: true
+          - name: cargo check + test (wayland-only)
+            features: "--no-default-features"
+            x11_dev: false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -42,12 +54,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # System libraries GPUI (font-kit / wayland / x11 features) needs
-      # to compile and link on Linux. Same set verified on the InstaBox
-      # build machines, plus libx11-xcb-dev for the xcb crate that
-      # gpui_platform's x11 feature pulls in. mesa-vulkan-drivers +
-      # libvulkan1 provide the Vulkan loader/ICD the app links against
-      # (see restore-deps.sh).
+      # System libraries GPUI needs to compile/link on Linux.
+      # X11 dev packages are installed ONLY in the default lane
+      # (matrix.x11_dev): the wayland-only lane must prove it builds
+      # without libxkbcommon-x11/libx11 dev packages present (Dot
+      # PR #8 blocking finding). mesa-vulkan-drivers + libvulkan1
+      # provide the Vulkan loader/ICD (see restore-deps.sh).
       - name: Install GPUI Linux system dependencies
         run: |
           sudo apt-get update
@@ -56,11 +68,23 @@ jobs:
             libfreetype-dev \
             libvulkan1 \
             libwayland-dev \
-            libx11-dev \
-            libx11-xcb-dev \
             libxkbcommon-dev \
-            libxkbcommon-x11-dev \
             mesa-vulkan-drivers
+          if [ "${{ matrix.x11_dev }}" = "true" ]; then
+            sudo apt-get install -y --no-install-recommends \
+              libx11-dev \
+              libx11-xcb-dev \
+              libxkbcommon-x11-dev
+          else
+            echo "wayland-only lane: skipping X11 dev packages"
+            # Runner image may preinstall some; remove so the lane
+            # truly builds without X11 dev packages present.
+            sudo apt-get remove -y libxkbcommon-x11-dev libx11-dev libx11-xcb-dev || true
+            if dpkg -l libxkbcommon-x11-dev libx11-dev libx11-xcb-dev 2>/dev/null | grep -q '^ii'; then
+              echo "ERROR: X11 dev packages still installed"; exit 1
+            fi
+            echo "confirmed: no X11 dev packages installed"
+          fi
 
       # Rust version comes from rust-toolchain.toml (single source
       # of truth, 1.100.1 + clippy + rustfmt): setup-rust-toolchain installs
@@ -79,10 +103,10 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: cargo check
-        run: cargo check --workspace --all-targets --locked
+        run: cargo check --workspace --all-targets --locked ${{ matrix.features }}
 
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked ${{ matrix.features }} -- -D warnings
 
       - name: cargo test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked ${{ matrix.features }}
