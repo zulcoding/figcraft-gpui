@@ -26,7 +26,17 @@ env:
 
 jobs:
   check-test:
-    name: cargo check + test
+    # Default job keeps the exact required-check name; wayland-only
+    # variant proves the build without libxkbcommon-x11 (spike F1).
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: cargo check + test
+            features: ""
+          - name: cargo check + test (wayland-only)
+            features: "--no-default-features"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -79,10 +89,10 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: cargo check
-        run: cargo check --workspace --all-targets --locked
+        run: cargo check --workspace --all-targets --locked ${{ matrix.features }}
 
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked ${{ matrix.features }} -- -D warnings
 
       - name: cargo test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked ${{ matrix.features }}

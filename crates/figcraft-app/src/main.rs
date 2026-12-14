@@ -20,12 +20,11 @@ use figcraft_doc::{
     Color, Document, Handle, History, Node, NodeKind, Rect, ZOrder,
 };
 use gpui::{
-    div, fill, point, prelude::*, px, quad, rgb, size, App, Bounds, ClickEvent, ContentMask,
-    Context, Div, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render, Rgba, ScrollDelta,
-    ScrollEvent, Stateful, Window, WindowBounds, WindowOptions,
+    application, assets, div, fill, init, open_window, point, prelude::*, px, quad, rgb, size, App,
+    Bounds, ClickEvent, ContentMask, Context, Div, FocusHandle, Focusable, KeyDownEvent,
+    KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
+    Point, Render, Rgba, ScrollDelta, ScrollEvent, Stateful, Window, WindowBounds, WindowOptions,
 };
-use gpui_platform::application;
 
 #[allow(unused_imports)]
 pub(crate) use canvas::{PaintData, PaintItem};
@@ -140,25 +139,29 @@ impl Render for CraftApp {
 }
 
 fn main() {
-    application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            |window, cx| {
-                let view = cx.new(|cx| CraftApp::new(cx));
-                let handle = view.read(cx).focus_handle.clone();
-                window.focus(&handle, cx);
-                view
-            },
-        )
-        .detach_and_log_err(cx);
-        cx.on_window_closed(|cx, _| {
-            cx.quit();
-        })
-        .detach();
-        cx.activate(true);
-    });
+    application()
+        .with_assets(assets::Assets)
+        .run(|cx: &mut App| {
+            init(cx);
+            let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+            open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let view = cx.new(|cx| CraftApp::new(cx));
+                    let handle = view.read(cx).focus_handle.clone();
+                    window.focus(&handle, cx);
+                    view
+                },
+            )
+            .detach_and_log_err(cx);
+            cx.on_window_closed(|cx, _| {
+                cx.quit();
+            })
+            .detach();
+            cx.activate(true);
+        });
 }

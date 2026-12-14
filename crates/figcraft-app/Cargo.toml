@@ -12,13 +12,21 @@ path = "src/main.rs"
 [dependencies]
 figcraft-doc = { path = "../figcraft-doc" }
 figcraft-export = { path = "../figcraft-export" }
-# GPUI v0.3.0 — exact pin recorded in README.md and TASK-MVP-001.md.
-# crates.io gpui 0.2.2 is stale; the standalone repo is the source of truth.
-gpui = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
-gpui_platform = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0", features = ["font-kit", "wayland", "x11"] }
+# Spike F1: GPUI Kit 1.0 facade (official GPUI backend).
+# Alias keeps existing `gpui::` call sites unchanged; gpui_kit re-exports GPUI.
+# gpui-pre (official backend) must be explicit with default-features=false:
+# component+assets alone fails to resolve `gpui` in gpui-kit-assets (verified).
+# X11 is default-on (baseline behaviour Wayland+X11, Rizky 2026-12-15);
+# Wayland-only build: --no-default-features (avoids libxkbcommon-x11).
+gpui = { package = "gpui-kit", version = "~1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+
+[features]
+default = ["x11"]
+x11 = ["gpui/x11"]
+driver = ["gpui/driver"]
 
 [dev-dependencies]
 # Headless interaction tests (#[gpui::test] / TestAppContext). Dev-only:
 # same GPUI pin as above, test-support feature must not leak into the
 # shipped binary (verified with `cargo tree -e normal`).
-gpui = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0", features = ["test-support"] }
+gpui = { package = "gpui-kit", version = "~1.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support"] }
