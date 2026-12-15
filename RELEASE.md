@@ -30,6 +30,23 @@ such as DejaVu/Noto is needed for text in PNG export).
 A Wayland-only build (`scripts/package-linux.sh --wayland-only`, i.e.
 `--no-default-features`) drops the X11 libraries entirely.
 
+### Measured inventory (alpha.1 binary, `ldd` + symbol versions)
+
+Direct `DT_NEEDED`: `libxcb.so.1`, `libxkbcommon.so.0`,
+`libxkbcommon-x11.so.0` (default archive only), `libgcc_s.so.1`,
+`libm.so.6`, `libc.so.6`. Wayland/Vulkan/fontconfig are loaded at
+runtime by GPUI, so the packages above are still required for a
+window to open. Highest required symbol version is **GLIBC_2.39**,
+so the archive needs glibc >= 2.39 (Ubuntu 24.04+, Debian 13+;
+Debian 12 / Ubuntu 22.04 will NOT run it). CI verifies this set in a
+clean `ubuntu:24.04` container with runtime packages only — no Rust,
+no `-dev` packages (`.github/workflows/ci.yml`, jobs `package` +
+`clean-distro`): sha256 check, `ldd` with no unresolved libraries,
+`--version`, bad-file-arg failure, X11 launch under Xvfb, and native
+Wayland launch of the wayland-only archive under cage (no DISPLAY).
+CI archives are workflow artifacts (14-day retention), not a
+published GitHub Release.
+
 ## Build from source / packaging
 
 Rust 1.100.1 (see `rust-toolchain.toml`). Release profile is in the

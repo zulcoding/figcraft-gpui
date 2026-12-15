@@ -16,6 +16,9 @@ if [[ "${1:-}" == "--wayland-only" ]]; then
 fi
 NAME="figcraft-${VERSION}-linux-x86_64${SUFFIX}"
 export FIGCRAFT_GIT_SHA="$(git rev-parse --short HEAD)"
+if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+  FIGCRAFT_GIT_SHA="${FIGCRAFT_GIT_SHA}-dirty"
+fi
 
 cargo build --locked --release -p figcraft-app "${FEATURES[@]}"
 BIN="target/release/figcraft-gpui"
@@ -26,7 +29,7 @@ mkdir -p "dist/${NAME}/examples"
 cp "$BIN" "dist/${NAME}/figcraft-gpui"
 cp README.md RELEASE.md LICENSE-MIT LICENSE-APACHE "dist/${NAME}/"
 cp examples/welcome.craft.json "dist/${NAME}/examples/"
-printf '%s\n' "figcraft-gpui ${VERSION} (${FIGCRAFT_GIT_SHA})" > "dist/${NAME}/VERSION"
+printf 'figcraft-gpui %s (%s)\ncommit %s\n' "${VERSION}" "${FIGCRAFT_GIT_SHA}" "$(git rev-parse HEAD)" > "dist/${NAME}/VERSION"
 
 tar --owner=0 --group=0 --numeric-owner -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
 (cd dist && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
