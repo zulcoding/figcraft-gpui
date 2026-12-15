@@ -279,7 +279,7 @@ mod tests {
         assert_eq!(dx, 0.0);
         // Deterministic tie: two targets equidistant, smaller pos wins.
         let t2 = (90.0, 100.0, 20.0, 100.0); // right edge 110
-        let t3 = (120.0, 100.0, 20.0, 100.0); // left edge 120
+        let t3 = (130.0, 100.0, 20.0, 100.0); // left edge 130, right anchor 125 is +5
         let (dx, _, g) = snap_move((115.0, 300.0, 10.0, 10.0), &[t3, t2], 6.0);
         assert_eq!(dx, -5.0);
         assert_eq!(g[0].pos, 110.0);
