@@ -479,10 +479,10 @@ impl CraftApp {
                                 rejected = true;
                             }
                         }
-                        DropDestination::Root if old_parent.is_some() => {
-                            if !self.doc.reparent_node(id, None, None) {
-                                rejected = true;
-                            }
+                        DropDestination::Root
+                            if old_parent.is_some() && !self.doc.reparent_node(id, None, None) =>
+                        {
+                            rejected = true;
                         }
                         _ => {}
                     }

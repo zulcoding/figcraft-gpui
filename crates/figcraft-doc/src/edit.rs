@@ -831,10 +831,7 @@ mod tests {
         // Destination preflight: root beyond domain rejected atomically.
         let far = doc.create(NodeKind::Rectangle, 2_000_100.0, 0.0, 10.0, 10.0);
         let holder = doc.create(NodeKind::Frame, 0.0, 500.0, 100.0, 100.0);
-        assert!(
-            doc.reparent_node(far, Some(holder), None) == false,
-            "offset domain"
-        );
+        assert!(!doc.reparent_node(far, Some(holder), None), "offset domain");
         assert_eq!(doc.parent_id(far), None);
     }
 
