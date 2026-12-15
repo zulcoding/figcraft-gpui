@@ -312,11 +312,13 @@ impl CraftApp {
             let l = b.saturating_sub(line_start).min(line.len());
             (f32p(shaped.x_for_index(l)) - (sx - ex)).abs()
         };
-        Some(if next <= session.buffer.len() && dist(next) < dist(prev) {
-            next
-        } else {
-            prev
-        })
+        Some(
+            if next <= line_start + line.len() && dist(next) < dist(prev) {
+                next
+            } else {
+                prev
+            },
+        )
     }
 
     /// Place/extend the editor cursor from a canvas-local point.

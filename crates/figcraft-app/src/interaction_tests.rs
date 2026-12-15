@@ -965,6 +965,8 @@ fn click_in_emoji_cjk_buffer_lands_on_grapheme_boundary(cx: &mut TestAppContext)
                 cursor <= fam_start || cursor >= fam_end,
                 "cursor {cursor} inside family grapheme"
             );
+            let comb = buffer.find('e').unwrap();
+            assert_ne!(cursor, comb + 1, "cursor between e and combining mark");
         }
         app.on_key_down(&key("escape"), window, cx);
     });
