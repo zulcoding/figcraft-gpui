@@ -199,10 +199,11 @@ mod tests {
         assert!(Document::from_json(&bad).is_err());
         // v2 freeform child missing offset
         let doc = Document::from_json(legacy()).unwrap();
-        let json = doc.to_json().unwrap().replace(
-            ",\n                    \"offset\": {\n                        \"x\": 30.0,\n                        \"y\": 40.0\n                    }",
-            "",
-        );
-        assert!(Document::from_json(&json).is_err(), "{json}");
+        let mut v: serde_json::Value = serde_json::from_str(&doc.to_json().unwrap()).unwrap();
+        v["nodes"][0]["children"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("offset");
+        assert!(Document::from_json(&v.to_string()).is_err());
     }
 }
