@@ -5,6 +5,7 @@
 //! The document model lives in the `figcraft-doc` crate (pure Rust).
 
 mod canvas;
+mod input;
 #[cfg(test)]
 mod interaction_tests;
 mod io;
@@ -23,17 +24,19 @@ use figcraft_doc::{
 };
 use gpui::{
     application, assets, div, fill, init, open_window, point, prelude::*, px, quad, rgb, size, App,
-    Bounds, ClickEvent, ContentMask, Context, Div, FocusHandle, Focusable, KeyDownEvent,
-    KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
-    Point, Render, Rgba, ScrollDelta, ScrollEvent, Stateful, Window, WindowBounds, WindowOptions,
+    Bounds, ClickEvent, ClipboardItem, ContentMask, Context, Div, FocusHandle, Focusable,
+    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathBuilder, Pixels, Point, Render, Rgba, ScrollDelta, ScrollEvent, Stateful, Window,
+    WindowBounds, WindowOptions,
 };
 
 #[allow(unused_imports)]
 pub(crate) use canvas::{PaintData, PaintItem};
+pub(crate) use input::{byte_to_utf16, utf16_to_byte, TextInput};
 pub(crate) use panels::toolbar::ActionKind;
 #[allow(unused_imports)]
 pub(crate) use state::TextField;
-pub(crate) use state::{CraftApp, Drag, FieldId, Tool};
+pub(crate) use state::{sanitize_field_text, CraftApp, Drag, FieldId, Tool};
 pub(crate) use text_edit::TextEditSession;
 
 // ---------------------------------------------------------------------------

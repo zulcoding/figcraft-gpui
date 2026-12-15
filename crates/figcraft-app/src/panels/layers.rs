@@ -51,6 +51,9 @@ impl CraftApp {
                         .child(node.name.clone()),
                 )
                 .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                    // Commit/revert any Properties edit before the
+                    // selection (its target) changes underneath it.
+                    this.flush_active_field();
                     if ev.modifiers().shift {
                         if this.selection.contains(&id) {
                             this.selection.retain(|&i| i != id);

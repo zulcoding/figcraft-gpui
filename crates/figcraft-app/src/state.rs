@@ -67,20 +67,64 @@ impl FieldId {
     }
 }
 
+/// One Properties field: shared `TextInput` primitive + focus +
+/// the node/value it was activated for. `target`/`original` guard
+/// against committing a stale buffer onto a changed selection or
+/// recording history for an unchanged (display-rounded) value.
 pub(crate) struct TextField {
-    pub(crate) buffer: String,
+    pub(crate) input: TextInput,
     pub(crate) focus: FocusHandle,
     pub(crate) active: bool,
+    pub(crate) error: bool,
+    pub(crate) target: Option<u64>,
+    pub(crate) original: String,
+    /// Painted bounds (window coords), for IME candidate anchoring.
+    pub(crate) bounds: Rc<Cell<(f32, f32, f32, f32)>>,
 }
 
 impl TextField {
     pub(crate) fn new(cx: &mut App) -> Self {
         Self {
-            buffer: String::new(),
+            input: TextInput::default(),
             focus: cx.focus_handle(),
             active: false,
+            error: false,
+            target: None,
+            original: String::new(),
+            bounds: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
         }
     }
+}
+
+/// Characters that can ever validate in a field; everything else is
+/// dropped on IME commit/paste (single-line always).
+pub(crate) fn sanitize_field_text(id: FieldId, text: &str) -> String {
+    text.chars()
+        .filter(|c| match id {
+            FieldId::X | FieldId::Y | FieldId::W | FieldId::H => {
+                c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+' | 'e' | 'E' | 'p' | 'x')
+            }
+            FieldId::Hex => c.is_ascii_hexdigit() || *c == '#',
+            FieldId::Name | FieldId::Text => !c.is_control(),
+        })
+        .collect()
+}
+
+/// Parse a Properties number: trims, optional `px` suffix, decimal
+/// comma accepted (id locale). Rejects non-finite/absurd values.
+pub(crate) fn parse_field_number(buffer: &str) -> Option<f32> {
+    let t = buffer
+        .trim()
+        .strip_suffix("px")
+        .unwrap_or(buffer.trim())
+        .trim();
+    let t = if t.contains(',') && !t.contains('.') {
+        t.replace(',', ".")
+    } else {
+        t.to_string()
+    };
+    let v: f32 = t.parse().ok()?;
+    (v.is_finite() && v.abs() <= 100_000.0).then_some(v)
 }
 
 pub(crate) enum Drag {
@@ -224,6 +268,7 @@ impl CraftApp {
         if self.text_edit.is_some() {
             self.commit_text_edit(cx);
         }
+        self.flush_active_field();
         self.tool = tool;
         self.status = format!("Tool: {}", tool.label());
         cx.notify();
@@ -402,6 +447,7 @@ impl CraftApp {
         cx.notify();
     }
     pub(crate) fn align_selection(&mut self, align: Align, cx: &mut Context<Self>) {
+        self.flush_active_field();
         let snapshot = self.doc.clone();
         if self.doc.align(&self.selection, align) {
             self.history.push_snapshot(snapshot);
@@ -412,6 +458,7 @@ impl CraftApp {
         cx.notify();
     }
     pub(crate) fn distribute_selection(&mut self, dir: Distribute, cx: &mut Context<Self>) {
+        self.flush_active_field();
         let snapshot = self.doc.clone();
         if self.doc.distribute(&self.selection, dir) {
             self.history.push_snapshot(snapshot);
@@ -445,9 +492,9 @@ impl CraftApp {
     pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
         // Mid-edit undo is session-local; document history is only
         // touched by the single commit entry.
-        if self.text_edit.is_some() {
-            if let Some(s) = &mut self.text_edit {
-                s.session_undo();
+        if self.text_edit.is_some() || self.active_field.is_some() {
+            if let Some(input) = self.active_input_mut() {
+                input.session_undo();
             }
             cx.notify();
             return;
@@ -461,9 +508,9 @@ impl CraftApp {
         cx.notify();
     }
     pub(crate) fn redo(&mut self, cx: &mut Context<Self>) {
-        if self.text_edit.is_some() {
-            if let Some(s) = &mut self.text_edit {
-                s.session_redo();
+        if self.text_edit.is_some() || self.active_field.is_some() {
+            if let Some(input) = self.active_input_mut() {
+                input.session_redo();
             }
             cx.notify();
             return;
@@ -529,66 +576,209 @@ impl CraftApp {
             self.commit_text_edit(cx);
         }
         if let Some(active) = self.active_field {
-            if active != id {
-                self.commit_field(active);
+            if active == id {
+                return; // re-click handled by field_mouse_down (cursor)
             }
-        }
-        let value = self.field_value(id);
-        let focus = self.fields[id.idx()].focus.clone();
-        self.fields[id.idx()].buffer = value;
-        self.fields[id.idx()].active = true;
-        self.active_field = Some(id);
-        window.focus(&focus, cx);
-        cx.notify();
-    }
-    pub(crate) fn commit_field(&mut self, id: FieldId) {
-        let buffer = self.fields[id.idx()].buffer.clone();
-        self.fields[id.idx()].active = false;
-        if self.active_field == Some(id) {
-            self.active_field = None;
+            self.flush_active_field();
         }
         let Some(sel) = self.single_selection() else {
             return;
         };
+        let value = self.field_value(id);
+        let focus = self.fields[id.idx()].focus.clone();
+        let field = &mut self.fields[id.idx()];
+        field.input.reset(value.clone(), true); // select-all on focus
+        field.original = value;
+        field.target = Some(sel);
+        field.active = true;
+        field.error = false;
+        self.active_field = Some(id);
+        self.status = format!("Editing {id:?} — Enter commit, Esc cancel, Tab next");
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+    /// Click inside a field: first click activates (select-all),
+    /// clicks while active place/extend the cursor from the shaped
+    /// line, committing any live IME composition first.
+    pub(crate) fn field_mouse_down(
+        &mut self,
+        id: FieldId,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_field != Some(id) {
+            self.activate_field(id, window, cx);
+            return;
+        }
+        let (fx, _fy, _fw, _fh) = self.fields[id.idx()].bounds.get();
+        let buffer = self.fields[id.idx()].input.buffer.clone();
+        let shaped = self.shape_editor_line(window, &buffer, 14.0);
+        let byte = shaped
+            .closest_index_for_x(px(f32p(ev.position.x) - fx - 8.0))
+            .min(buffer.len());
+        let input = &mut self.fields[id.idx()].input;
+        input.marked = None;
+        input.move_cursor(byte, ev.modifiers.shift);
+        cx.notify();
+    }
+    pub(crate) fn clear_field_error(&mut self) {
+        if let Some(id) = self.active_field {
+            self.fields[id.idx()].error = false;
+        }
+    }
+    fn deactivate_field(&mut self, id: FieldId) {
+        let field = &mut self.fields[id.idx()];
+        field.active = false;
+        field.error = false;
+        field.target = None;
+        field.input.marked = None;
+        if self.active_field == Some(id) {
+            self.active_field = None;
+        }
+    }
+    /// Cancel: buffer dropped, document/history untouched.
+    pub(crate) fn cancel_field(&mut self, id: FieldId) {
+        let value = self.field_value(id);
+        self.fields[id.idx()].input.reset(value, false);
+        self.deactivate_field(id);
+        self.status = "Edit cancelled".to_string();
+    }
+    /// Validate + apply once. Returns false (staying active, error
+    /// flagged) on invalid input so Enter never loses the buffer;
+    /// unchanged values record no history. One undo entry per commit.
+    pub(crate) fn commit_field(&mut self, id: FieldId) -> bool {
+        // Flush live IME composition: marked text becomes final.
+        self.fields[id.idx()].input.marked = None;
+        let buffer = self.fields[id.idx()].input.buffer.clone();
+        let original = self.fields[id.idx()].original.clone();
+        let target = self.fields[id.idx()].target;
+        if target.is_none() || self.single_selection() != target {
+            // Selection moved under the edit: never apply stale input
+            // to a different node.
+            self.deactivate_field(id);
+            self.status = "Edit discarded (selection changed)".to_string();
+            return true;
+        }
+        let sel = target.unwrap();
+        if buffer == original {
+            self.deactivate_field(id);
+            self.status = "Unchanged".to_string();
+            return true;
+        }
+        let invalid = |this: &mut Self, msg: &str| -> bool {
+            this.fields[id.idx()].error = true;
+            this.status = msg.to_string();
+            false
+        };
         match id {
             FieldId::Name => {
                 let name = buffer.trim();
-                if !name.is_empty() {
+                if name.is_empty() {
+                    return invalid(self, "Name must not be empty");
+                }
+                if name.chars().count() > 200 {
+                    return invalid(self, "Name too long (max 200 chars)");
+                }
+                if self.doc.find(sel).map(|n| n.name.as_str()) != Some(name) {
                     self.history.commit(&self.doc);
                     self.doc.set_name(sel, name);
-                    self.status = format!("Renamed to \"{name}\"");
                 }
+                self.status = format!("Renamed to \"{name}\"");
             }
             FieldId::Text => {
-                self.history.commit(&self.doc);
-                self.doc.set_text(sel, &buffer);
-            }
-            FieldId::Hex => match Color::from_hex(&buffer) {
-                Some(c) => {
+                if buffer.chars().count() > 10_000 {
+                    return invalid(self, "Text too long (max 10000 chars)");
+                }
+                if self.doc.find(sel).map(|n| n.text.as_str()) != Some(buffer.as_str()) {
                     self.history.commit(&self.doc);
-                    self.doc.set_fill(sel, c);
+                    self.doc.set_text(sel, &buffer);
+                }
+                self.status = "Text updated".to_string();
+            }
+            FieldId::Hex => match Color::from_hex(buffer.trim()) {
+                Some(c) => {
+                    if self.doc.find(sel).map(|n| n.fill) != Some(c) {
+                        self.history.commit(&self.doc);
+                        self.doc.set_fill(sel, c);
+                    }
                     self.status = format!("Fill {}", c.to_hex());
                 }
-                None => self.status = "Invalid hex colour (use #rrggbb)".to_string(),
+                None => return invalid(self, "Invalid hex colour (use #rrggbb)"),
             },
-            FieldId::X | FieldId::Y | FieldId::W | FieldId::H => match buffer.parse::<f32>() {
-                Ok(v) => {
-                    if let Some(n) = self.doc.find(sel) {
-                        let (mut x, mut y, mut w, mut h) = (n.x, n.y, n.w, n.h);
-                        match id {
-                            FieldId::X => x = v,
-                            FieldId::Y => y = v,
-                            FieldId::W => w = v,
-                            FieldId::H => h = v,
-                            _ => unreachable!(),
-                        }
-                        self.history.commit(&self.doc);
-                        self.doc.set_rect(sel, x, y, w, h);
-                    }
+            FieldId::X | FieldId::Y | FieldId::W | FieldId::H => {
+                let Some(v) = parse_field_number(&buffer) else {
+                    return invalid(self, "Invalid number");
+                };
+                if matches!(id, FieldId::W | FieldId::H) && v < 1.0 {
+                    return invalid(self, "Width/height must be at least 1");
                 }
-                Err(_) => self.status = "Invalid number".to_string(),
-            },
+                let Some(n) = self.doc.find(sel) else {
+                    self.deactivate_field(id);
+                    return true;
+                };
+                let (mut x, mut y, mut w, mut h) = (n.x, n.y, n.w, n.h);
+                match id {
+                    FieldId::X => x = v,
+                    FieldId::Y => y = v,
+                    FieldId::W => w = v,
+                    FieldId::H => h = v,
+                    _ => unreachable!(),
+                }
+                if (x, y, w, h) != (n.x, n.y, n.w, n.h) {
+                    self.history.commit(&self.doc);
+                    self.doc.set_rect(sel, x, y, w, h);
+                }
+                self.status = format!("{id:?} = {}", fmt_num(v));
+            }
         }
+        self.deactivate_field(id);
+        true
+    }
+    /// Blur/chrome-action path: commit if valid, revert if not, so a
+    /// half-typed invalid value never traps focus or reaches the doc.
+    pub(crate) fn flush_active_field(&mut self) {
+        if let Some(id) = self.active_field {
+            if !self.commit_field(id) {
+                let msg = self.status.clone();
+                self.cancel_field(id);
+                self.status = format!("{msg} — reverted");
+            }
+        }
+    }
+    fn next_field(&self, id: FieldId, backwards: bool) -> FieldId {
+        let is_text = self
+            .single_selection()
+            .and_then(|sel| self.doc.find(sel))
+            .map(|n| n.kind == NodeKind::Text)
+            .unwrap_or(false);
+        let order: &[FieldId] = if is_text {
+            &[
+                FieldId::Name,
+                FieldId::X,
+                FieldId::Y,
+                FieldId::W,
+                FieldId::H,
+                FieldId::Text,
+                FieldId::Hex,
+            ]
+        } else {
+            &[
+                FieldId::Name,
+                FieldId::X,
+                FieldId::Y,
+                FieldId::W,
+                FieldId::H,
+                FieldId::Hex,
+            ]
+        };
+        let pos = order.iter().position(|f| *f == id).unwrap_or(0);
+        let len = order.len();
+        order[if backwards {
+            (pos + len - 1) % len
+        } else {
+            (pos + 1) % len
+        }]
     }
     pub(crate) fn field_key_down(
         &mut self,
@@ -597,36 +787,160 @@ impl CraftApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_field != Some(id) {
+            return;
+        }
+        let m = &ev.keystroke.modifiers;
+        let ctrl = m.control || m.platform;
         let key = ev.keystroke.key.as_str();
+        let composing = self.fields[id.idx()].input.marked.is_some();
+        let root = self.focus_handle.clone();
         match key {
-            "backspace" | "delete" => {
-                self.fields[id.idx()].buffer.pop();
-                cx.notify();
-            }
-            "enter" => {
-                self.commit_field(id);
-                let root = self.focus_handle.clone();
-                window.focus(&root, cx);
+            // Escape cancels composition first, the field second.
+            "escape" if composing => {
+                self.fields[id.idx()].input.cancel_composition();
+                cx.stop_propagation();
                 cx.notify();
             }
             "escape" => {
-                self.fields[id.idx()].active = false;
-                self.active_field = None;
-                let root = self.focus_handle.clone();
+                self.cancel_field(id);
                 window.focus(&root, cx);
+                cx.stop_propagation();
                 cx.notify();
             }
-            _ => {
-                if ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform {
-                    return;
+            // Enter commits composition first, the field second.
+            "enter" if composing => {
+                self.fields[id.idx()].input.marked = None;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "enter" => {
+                if self.commit_field(id) {
+                    window.focus(&root, cx);
                 }
-                if let Some(c) = &ev.keystroke.key_char {
-                    if c.chars().count() == 1 {
-                        self.fields[id.idx()].buffer.push_str(c);
-                        cx.notify();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "tab" => {
+                if self.commit_field(id) {
+                    let next = self.next_field(id, m.shift);
+                    self.activate_field(next, window, cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "backspace" => {
+                self.fields[id.idx()].input.backspace();
+                self.clear_field_error();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "delete" => {
+                self.fields[id.idx()].input.delete_forward();
+                self.clear_field_error();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "left" | "arrowleft" => {
+                let input = &mut self.fields[id.idx()].input;
+                let (a, b) = input.selection_range();
+                let to = if !m.shift && a != b {
+                    a
+                } else {
+                    input.prev_boundary(input.cursor)
+                };
+                input.move_cursor(to, m.shift);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "right" | "arrowright" => {
+                let input = &mut self.fields[id.idx()].input;
+                let (a, b) = input.selection_range();
+                let to = if !m.shift && a != b {
+                    b
+                } else {
+                    input.next_boundary(input.cursor)
+                };
+                input.move_cursor(to, m.shift);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "home" => {
+                self.fields[id.idx()].input.move_cursor(0, m.shift);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "end" => {
+                let end = self.fields[id.idx()].input.buffer.len();
+                self.fields[id.idx()].input.move_cursor(end, m.shift);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "a" if ctrl => {
+                self.fields[id.idx()].input.select_all();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "c" if ctrl => {
+                let text = self.fields[id.idx()].input.selected_text();
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                cx.stop_propagation();
+            }
+            "x" if ctrl => {
+                let input = &mut self.fields[id.idx()].input;
+                let cut = input.selected_text();
+                if !cut.is_empty() {
+                    input.push_undo();
+                    input.delete_selection();
+                    input.marked = None;
+                }
+                if !cut.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                }
+                self.clear_field_error();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "v" if ctrl => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    let text = sanitize_field_text(id, &text);
+                    if !text.is_empty() {
+                        let input = &mut self.fields[id.idx()].input;
+                        input.push_undo();
+                        input.marked = None;
+                        input.insert(&text);
                     }
                 }
+                self.clear_field_error();
+                cx.stop_propagation();
+                cx.notify();
             }
+            "z" if ctrl && m.shift => {
+                self.fields[id.idx()].input.session_redo();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "z" if ctrl => {
+                self.fields[id.idx()].input.session_undo();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "y" if ctrl => {
+                self.fields[id.idx()].input.session_redo();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            // Other Ctrl/Alt combos stay with the field.
+            _ if ctrl || m.alt => {
+                cx.stop_propagation();
+            }
+            // Plain character: NOT inserted here — the platform
+            // inserts via replace_text_in_range (IME path), exactly
+            // like the canvas editor; inserting key_char too would
+            // double every character.
+            _ => {}
         }
     }
     pub(crate) fn on_key_down(

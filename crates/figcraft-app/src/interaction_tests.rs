@@ -1065,3 +1065,155 @@ fn move_drag_snaps_to_edge_with_guide_and_one_undo(cx: &mut TestAppContext) {
         app.canvas_mouse_up(&up(164.0, 180.0), window, cx);
     });
 }
+
+// --- PR #17 Properties fields (reusable input + IME) --------------------
+
+#[gpui::test]
+fn properties_name_ime_commit_one_undo(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let rect = id_of_kind(app, NodeKind::Rectangle);
+        app.selection = vec![rect];
+        app.activate_field(FieldId::Name, window, cx);
+        // Select-all on focus; IME composition is marked, doc untouched.
+        let f = &app.fields[FieldId::Name.idx()];
+        assert_eq!(f.input.selection_range(), (0, f.input.buffer.len()));
+        app.replace_and_mark_text_in_range(None, "にほ", None, window, cx);
+        assert!(app.fields[FieldId::Name.idx()].input.marked.is_some());
+        assert!(app.accepts_text_input(window, cx));
+        // Escape cancels composition only, field stays active.
+        app.field_key_down(FieldId::Name, &key("escape"), window, cx);
+        assert_eq!(app.active_field, Some(FieldId::Name));
+        assert_eq!(app.fields[FieldId::Name.idx()].input.buffer, "");
+        type_text(app, window, cx, "Kotak 日本");
+        app.field_key_down(FieldId::Name, &key("enter"), window, cx);
+        assert_eq!(app.active_field, None);
+        assert_eq!(app.doc.find(rect).unwrap().name, "Kotak 日本");
+        assert_eq!(app.history.undo_depth(), 1, "one undo per field commit");
+        app.undo(cx);
+        assert_ne!(app.doc.find(rect).unwrap().name, "Kotak 日本");
+        app.redo(cx);
+        assert_eq!(app.doc.find(rect).unwrap().name, "Kotak 日本");
+        // Unchanged commit records no history.
+        app.activate_field(FieldId::Name, window, cx);
+        app.field_key_down(FieldId::Name, &key("enter"), window, cx);
+        assert_eq!(app.history.undo_depth(), 1);
+    });
+}
+
+#[gpui::test]
+fn properties_numeric_and_hex_validation(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let rect = id_of_kind(app, NodeKind::Rectangle); // 140,120 200x140
+        app.selection = vec![rect];
+        // Decimal comma + px suffix, sanitised junk dropped.
+        app.activate_field(FieldId::X, window, cx);
+        // Fully-rejected keystroke must not wipe select-all buffer.
+        type_text(app, window, cx, "g");
+        assert_eq!(app.fields[FieldId::X.idx()].input.buffer, "140");
+        type_text(app, window, cx, "12,5px!");
+        assert_eq!(app.fields[FieldId::X.idx()].input.buffer, "12,5px");
+        app.field_key_down(FieldId::X, &key("enter"), window, cx);
+        assert_eq!(app.doc.find(rect).unwrap().x, 12.5);
+        assert_eq!(app.history.undo_depth(), 1);
+        // W below minimum: Enter stays active with error, doc/history safe.
+        app.activate_field(FieldId::W, window, cx);
+        type_text(app, window, cx, "0");
+        app.field_key_down(FieldId::W, &key("enter"), window, cx);
+        assert_eq!(app.active_field, Some(FieldId::W));
+        assert!(app.fields[FieldId::W.idx()].error);
+        assert_eq!(app.doc.find(rect).unwrap().w, 200.0);
+        assert_eq!(app.history.undo_depth(), 1);
+        app.field_key_down(FieldId::W, &key("escape"), window, cx);
+        assert_eq!(app.active_field, None);
+        // Absurd position rejected; blur reverts instead of trapping.
+        app.activate_field(FieldId::Y, window, cx);
+        type_text(app, window, cx, "999999");
+        app.flush_active_field();
+        assert_eq!(app.active_field, None);
+        assert_eq!(app.doc.find(rect).unwrap().y, 120.0);
+        // Hex: invalid stays, valid commits once.
+        app.activate_field(FieldId::Hex, window, cx);
+        type_text(app, window, cx, "#12");
+        app.field_key_down(FieldId::Hex, &key("enter"), window, cx);
+        assert_eq!(app.active_field, Some(FieldId::Hex));
+        app.field_key_down(FieldId::Hex, &ctrl_key("a"), window, cx);
+        type_text(app, window, cx, "#22c55e");
+        app.field_key_down(FieldId::Hex, &key("enter"), window, cx);
+        assert_eq!(app.doc.find(rect).unwrap().fill.to_hex(), "#22c55e");
+        assert_eq!(app.history.undo_depth(), 2);
+    });
+}
+
+#[gpui::test]
+fn properties_tab_next_and_stale_target_discarded(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let rect = id_of_kind(app, NodeKind::Rectangle);
+        let ellipse = id_of_kind(app, NodeKind::Ellipse);
+        app.selection = vec![rect];
+        app.activate_field(FieldId::Name, window, cx);
+        type_text(app, window, cx, "TabTest");
+        app.field_key_down(FieldId::Name, &key("tab"), window, cx);
+        assert_eq!(app.doc.find(rect).unwrap().name, "TabTest");
+        assert_eq!(app.active_field, Some(FieldId::X));
+        assert_eq!(app.history.undo_depth(), 1);
+        // Selection moved under the edit: commit must not hit ellipse.
+        type_text(app, window, cx, "999");
+        app.selection = vec![ellipse];
+        assert!(app.commit_field(FieldId::X));
+        assert_eq!(app.doc.find(rect).unwrap().x, 140.0);
+        assert_eq!(app.doc.find(ellipse).unwrap().x, 400.0);
+        assert_eq!(app.history.undo_depth(), 1);
+    });
+}
+
+#[gpui::test]
+fn properties_clipboard_and_session_undo(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let rect = id_of_kind(app, NodeKind::Rectangle);
+        let original = app.doc.find(rect).unwrap().name.clone();
+        app.selection = vec![rect];
+        app.activate_field(FieldId::Name, window, cx);
+        app.field_key_down(FieldId::Name, &ctrl_key("c"), window, cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+            Some(original.as_str())
+        );
+        app.field_key_down(FieldId::Name, &ctrl_key("x"), window, cx);
+        assert_eq!(app.fields[FieldId::Name.idx()].input.buffer, "");
+        // Session undo restores the buffer; document history untouched.
+        app.field_key_down(FieldId::Name, &ctrl_key("z"), window, cx);
+        assert_eq!(app.fields[FieldId::Name.idx()].input.buffer, original);
+        assert_eq!(app.history.undo_depth(), 0);
+        // Paste is single-line sanitised.
+        cx.write_to_clipboard(ClipboardItem::new_string("Satu\nDua".into()));
+        app.field_key_down(FieldId::Name, &ctrl_key("a"), window, cx);
+        app.field_key_down(FieldId::Name, &ctrl_key("v"), window, cx);
+        assert_eq!(app.fields[FieldId::Name.idx()].input.buffer, "SatuDua");
+        app.field_key_down(FieldId::Name, &key("escape"), window, cx);
+        assert_eq!(app.doc.find(rect).unwrap().name, original);
+        assert_eq!(app.history.undo_depth(), 0);
+    });
+}
+
+#[test]
+fn field_number_parser_and_sanitiser() {
+    use crate::state::parse_field_number;
+    assert_eq!(parse_field_number(" 12,5px "), Some(12.5));
+    assert_eq!(parse_field_number("-3.25"), Some(-3.25));
+    assert_eq!(parse_field_number("1e3"), Some(1000.0));
+    assert_eq!(parse_field_number("inf"), None);
+    assert_eq!(parse_field_number("NaN"), None);
+    assert_eq!(parse_field_number(""), None);
+    assert_eq!(parse_field_number("12a"), None);
+    assert_eq!(sanitize_field_text(FieldId::W, "1a2.5"), "12.5");
+    assert_eq!(sanitize_field_text(FieldId::Hex, "#12zz34"), "#1234");
+    assert_eq!(sanitize_field_text(FieldId::Name, "a\nb"), "ab");
+}

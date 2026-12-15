@@ -71,6 +71,12 @@ impl CraftApp {
         {
             self.commit_text_edit(cx);
         }
+        if !matches!(
+            action,
+            ActionKind::ZoomIn | ActionKind::ZoomOut | ActionKind::ZoomReset
+        ) {
+            self.flush_active_field();
+        }
         match action {
             ActionKind::Save => self.save(cx),
             ActionKind::Load => self.load(cx),

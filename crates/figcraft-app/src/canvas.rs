@@ -41,10 +41,7 @@ impl CraftApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_field.is_some() {
-            let active = self.active_field.unwrap();
-            self.commit_field(active);
-        }
+        self.flush_active_field();
         let root = self.focus_handle.clone();
         window.focus(&root, cx);
 

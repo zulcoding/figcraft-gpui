@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use crate::*;
+use gpui::TestSupportExt;
 
 pub(crate) const SWATCHES: [Color; 8] = [
     Color::rgb(0x3b, 0x82, 0xf6),
@@ -18,12 +19,96 @@ impl CraftApp {
         id: FieldId,
         display: String,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> impl IntoElement {
         let f = &self.fields[id.idx()];
-        let text = if f.active { f.buffer.clone() } else { display };
         let focus = f.focus.clone();
+        let bounds_cell = f.bounds.clone();
+        let active = f.active;
+        let border = if f.error {
+            rgb(0xef4444)
+        } else if active {
+            rgb(ACCENT)
+        } else {
+            rgb(BORDER)
+        };
+        // Content: plain display when inactive; buffer with
+        // selection highlight, IME marked underline and cursor bar
+        // when active (same rendering rules as the canvas editor).
+        let mut content = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_1()
+            .overflow_hidden();
+        if active {
+            let input = &f.input;
+            let (sel_a, sel_b) = input.selection_range();
+            let marked = input.marked.clone().unwrap_or(0..0);
+            let mut cuts = vec![0, input.buffer.len()];
+            for cut in [sel_a, sel_b, input.cursor, marked.start, marked.end] {
+                if cut > 0 && cut < input.buffer.len() {
+                    cuts.push(cut);
+                }
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            for pair in cuts.windows(2) {
+                let (from, to) = (pair[0], pair[1]);
+                if input.cursor == from && sel_a == sel_b {
+                    content =
+                        content.child(div().w(px(1.5)).h(px(16.0)).bg(rgb(ACCENT)).flex_shrink_0());
+                }
+                if from < to {
+                    let mut span = div()
+                        .flex_shrink_0()
+                        .child(input.buffer[from..to].to_string());
+                    if from >= sel_a && to <= sel_b && sel_a != sel_b {
+                        span = span.bg(rgb(ACCENT)).text_color(rgb(0xffffff));
+                    }
+                    if from >= marked.start && to <= marked.end && !marked.is_empty() {
+                        span = span.underline();
+                    }
+                    content = content.child(span);
+                }
+            }
+            if input.cursor == input.buffer.len() && sel_a == sel_b {
+                content =
+                    content.child(div().w(px(1.5)).h(px(16.0)).bg(rgb(ACCENT)).flex_shrink_0());
+            }
+        } else {
+            content = content.child(div().truncate().child(display));
+        }
+        // IME registration during paint while active, anchored at
+        // the field bounds so the candidate window follows the field
+        // (PR #17; canvas editor registers the same way in PR #10).
+        let input_entity = cx.entity();
+        let input_focus = focus.clone();
+        let ime_layer = gpui::canvas(
+            move |bounds, _, _| {
+                bounds_cell.set((
+                    f32p(bounds.origin.x),
+                    f32p(bounds.origin.y),
+                    f32p(bounds.size.width),
+                    f32p(bounds.size.height),
+                ));
+            },
+            move |bounds, _, window, cx| {
+                if active {
+                    window.handle_input(
+                        &input_focus,
+                        gpui::ElementInputHandler::new(bounds, input_entity.clone()),
+                        cx,
+                    );
+                }
+            },
+        )
+        .absolute()
+        .left_0()
+        .top_0()
+        .size_full();
         div()
             .id(format!("field-{id:?}"))
+            .relative()
             .flex()
             .items_center()
             .px_2()
@@ -32,20 +117,22 @@ impl CraftApp {
             .bg(rgb(BG_FIELD))
             .rounded_md()
             .border_1()
-            .border_color(if f.active { rgb(ACCENT) } else { rgb(BORDER) })
+            .border_color(border)
             .text_sm()
             .text_color(rgb(TEXT))
-            .child(text)
+            .child(content)
+            .child(ime_layer)
             .track_focus(&focus)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.activate_field(id, window, cx);
+                cx.listener(move |this, ev, window, cx| {
+                    this.field_mouse_down(id, ev, window, cx);
                 }),
             )
             .on_key_down(cx.listener(move |this, ev, window, cx| {
                 this.field_key_down(id, ev, window, cx);
             }))
+            .test_support()
     }
     pub(crate) fn labeled_field(&self, label: &str, id: FieldId, cx: &mut Context<Self>) -> Div {
         let display = self.field_value(id);
@@ -213,6 +300,7 @@ impl CraftApp {
                             .border_1()
                             .border_color(if current { rgb(0xffffff) } else { rgb(BORDER) })
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.flush_active_field();
                                 if let Some(sel) = this.single_selection() {
                                     this.history.commit(&this.doc);
                                     this.doc.set_fill(sel, color);
@@ -258,7 +346,7 @@ impl CraftApp {
                                 .child(
                                     "Click a shape to select it. Drag on the canvas with a \
                                      shape tool to create. Middle-drag or Space-drag to pan, \
-                                     Ctrl+wheel to zoom. Ctrl+S saves, Ctrl+E exports SVG, Ctrl+Shift+E exports PNG (2x)."
+                                     Ctrl+wheel to zoom. Ctrl+S saves, Ctrl+E exports SVG, Ctrl+Shift+E exports PNG. Properties fields: click to edit, Enter commit, Esc cancel, Tab next."
                                         .to_string(),
                                 ),
                         )
