@@ -332,17 +332,20 @@ index (reorder). They key on **template keys**.
 A master tree may contain instances of other components. An override
 path is a list of **instance-boundary keys plus a final target key**:
 `[nested_instance_key, …, target_key]`. Ordinary frames between
-instance boundaries do not appear in the path. Resolution: in the
-current variant's authored tree, find the node with the segment key
-(keys are unique per variant, so lookup is by key, not by tree
-position); every segment except the last must resolve to an instance
-node referencing the segment's recorded `component` family, and
-resolution descends into that instance's referenced variant; the
-last segment resolves to the target authored node in its recorded
-family. A segment whose family does not match the family actually
-crossed (nested swap to a component with coincidentally equal keys)
-does not resolve — the override is pruned by §7.4 revalidation, never
-transferred. A path resolving to a variant root (its key) or to an
+instance boundaries do not appear in the path. **Normative resolver:**
+start with the owning instance's component family and variant as the
+current family/variant. For each segment in order: (1) require
+`segment.component == current family` — the family in which the key
+was authored; (2) find the authored node with `segment.key` in the
+current variant (keys unique per variant; lookup by key, not tree
+position); (3) if not the last segment, that node must be an instance
+node, and current family/variant advance to its referenced
+component/variant; (4) the last segment's node is the target, subject
+to §7.1 eligibility. Example: A contains key 7 = instance of B, B
+contains key 4 = Text; the path is `[(A,7),(B,4)]`. If A's master
+swaps B for C (which coincidentally has a Text at key 4), step (1)
+fails at the second segment (`B != C`) — the override is pruned by
+§7.4 revalidation, never transferred. Regression test required. A path resolving to a variant root (its key) or to an
 instance node itself is invalid — roots and instance nodes are never
 override endpoints (§7.1), however spelled; instance nodes appear
 only as non-terminal boundary segments. Expansion applies
@@ -369,7 +372,15 @@ override payloads, collection storage, estimated as in §12) 64 MiB;
 **aggregate expanded materialization** (per expanded node: fixed
 overhead estimate + its string payloads, overrides included) 256 MiB;
 serialized file ingestion 512 MiB, with cache payload counted before
-any expansion allocation. Node-count caps alone are insufficient: a
+any expansion allocation; and **canonical serialized size** (the
+exact pretty-JSON the writer would emit, including string escaping —
+a 1 MiB text of U+0001 encodes to 6 MiB — indentation, definitions,
+and caches) at most 512 MiB, computed by bounded checked accounting
+without allocating the oversized output. The serialized cap is part
+of the same transactional invariant: a mutation whose result could
+not be saved and reopened is rejected atomically, so the writer can
+never produce a file its own reader refuses (regression: 100
+instances of a 1 MiB control-character text master). Node-count caps alone are insufficient: a
 binary-branching definition DAG can stay under 100_000 expanded nodes
 while amplifying a 1 MiB leaf text into tens of GiB of cache — the
 byte budgets exist to reject exactly that, atomically and without
@@ -537,16 +548,19 @@ The instance node's `sizing` (per axis) means, exactly as for frames:
   that size (root's own sizing ignored for that axis; root layout
   still arranges children, Fill children stretch, Hug root content
   may overflow and clip like any frame).
-- **Hug:** instance size = the size the materialized ordinary frame
-  (projected layout + cache children) hugs to, with overrides
-  applied (text override lengthening a label widens a Hug button).
-  Root sizing contributes only as an ordinary frame's would: Fixed
-  root size is the frame's fixed size, Hug root hugs content, and
-  root **Fill basis plays no role** in intrinsic measurement. This
-  restriction is deliberate: Hug geometry must be representable by
-  the materialized frame alone, so detach (§9.3) and legacy readers
-  (§10.3) reproduce it exactly. Tests cross Fixed/Hug/Fill roots with
-  Fixed/Hug/Fill instance sizing.
+- **Hug:** instance size is **exactly** what the materialized
+  ordinary frame (projected layout + cache children, instance sizing
+  Hug) resolves to under RFC 0001 rules, with overrides applied
+  (text override lengthening a label widens a Hug button).
+  Master-root sizing contributes **nothing** — not Fixed root size,
+  not Fill basis. A Fixed-240 root with 80-wide content and a Hug
+  instance resolves to 80, not 240; a non-auto root hugs to its
+  cache children's extent exactly as an ordinary freeform Hug frame
+  does. This single rule is deliberate: Hug geometry must be
+  representable by the materialized frame alone, so detach (§9.3)
+  and legacy readers (§10.3) reproduce it exactly. The sizing
+  cross-product tests (Fixed/Hug/Fill root × Fixed/Hug/Fill
+  instance) assert expected numeric results, not just parity.
 - **Fill:** as a managed child, the parent auto frame assigns the
   size; internal arrangement follows Fixed rules at the assigned
   size. Fill basis captured on entering Fill, as today.
@@ -568,9 +582,9 @@ today.
 
 The instance node materializes the master root's appearance:
 `fill := root.fill`, `layout := root.layout` (both cache, refreshed
-every resolve and before save). Root `sizing` is *not* projected —
-instance sizing is instance intent (§8.2); root sizing contributes
-only to Hug intrinsic measurement. Canvas, SVG, and PNG therefore
+every resolve and before save). Root `sizing` is *not* projected and
+contributes nothing to instance geometry — instance sizing is
+instance intent (§8.2). Canvas, SVG, and PNG therefore
 paint the root background through the ordinary frame path, and an old
 binary (§10.3) shows the same static result. Parity tests with a
 non-default root fill + auto-layout root are required in PR30
@@ -686,6 +700,15 @@ overrides targeting other descendants bake into the authored nodes.
 Required proof: geometry + visual equality before/after detach,
 after another resolve, and across undo/redo.
 
+**Detach inside master mode** uses the authored-detach algorithm of
+§9.2 (the same one delete-component uses), not the canvas algorithm
+above: the nested instance is temporarily expanded, replaced in the
+authored tree by that expansion as authored nodes with fresh keys
+from the containing component's `next_key` (never cleared keys —
+authored nodes require `key != 0`, §5.1), deeper instances remain
+linked, and transitive outer overrides are rewritten boundary-locally
+before §7.4 validation. One undo step.
+
 ## 10. Serialization
 
 ### 10.1 Schema v3, derived
@@ -767,8 +790,15 @@ applied bottom-up over the definition DAG (dependencies first):
   ids and fresh authored node ids (keys and `next_key` preserved —
   lineage travels), remapping instance refs inside the pasted nodes
   and inside imported masters; name collision gets a numeric suffix.
-- Overrides travel with instances unchanged (keys are
-  definition-local and the definition travels with them).
+- Overrides travel with instances with keys preserved and every
+  `OverrideSegment.component` **remapped through the clipboard
+  component-id mapping** (including overrides stored inside imported
+  definitions, transitively): an override authored as `[(A,7)]`
+  pasted as an import A′ becomes `[(A′,7)]`. Source-document family
+  ids are never carried into a document where they denote a
+  different definition. Regression: copy A→B→C with overrides at
+  multiple depths, modify C, paste, verify closure, values,
+  undo/redo, save→load.
 - Paste remains one undo step and is rejected atomically if it would
   create a cycle — including the ordinary case of pasting an instance
   of A into master B while A depends on B — or break a §6.2 cap.
@@ -829,6 +859,16 @@ applied bottom-up over the definition DAG (dependencies first):
 
 Each PR: Gemini pre-push review of the diff, CI exact-head green,
 Astra High final ≥ 90, merge on gate; publish remains Rizky's call.
+
+**Intermediate-state safety:** from PR29 on, a v3 document may exist
+in the editor before every operation in §9 is implemented. PR29
+therefore also lands foundational mutation guards: any existing
+command that would mutate a cache descendant, duplicate/paste an
+instance without closure, or otherwise violate §9 is rejected with a
+status message until its implementation PR lands. No intermediate
+build may silently corrupt a v3 document or produce edits that
+canonical resolve then overwrites; each PR31–PR34 removes exactly the
+guards for the operations it implements, with tests.
 
 ## 15. Decisions for Rizky (defaults proposed)
 
