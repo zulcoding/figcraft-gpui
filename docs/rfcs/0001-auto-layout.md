@@ -296,13 +296,20 @@ dimensions are intent, so changing them legitimately changes geometry.)
 
 Deterministic two-phase layout, recursive over the tree. No iteration to
 fixpoint, no constraint solver, no dependence on hash-map order.
-Arithmetic model: all intermediate quantities (intrinsic/occupied
-extent, signed remaining space, alignment displacement, placement
-cursor, origin addition) are computed in `f64` without intermediate
-clamping; saturation applies exactly twice, at the end — resolved
-sizes clamp to 1..=1e6 and resolved origins clamp to ±2e6, then cast
-to `f32` cache. Identical intent therefore yields identical geometry
-regardless of accumulation order. Example fixture: Fixed parent width
+Arithmetic model: all solver intermediates use `f64`. Reductions
+follow `children` Vec order using a fixed evaluation order (floating
+point addition is not associative, so determinism comes from specified
+order, not order independence). No intermediate numeric-domain
+saturation is applied; semantic minimum-size and
+nonnegative-inner-space rules remain applicable. Recursive placement
+propagates an **unrounded `f64` working origin**; rounded materialized
+`f32` caches are never reused as intermediate placement inputs, so
+rounding does not accumulate across descendants. Saturation applies
+only when materializing output: resolved sizes clamp to 1..=1e6 and
+resolved origins clamp to ±2e6, then cast to `f32` cache; the working
+origin itself is not saturated during traversal. Identical intent,
+measurer results, and evaluation order produce identical resolved
+geometry. Example fixture: Fixed parent width
 1e6, three Fixed children width 1e6, gap 0, `MainAlign::End`, parent
 x=0 ⇒ first child resolved x = -2e6 exactly (alignment computed before
 origin saturation), second -1e6, third 0.
@@ -351,7 +358,7 @@ layout_node(node, available):        # returns resolved size
 | Children larger than container | Overflow in flow direction; existing frame clipping applies visually and in hit-testing |
 | Padding larger than fixed size | Inner size clamps to 0; see alignment precedence row below |
 | `Center`/`End` with overflow | Formula still applied: content may start before the padding edge (center overflows both sides). No special-casing |
-| Fractional sizes | `f32` throughout, no integer rounding; positions may be fractional exactly as freeform geometry already is |
+| Fractional sizes | Intent and materialized geometry use `f32`; solver intermediates use `f64` per §6. No integer rounding is performed |
 | Nested mixed axes | Recursion handles it; a hug parent measures an auto child by the child's own layout rules |
 | Deep nesting | Recursion depth = tree depth; PR21 tests depth >= 32; stack safety for pathological depth is a PR25 benchmark item, not a v1 solver concern |
 | Extreme finite values | Numeric domain (§8.2): intent coordinates within ±1e6, offsets/cache within ±2e6, sizes/basis 1..=1e6, gap/padding 0..=1e6; measurer output clamped to 1..=1e6 per axis, non-finite (incl. NaN) treated as 1 (empty Hug text resolves to 1pt min); intermediates are `f64` with saturation only at final size/origin (§6). Resolved sizes never exceed 1e6, so basis capture from any resolved size is always valid intent. Valid intent therefore never produces non-finite geometry |
@@ -466,8 +473,9 @@ pub trait TextMeasurer {
 
 Supported numeric domain: top-level intent `x/y` finite within ±1e6;
 `offset` components finite within ±2e6 (the full difference of two
-in-domain coordinates, so every legal parent/child pair has a
-representable offset — positional intent is never silently clamped);
+valid legacy coordinates; transitions involving resolved v2
+coordinates remain subject to §9 destination-domain preflight —
+positional intent is never silently clamped);
 serialized cache `x/y` finite within ±2e6, with origin addition
 saturating into that bound; `w/h` and Fill `basis` finite within
 1..=1e6; `gap`/padding finite within 0..=1e6. Clear load errors (no silent intent loss) for
@@ -509,12 +517,20 @@ reparenting a node resolved at x=1,000,100 to top level, where intent
 is bounded ±1e6; or a derived offset beyond ±2e6) is rejected
 atomically — status message, no mutation, no history entry, never a
 silent positional clamp. This applies to reparent, disable, and
-paste/duplicate alike, with boundary fixtures. **Precision contract:**
+paste/duplicate alike, with boundary fixtures. One named case:
+disabling a managed Fill auto frame whose intrinsic contribution
+exceeds the 1e6 basis domain (e.g. two Fixed 750,000 children) is
+rejected atomically, unlike ordinary Fill entry which captures the
+bounded resolved size; fixture required. **Precision contract:**
 geometry-preserving transitions (disable, reparent to freeform,
 legacy migration) preserve each node's position within 0.125pt
 absolute — the `f32` reconstruction bound at domain magnitudes —
 with no accumulation across descendants (offsets are derived against
-reconstructed origins, §5.4, or left unchanged). This tolerance is
+reconstructed origins, §5.4, or left unchanged, and placement
+propagates unrounded `f64` working origins, §6; the contract applies
+when no output saturation engages). A multilevel
+fractional-offset disable fixture is required, not only a direct-child
+one. This tolerance is
 distinct from exact relayout idempotence and canonical save/load
 round-trip, which remain exact. A fractional large-origin disable
 fixture is required.
