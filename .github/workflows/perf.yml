@@ -1,0 +1,51 @@
+# PR #15 perf baseline: manual only (workflow_dispatch, or PR
+# label `perf`) so normal PRs are not slowed down. Separate
+# workflow so the `labeled` trigger never re-runs main CI jobs.
+name: Perf baseline
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  perf:
+    name: perf baseline (manual)
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'perf'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Runner info
+        run: |
+          uname -a; nproc; grep -m1 "model name" /proc/cpuinfo; free -h | head -2
+      - name: Install export system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libfreetype-dev fonts-dejavu-core
+      - name: Install Rust (rust-toolchain.toml)
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          cache: false
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run perf baseline
+        run: |
+          cargo run --release --locked -p figcraft-export --example perf_baseline | tee perf-results.md
+          cat perf-results.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload perf results
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: perf-baseline-results
+          path: perf-results.md
+          if-no-files-found: error
+          retention-days: 30
