@@ -20,7 +20,7 @@
 
 #[allow(unused_imports)]
 use crate::*;
-use gpui::{ClipboardItem, EntityInputHandler, TestSupportExt, UTF16Selection};
+use gpui::{ClipboardItem, EntityInputHandler, TestSupportExt, TextRun, UTF16Selection};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -264,6 +264,80 @@ impl CraftApp {
         let node = self.doc.find(session.id)?;
         let (sx, sy) = self.world_to_screen(node.x, node.y);
         Some((sx, sy, node.w * self.zoom, node.h * self.zoom))
+    }
+
+    /// Shape one buffer line with the real GPUI text layout (same
+    /// font the overlay div renders with), for cursor hit-testing
+    /// and IME candidate bounds. No fixed-width assumption (PR #13).
+    fn shape_editor_line(&self, window: &Window, line: &str, font_px: f32) -> gpui::ShapedLine {
+        let style = window.text_style();
+        let run = TextRun {
+            len: line.len(),
+            font: style.font(),
+            color: style.color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window
+            .text_system()
+            .shape_line(line.to_string().into(), px(font_px), &[run], None)
+    }
+
+    /// Buffer byte offset nearest a canvas-local point, from the
+    /// actual shaped layout of the line under the point. X beyond
+    /// either end clamps to that line's start/end; Y clamps to the
+    /// first/last line. Result is grapheme-snapped (nearest side).
+    pub(crate) fn text_offset_at(&self, window: &Window, sx: f32, sy: f32) -> Option<usize> {
+        let session = self.text_edit.as_ref()?;
+        let node = self.doc.find(session.id)?;
+        let (ex, ey, _w, _h) = self.text_editor_rect()?;
+        let font = (node.font_size * self.zoom).max(1.0);
+        let line_h = font * 1.3;
+        let lines: Vec<&str> = session.buffer.split('\n').collect();
+        let line_idx = (((sy - ey) / line_h).floor() as i32)
+            .clamp(0, lines.len().saturating_sub(1) as i32) as usize;
+        let line_start: usize = lines[..line_idx].iter().map(|l| l.len() + 1).sum();
+        let line = lines[line_idx];
+        if line.is_empty() {
+            return Some(line_start);
+        }
+        let shaped = self.shape_editor_line(window, line, font);
+        let local = shaped.closest_index_for_x(px(sx - ex));
+        // Snap to nearest grapheme boundary (emoji/combining safe).
+        let byte = line_start + local.min(line.len());
+        let prev = session.snap_boundary(byte);
+        let next = session.next_boundary(prev);
+        let dist = |b: usize| {
+            let l = b.saturating_sub(line_start).min(line.len());
+            (f32p(shaped.x_for_index(l)) - (sx - ex)).abs()
+        };
+        Some(if next <= session.buffer.len() && dist(next) < dist(prev) {
+            next
+        } else {
+            prev
+        })
+    }
+
+    /// Place/extend the editor cursor from a canvas-local point.
+    /// Clicking during IME composition commits the preedit first
+    /// (focus-transition hardening: no lost/duplicated marked text).
+    pub(crate) fn text_click_at(
+        &mut self,
+        window: &Window,
+        sx: f32,
+        sy: f32,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(offset) = self.text_offset_at(window, sx, sy) else {
+            return;
+        };
+        if let Some(s) = &mut self.text_edit {
+            s.marked = None;
+            s.move_cursor(offset, extend);
+        }
+        cx.notify();
     }
 
     /// Returns true when the key was consumed by the editor (so tool
@@ -698,45 +772,42 @@ impl EntityInputHandler for CraftApp {
         &mut self,
         range_utf16: Range<usize>,
         _element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        // Candidate-window anchor: editor rect in window coords with
-        // a monospace-ish x estimate for the range start on its line.
-        let (sx, sy, w, h) = self.text_editor_rect()?;
+        // Candidate-window anchor from the actual shaped layout
+        // (PR #13, replaces the monospace estimate): x of the range
+        // start on its line, y of that line, both zoom-scaled.
+        let (sx, sy, _w, _h) = self.text_editor_rect()?;
         let (ox, oy, _, _) = self.canvas_rect.get();
         let s = self.text_edit.as_ref()?;
         let node = self.doc.find(s.id)?;
-        let byte = utf16_to_byte(&s.buffer, range_utf16.start);
+        let byte = utf16_to_byte(&s.buffer, range_utf16.start).min(s.buffer.len());
         let line_start = s.buffer[..byte].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let cols = s.buffer[line_start..byte].graphemes(true).count() as f32;
-        let font = node.font_size * self.zoom;
-        let x = ox + sx + cols * font * 0.55;
+        let line_end = s.buffer[byte..]
+            .find('\n')
+            .map(|i| byte + i)
+            .unwrap_or(s.buffer.len());
+        let line_no = s.buffer[..line_start].matches('\n').count() as f32;
+        let font = (node.font_size * self.zoom).max(1.0);
+        let shaped = self.shape_editor_line(window, &s.buffer[line_start..line_end], font);
+        let x = ox + sx + f32p(shaped.x_for_index(byte - line_start));
+        let y = oy + sy + line_no * font * 1.3;
         Some(Bounds::new(
-            point(px(x.min(ox + sx + w)), px(oy + sy)),
-            size(px(font * 0.55), px(h.max(font * 1.3))),
+            point(px(x), px(y)),
+            size(px(font * 0.55), px(font * 1.3)),
         ))
     }
 
     fn character_index_for_point(
         &mut self,
         point: Point<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let (sx, _sy, _w, _h) = self.text_editor_rect()?;
-        let (ox, _oy, _, _) = self.canvas_rect.get();
+        let (ox, oy, _, _) = self.canvas_rect.get();
+        let byte = self.text_offset_at(window, f32p(point.x) - ox, f32p(point.y) - oy)?;
         let s = self.text_edit.as_ref()?;
-        let node = self.doc.find(s.id)?;
-        let font = (node.font_size * self.zoom).max(1.0);
-        let cols = (((f32p(point.x) - ox - sx) / (font * 0.55)).round() as i32).max(0) as usize;
-        let mut byte = s.buffer.len();
-        for (i, (idx, _)) in s.buffer.grapheme_indices(true).enumerate() {
-            if i == cols {
-                byte = idx;
-                break;
-            }
-        }
         Some(byte_to_utf16(&s.buffer, byte))
     }
 

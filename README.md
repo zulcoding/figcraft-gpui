@@ -113,7 +113,8 @@ packages are wiped — re-install them with `./restore-deps.sh`
   field), and text content for text nodes.
 - **Inline text editing**: click with the Text tool (or drag a box) to
   create a text node and type immediately; double-click a text node to
-  edit it in place. Cursor/selection (arrows, Shift, Home/End, Ctrl+A),
+  edit it in place. Cursor/selection (click to position from the actual text layout,
+  Shift-click and drag to select, arrows, Shift, Home/End, Ctrl+A),
   Enter or click-outside commits, Escape cancels; one editing session
   (creation included) is a single undo step, and cancelling a new node
   leaves nothing behind. Tool shortcut letters type while editing.

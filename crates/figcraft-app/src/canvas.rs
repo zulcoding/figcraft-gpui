@@ -57,8 +57,13 @@ impl CraftApp {
                 .map(|n| wx >= n.x && wx <= n.right() && wy >= n.y && wy <= n.bottom())
                 .unwrap_or(false);
             if inside {
+                // Click inside editor: place cursor from actual text
+                // layout (Shift extends selection), drag selects.
+                let (ox, oy, _, _) = self.canvas_rect.get();
+                self.text_click_at(window, sx - ox, sy - oy, ev.modifiers.shift, cx);
+                self.drag = Drag::TextSelect;
                 cx.notify();
-                return; // click inside editor: keep editing
+                return;
             }
             self.commit_text_edit(cx); // click outside commits, then handle click
         }
@@ -99,6 +104,10 @@ impl CraftApp {
                     {
                         let snapshot = self.doc.clone();
                         self.begin_text_edit(hit, false, snapshot, cx);
+                        // Cursor lands where the user double-clicked.
+                        let (ox, oy, _, _) = self.canvas_rect.get();
+                        self.text_click_at(window, sx - ox, sy - oy, false, cx);
+                        self.drag = Drag::TextSelect;
                         return;
                     }
                     if ev.modifiers.shift {
@@ -149,14 +158,21 @@ impl CraftApp {
     pub(crate) fn canvas_mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (sx, sy) = pt(ev.position);
         let (wx, wy) = self.screen_to_world(sx, sy);
+        if matches!(self.drag, Drag::TextSelect) {
+            // Drag-select: anchor fixed, cursor follows pointer
+            // (clamped to nearest line/offset outside the text).
+            let (ox, oy, _, _) = self.canvas_rect.get();
+            self.text_click_at(window, sx - ox, sy - oy, true, cx);
+            return;
+        }
         let top_ids = self.top_level_selection();
         match &mut self.drag {
-            Drag::None => return,
+            Drag::None | Drag::TextSelect => return,
             Drag::Pan { last } => {
                 self.pan.0 += sx - last.0;
                 self.pan.1 += sy - last.1;
@@ -254,7 +270,7 @@ impl CraftApp {
         }
         let drag = std::mem::replace(&mut self.drag, Drag::None);
         match drag {
-            Drag::None | Drag::Pan { .. } => {}
+            Drag::None | Drag::Pan { .. } | Drag::TextSelect => {}
             Drag::Create {
                 kind,
                 start,
