@@ -317,7 +317,7 @@ mod tests {
         assert!(hist.retained_bytes() <= budget || hist.undo_depth() + hist.redo_depth() == 1);
         // And undo again restores b.
         assert!(hist.undo(&mut live));
-        assert_eq!(estimated_bytes(&live), estimated_bytes(&b));
+        assert_eq!(live.flatten()[0].text.len(), 10 * 1024);
     }
 
     #[test]
