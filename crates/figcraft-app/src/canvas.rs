@@ -175,7 +175,11 @@ impl CraftApp {
         }
         let top_ids = self.top_level_selection();
         let snap_on = self.snap_enabled && !ev.modifiers.alt;
-        let snap_targets = if snap_on { self.snap_targets() } else { Vec::new() };
+        let snap_targets = if snap_on {
+            self.snap_targets()
+        } else {
+            Vec::new()
+        };
         let snap_threshold = 6.0 / self.zoom;
         let cur_bbox = self.selection_bbox();
         let mut new_guides: Vec<SnapGuide> = Vec::new();
@@ -263,27 +267,46 @@ impl CraftApp {
                     // Snap only the moving edge(s) to target lines.
                     let (ml2, mt2, mr2, mb2) = (ml, mt, mr, mb);
                     let probe = (
-                        if ml2 { x } else if mr2 { x + w } else { x },
-                        if mt2 { y } else if mb2 { y + h } else { y },
+                        if ml2 {
+                            x
+                        } else if mr2 {
+                            x + w
+                        } else {
+                            x
+                        },
+                        if mt2 {
+                            y
+                        } else if mb2 {
+                            y + h
+                        } else {
+                            y
+                        },
                         0.0,
                         0.0,
                     );
                     let (dx, dy, guides) = snap_move(probe, &snap_targets, snap_threshold);
+                    let mut snapped_x = false;
+                    let mut snapped_y = false;
                     if ml2 && w - dx >= 1.0 {
                         x += dx;
                         w -= dx;
+                        snapped_x = true;
                     } else if mr2 && w + dx >= 1.0 {
                         w += dx;
+                        snapped_x = true;
                     }
                     if mt2 && h - dy >= 1.0 {
                         y += dy;
                         h -= dy;
+                        snapped_y = true;
                     } else if mb2 && h + dy >= 1.0 {
                         h += dy;
+                        snapped_y = true;
                     }
+                    // No ghost guides for snaps the min-size clamp ate.
                     new_guides = guides
                         .into_iter()
-                        .filter(|g| (g.vertical && (ml2 || mr2)) || (!g.vertical && (mt2 || mb2)))
+                        .filter(|g| (g.vertical && snapped_x) || (!g.vertical && snapped_y))
                         .collect();
                 }
                 let id = *id;

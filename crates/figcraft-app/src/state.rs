@@ -425,8 +425,7 @@ impl CraftApp {
             .flatten()
             .iter()
             .filter(|n| {
-                !roots.contains(&n.id)
-                    && !roots.iter().any(|&r| self.doc.is_descendant(r, n.id))
+                !roots.contains(&n.id) && !roots.iter().any(|&r| self.doc.is_descendant(r, n.id))
             })
             .map(|n| (n.x, n.y, n.w, n.h))
             .collect()
@@ -656,7 +655,8 @@ impl CraftApp {
                 "g" => {
                     self.snap_enabled = !self.snap_enabled;
                     self.guides.clear();
-                    self.status = format!("Snapping {}", if self.snap_enabled { "on" } else { "off" });
+                    self.status =
+                        format!("Snapping {}", if self.snap_enabled { "on" } else { "off" });
                     cx.notify();
                 }
                 _ => {}

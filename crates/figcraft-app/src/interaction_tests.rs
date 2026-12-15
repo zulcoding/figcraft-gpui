@@ -1043,8 +1043,8 @@ fn move_drag_snaps_to_edge_with_guide_and_one_undo(cx: &mut TestAppContext) {
     app.update_in(cx, |app, window, cx| {
         reset_viewport(app);
         let rect = id_of_kind(app, NodeKind::Rectangle); // 140,120 200x140
-        // Grab rect, drag so its left edge lands 4px right of frame
-        // left edge (100): proposed x=104, snap correction -4 -> 100.
+                                                         // Grab rect, drag so its left edge lands 4px right of frame
+                                                         // left edge (100): proposed x=104, snap correction -4 -> 100.
         app.canvas_mouse_down(&down(200.0, 180.0), window, cx);
         app.canvas_mouse_move(&moved(164.0, 180.0), window, cx);
         assert_eq!(app.doc.find(rect).unwrap().x, 100.0);

@@ -232,7 +232,9 @@ mod tests {
     fn align_single_to_parent_frame() {
         let mut d = Document::new();
         let f = d.create(NodeKind::Frame, 100.0, 80.0, 640.0, 480.0);
-        let a = d.create_child(f, NodeKind::Rectangle, 140.0, 120.0, 200.0, 140.0).unwrap();
+        let a = d
+            .create_child(f, NodeKind::Rectangle, 140.0, 120.0, 200.0, 140.0)
+            .unwrap();
         assert!(d.align(&[a], Align::CenterX));
         assert_eq!(d.find(a).unwrap().center_x(), 420.0);
         assert!(d.align(&[a], Align::Bottom));
@@ -245,7 +247,13 @@ mod tests {
     fn distribute_equal_gaps_outer_fixed() {
         let (mut d, ids) = doc3();
         assert!(d.distribute(&ids, Distribute::Horizontal));
-        let xs: Vec<(f32, f32)> = ids.iter().map(|id| { let n = d.find(*id).unwrap(); (n.x, n.right()) }).collect();
+        let xs: Vec<(f32, f32)> = ids
+            .iter()
+            .map(|id| {
+                let n = d.find(*id).unwrap();
+                (n.x, n.right())
+            })
+            .collect();
         assert_eq!(xs[0].0, 0.0);
         assert_eq!(xs[2].1, 480.0);
         let gap1 = xs[1].0 - xs[0].1;
