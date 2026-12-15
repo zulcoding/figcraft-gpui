@@ -1434,6 +1434,22 @@ fn ime_matrix_utf16_surrogate_ranges_and_selection(cx: &mut TestAppContext) {
         let sel = app.selected_text_range(false, window, cx).unwrap();
         assert_eq!(sel.range, 0..6);
         assert!(sel.reversed);
+        // Upper endpoint inside surrogate pair still covers emoji
+        // (Astra P2), reversed and partial ranges too.
+        for r in [2..3, 3..2, 1..3] {
+            let mut a2 = None;
+            let got = app.text_for_range(r.clone(), &mut a2, window, cx).unwrap();
+            assert!(got.contains('😀'), "range {r:?} got {got:?}");
+        }
+        // Replacement over 2..3 replaces emoji, not inserts before.
+        app.replace_text_in_range(Some(2..3), "X", window, cx);
+        assert_eq!(app.text_edit.as_ref().unwrap().buffer, "A日Xe\u{301}");
+        app.on_key_down(&ctrl_key("z"), window, cx);
+        // Zero-width insertion inside combining grapheme deletes
+        // nothing (Astra P2): e+acute survives, X lands before it.
+        app.replace_text_in_range(Some(5..5), "X", window, cx);
+        assert_eq!(app.text_edit.as_ref().unwrap().buffer, "A日😀Xe\u{301}");
+        app.on_key_down(&ctrl_key("z"), window, cx);
         // Out-of-range selection clamps, never panics.
         app.set_selected_text_range(0..999, window, cx);
         assert_eq!(

@@ -198,15 +198,24 @@ impl TextInput {
     }
 
     // -- platform IME (UTF-16 ranges) --------------------------------
-    /// Byte range for a UTF-16 range, expanded outward to grapheme
-    /// boundaries: a range starting/ending inside a surrogate pair
-    /// or combining sequence covers the whole grapheme (PR #26
-    /// matrix caught snap-down collapsing it to empty).
+    /// Byte range for a UTF-16 range (Astra PR26 P2s): endpoints
+    /// normalised in UTF-16 first, lower floored / upper ceiled to
+    /// char boundaries, then expanded outward to graphemes — a
+    /// range touching part of a surrogate pair/combining sequence
+    /// covers the whole grapheme. A collapsed range stays a pure
+    /// insertion point (snapped to a grapheme boundary), never
+    /// expands to delete the grapheme it sits inside.
     fn expand_range_utf16(&self, range_utf16: Range<usize>) -> Range<usize> {
-        let a = utf16_to_byte(&self.buffer, range_utf16.start);
-        let b = utf16_to_byte(&self.buffer, range_utf16.end);
-        let (lo, hi) = (a.min(b), a.max(b));
-        let start = self.snap_boundary(lo);
+        let (lo16, hi16) = (
+            range_utf16.start.min(range_utf16.end),
+            range_utf16.start.max(range_utf16.end),
+        );
+        if lo16 == hi16 {
+            let at = self.snap_boundary(utf16_to_byte(&self.buffer, lo16));
+            return at..at;
+        }
+        let start = self.snap_boundary(utf16_to_byte(&self.buffer, lo16));
+        let hi = utf16_to_byte_ceil(&self.buffer, hi16);
         let mut end = self.snap_boundary(hi);
         if end < hi {
             end = self.next_boundary(end);
@@ -305,6 +314,18 @@ pub(crate) fn utf16_to_byte(text: &str, utf16: usize) -> usize {
             return i;
         }
         units += ch.len_utf16();
+    }
+    text.len()
+}
+/// UTF-16 offset -> byte offset rounded up: an offset inside a
+/// surrogate pair maps to that char's end (range upper endpoint).
+pub(crate) fn utf16_to_byte_ceil(text: &str, utf16: usize) -> usize {
+    let mut units = 0usize;
+    for (i, ch) in text.char_indices() {
+        units += ch.len_utf16();
+        if units >= utf16 {
+            return i + ch.len_utf8();
+        }
     }
     text.len()
 }
