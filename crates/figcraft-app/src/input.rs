@@ -350,7 +350,7 @@ mod tests {
     fn utf16_ceil_zero_is_zero() {
         assert_eq!(utf16_to_byte_ceil("a😀b", 0), 0);
         assert_eq!(utf16_to_byte_ceil("", 0), 0);
-        // Inside the surrogate pair (units 2..3) rounds to its end.
+        // Inside the surrogate pair (units 1..3) rounds to its end.
         assert_eq!(utf16_to_byte_ceil("a😀b", 2), 5);
     }
 }
