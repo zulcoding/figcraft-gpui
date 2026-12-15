@@ -22,7 +22,10 @@ fn fixture(target: usize) -> Document {
     while count < target {
         let fx = (frame_idx % 20) as f32 * 220.0;
         let fy = (frame_idx / 20) as f32 * 220.0;
-        let frame = doc.create(NodeKind::Frame, fx, fy, 200.0, 200.0);
+        // First frame is wider: align bench anchor so bbox stays
+        // 0..400 and Left/Right alternation really moves frames.
+        let fw = if frame_idx == 0 { 400.0 } else { 200.0 };
+        let frame = doc.create(NodeKind::Frame, fx, fy, fw, 200.0);
         count += 1;
         for i in 0..9 {
             if count >= target {
@@ -172,8 +175,9 @@ fn main() {
 
         // PNG export scale 1 (whole document). Fewer samples:
         // fontdb rescan per export is a known cost (PR #16 cache).
-        let png_iters = if target >= 10_000 { 2 } else { 5 };
-        let (p50, p95) = bench(7, png_iters, || {
+        let png_iters = if target >= 10_000 { 1 } else { 5 };
+        let png_samples = if target >= 10_000 { 5 } else { 7 };
+        let (p50, p95) = bench(png_samples, png_iters, || {
             black_box(export_png(black_box(&doc), PngOptions::new(1.0)).expect("png"));
         });
         row("png export 1x", nodes, p50, p95, "incl. fontdb rescan");
