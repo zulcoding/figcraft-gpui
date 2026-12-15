@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{AxisSizing, Color, Node, NodeKind, Point, SizeMode};
+use crate::{AxisSizing, Color, LayoutSizing, Node, NodeKind, Point, SizeMode};
 
 fn legacy_schema_version() -> u32 {
     1
@@ -207,9 +207,9 @@ impl Document {
     /// Move many free subtrees in ONE tree walk (align/distribute
     /// hot path), updating position intent for each delta root.
     /// Managed roots are skipped (align/distribute reject earlier).
-    pub fn move_nodes(&mut self, deltas: &std::collections::HashMap<u64, (f32, f32)>) {
+    pub fn move_nodes(&mut self, deltas: &std::collections::HashMap<u64, (f32, f32)>) -> bool {
         if deltas.is_empty() {
-            return;
+            return false;
         }
         // Parent layout/origin index for intent updates.
         let mut parents: std::collections::HashMap<u64, Option<(bool, f32, f32)>> =
@@ -225,6 +225,33 @@ impl Document {
             }
         }
         index(&self.nodes, None, &mut parents);
+        // Domain preflight for every delta before any mutation
+        // (Astra PR24 P2-05): same rules as move_node.
+        for (&id, &(dx, dy)) in deltas {
+            if !dx.is_finite() || !dy.is_finite() {
+                return false;
+            }
+            let Some(node) = self.find(id) else {
+                return false;
+            };
+            match parents.get(&id).copied().flatten() {
+                Some((true, _, _)) => return false, // managed
+                Some((false, px, py)) => {
+                    let offset = node.offset.unwrap_or(Point {
+                        x: node.x - px,
+                        y: node.y - py,
+                    });
+                    if (offset.x + dx).abs() > 2e6 || (offset.y + dy).abs() > 2e6 {
+                        return false;
+                    }
+                }
+                None => {
+                    if (node.x + dx).abs() > 1e6 || (node.y + dy).abs() > 1e6 {
+                        return false;
+                    }
+                }
+            }
+        }
         fn walk(
             nodes: &mut [Node],
             d: &std::collections::HashMap<u64, (f32, f32)>,
@@ -255,6 +282,7 @@ impl Document {
             }
         }
         walk(&mut self.nodes, deltas, &parents, (0.0, 0.0));
+        true
     }
     fn move_subtree(n: &mut Node, dx: f32, dy: f32) {
         n.x += dx;
@@ -287,6 +315,7 @@ impl Document {
         orig: (f32, f32, f32, f32),
         target: (f32, f32, f32, f32),
         orig_offset: Option<Point>,
+        orig_sizing: LayoutSizing,
     ) -> bool {
         let (x, y, w, h) = target;
         if ![x, y, w, h].iter().all(|v| v.is_finite())
@@ -322,16 +351,25 @@ impl Document {
         let Some(n) = self.find_mut(id) else {
             return false;
         };
-        if w != orig.2 {
+        // Sizing intent derives from gesture start: returning to
+        // the original dimension restores Hug/Fill exactly
+        // (Astra PR24 P2-02), no spurious history.
+        if w == orig.2 {
+            n.sizing.width = orig_sizing.width;
+            if n.sizing.width.mode == SizeMode::Fixed {
+                n.w = w;
+            }
+        } else {
             n.sizing.width = AxisSizing::fixed();
-        }
-        if n.sizing.width.mode == SizeMode::Fixed {
             n.w = w;
         }
-        if h != orig.3 {
+        if h == orig.3 {
+            n.sizing.height = orig_sizing.height;
+            if n.sizing.height.mode == SizeMode::Fixed {
+                n.h = h;
+            }
+        } else {
             n.sizing.height = AxisSizing::fixed();
-        }
-        if n.sizing.height.mode == SizeMode::Fixed {
             n.h = h;
         }
         if !managed {

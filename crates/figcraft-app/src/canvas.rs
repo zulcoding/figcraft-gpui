@@ -95,7 +95,9 @@ impl CraftApp {
                         handle,
                         orig: rect,
                         orig_offset: self.doc.find(id).and_then(|n| n.offset),
+                        orig_sizing: self.doc.find(id).map(|n| n.sizing).unwrap_or_default(),
                         start_world: (wx, wy),
+                        valid: true,
                         id,
                         snapshot: self.doc.clone(),
                     };
@@ -154,6 +156,7 @@ impl CraftApp {
                             start_world: (wx, wy),
                             orig_bbox,
                             snapshot: self.doc.clone(),
+                            valid: true,
                         };
                     }
                 } else {
@@ -236,6 +239,7 @@ impl CraftApp {
             Drag::Move {
                 start_world,
                 orig_bbox,
+                valid,
                 ..
             } => {
                 // Proposed bbox from drag start (not incremental), so
@@ -256,9 +260,11 @@ impl CraftApp {
                 if let Some(cur) = cur_bbox {
                     let mx = proposed.0 + corr_x - cur.0;
                     let my = proposed.1 + corr_y - cur.1;
+                    let mut ok = true;
                     for id in &top_ids {
-                        self.doc.move_node(*id, mx, my);
+                        ok &= self.doc.move_node(*id, mx, my);
                     }
+                    *valid = ok;
                     self.relayout(cx);
                 }
             }
@@ -266,7 +272,9 @@ impl CraftApp {
                 handle,
                 orig,
                 orig_offset,
+                orig_sizing,
                 start_world,
+                valid,
                 id,
                 ..
             } => {
@@ -351,10 +359,15 @@ impl CraftApp {
                         .filter(|g| (g.vertical && snapped_x) || (!g.vertical && snapped_y))
                         .collect();
                 }
-                let (id, orig_rect, orig_off) = (*id, *orig, *orig_offset);
+                let (id, orig_rect, orig_off, orig_sz) = (*id, *orig, *orig_offset, *orig_sizing);
                 // Intent translation (RFC §9): Hug/Fill axis ->
-                // Fixed at dragged size, siblings reflow.
-                if self.doc.resize_node(id, orig_rect, (x, y, w, h), orig_off) {
+                // Fixed at dragged size, siblings reflow. A
+                // rejected final target restores the snapshot on
+                // mouse-up (Astra P2-01).
+                *valid = self
+                    .doc
+                    .resize_node(id, orig_rect, (x, y, w, h), orig_off, orig_sz);
+                if *valid {
                     self.relayout(cx);
                 }
             }
@@ -445,20 +458,30 @@ impl CraftApp {
                     }
                 }
             }
-            Drag::Resize { snapshot, .. } => {
+            Drag::Resize {
+                snapshot, valid, ..
+            } => {
+                if !valid {
+                    self.doc = snapshot;
+                    self.status = "Resize rejected: out of domain".to_string();
+                    cx.notify();
+                    return;
+                }
                 self.relayout(cx);
                 if self.doc != snapshot {
                     self.history.push_snapshot(snapshot);
                     self.status = "Resized".to_string();
                 }
             }
-            Drag::Move { snapshot, .. } => {
+            Drag::Move {
+                snapshot, valid, ..
+            } => {
                 // Single free node drop: destination resolution
                 // (RFC §9) — into an auto frame inserts at pointer
                 // index, into freeform/root reparents preserving
                 // the visual rect. Multi-node moves stay in place.
                 let roots = self.top_level_selection();
-                let mut rejected = false;
+                let mut rejected = !valid;
                 if roots.len() == 1 && self.doc != snapshot {
                     let id = roots[0];
                     let old_parent = snapshot.parent_id(id);
@@ -506,7 +529,13 @@ impl CraftApp {
                 cur,
                 snapshot,
             } => {
-                let (px, py) = cur;
+                let (px, py) = (wx, wy);
+                let _ = cur;
+                if (px - start_world.0).abs() < 3.0 && (py - start_world.1).abs() < 3.0 {
+                    self.status = "Selected".to_string();
+                    cx.notify();
+                    return;
+                }
                 let mut rejected = false;
                 {
                     match self.doc.drop_destination(id, px, py) {

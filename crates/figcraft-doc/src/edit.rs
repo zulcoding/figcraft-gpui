@@ -140,6 +140,29 @@ impl Document {
     /// copied deep and no offset (RFC §9). Fresh ids throughout.
     pub fn duplicate(&mut self, ids: &[u64]) -> Vec<u64> {
         let roots = self.top_level_ids(ids);
+        // Atomic destination preflight before ID allocation
+        // (Astra PR24 P2-06).
+        for &id in &roots {
+            if self.is_managed(id) {
+                continue;
+            }
+            let Some(n) = self.find(id) else { continue };
+            let ok = match self.parent_id(id) {
+                Some(_) => n
+                    .offset
+                    .map(|o| {
+                        (o.x + DUPLICATE_OFFSET).abs() <= 2e6
+                            && (o.y + DUPLICATE_OFFSET).abs() <= 2e6
+                    })
+                    .unwrap_or(true),
+                None => {
+                    (n.x + DUPLICATE_OFFSET).abs() <= 1e6 && (n.y + DUPLICATE_OFFSET).abs() <= 1e6
+                }
+            };
+            if !ok {
+                return Vec::new();
+            }
+        }
         let mut new_ids = Vec::new();
         for id in roots {
             let parent = self.parent_id(id);
@@ -227,6 +250,19 @@ impl Document {
         let parent_info = parent
             .and_then(|pid| self.find(pid))
             .map(|p| (p.layout.is_some(), p.x, p.y));
+        // Atomic preflight of translated clone intent before ID
+        // allocation (Astra PR24 P2-06).
+        for node in &clipboard.nodes {
+            let (nx, ny) = (node.x + dx, node.y + dy);
+            let ok = match parent_info {
+                Some((true, _, _)) => true,
+                Some((false, px, py)) => (nx - px).abs() <= 2e6 && (ny - py).abs() <= 2e6,
+                None => nx.abs() <= 1e6 && ny.abs() <= 1e6,
+            };
+            if !ok || !nx.is_finite() || !ny.is_finite() {
+                return Vec::new();
+            }
+        }
         let mut clones = clipboard.nodes.clone();
         for clone in &mut clones {
             self.fresh_ids(clone);
@@ -300,15 +336,13 @@ impl Document {
 
     /// Move `id` under `new_parent` (`None` = root) at
     /// `insert_index` (clamped; `None` = append), translating
-    /// intent per RFC §9 destination rules:
-    /// Auto destination: insertion index + destination layout own
-    ///   geometry; sizing intent preserved, offset cleared.
-    /// Freeform/root destination: visual rect preserved, offset
-    ///   recomputed; Fill axes convert to Fixed at resolved size,
-    ///   Hug leaves to Fixed, Hug text/auto-frame preserved.
-    /// Destination-domain preflight rejects atomically (false, no
-    /// mutation) when derived intent would leave the §8.2 domain.
-    /// Same-parent moves are pure reorders (z-order = flow order).
+    /// intent per RFC §9 destination rules. Auto destination:
+    /// insertion index + destination layout own geometry, sizing
+    /// preserved, offset cleared. Freeform/root: visual rect
+    /// preserved (offset derived from the destination's
+    /// post-removal resolved origin, Astra PR24 P2-04), Fill/Hug
+    /// conversions applied. Transactional: any domain rejection
+    /// restores the exact prior document.
     pub fn reparent_node(
         &mut self,
         id: u64,
@@ -326,9 +360,12 @@ impl Document {
             node.kind,
             node.layout.is_some(),
         );
-        let dest = match new_parent {
+        if ![nx, ny, nw, nh].iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let dest_auto = match new_parent {
             Some(pid) => match self.find(pid) {
-                Some(p) if p.kind == NodeKind::Frame => Some((p.layout.is_some(), p.x, p.y)),
+                Some(p) if p.kind == NodeKind::Frame => Some(p.layout.is_some()),
                 _ => return false,
             },
             None => None,
@@ -358,38 +395,48 @@ impl Document {
             if target == old_index {
                 return false;
             }
-        } else {
-            // Destination-domain preflight (§9), before mutation.
-            match dest {
-                Some((true, _, _)) => {}
-                Some((false, px, py)) => {
-                    let (ox, oy) = (f64::from(nx) - f64::from(px), f64::from(ny) - f64::from(py));
-                    if ox.abs() > 2e6 || oy.abs() > 2e6 {
-                        return false;
-                    }
-                }
-                None => {
-                    if nx.abs() > 1e6 || ny.abs() > 1e6 {
-                        return false;
-                    }
-                }
-            }
-            let _ = (nw, nh);
+        } else if dest_auto != Some(true)
+            && (!(1.0..=1e6).contains(&nw) || !(1.0..=1e6).contains(&nh))
+        {
+            return false;
         }
+        let backup = self.clone();
         let Some(mut node) = self.remove(id) else {
             return false;
         };
         if old_parent != new_parent {
-            match dest {
-                Some((true, _, _)) => node.offset = None,
-                Some((false, px, py)) => {
+            // Destination may reflow once the node leaves its old
+            // parent; resolve before deriving offset intent.
+            if self.has_layout() {
+                self.relayout();
+            }
+            match dest_auto {
+                Some(true) => node.offset = None,
+                Some(false) => {
+                    let pid = new_parent.unwrap();
+                    let Some(dest) = self.find(pid) else {
+                        *self = backup;
+                        return false;
+                    };
+                    let (ox, oy) = (
+                        f64::from(node.x) - f64::from(dest.x),
+                        f64::from(node.y) - f64::from(dest.y),
+                    );
+                    if !ox.is_finite() || !oy.is_finite() || ox.abs() > 2e6 || oy.abs() > 2e6 {
+                        *self = backup;
+                        return false;
+                    }
                     node.offset = Some(Point {
-                        x: (f64::from(node.x) - f64::from(px)) as f32,
-                        y: (f64::from(node.y) - f64::from(py)) as f32,
+                        x: ox as f32,
+                        y: oy as f32,
                     });
                     convert_sizing_for_freeform(&mut node, nkind, nlayout);
                 }
                 None => {
+                    if node.x.abs() > 1e6 || node.y.abs() > 1e6 {
+                        *self = backup;
+                        return false;
+                    }
                     node.offset = None;
                     convert_sizing_for_freeform(&mut node, nkind, nlayout);
                 }
@@ -405,10 +452,13 @@ impl Document {
                     .map(|i| i.min(siblings.len()))
                     .unwrap_or(siblings.len());
                 siblings.insert(at, node);
+                if self.has_layout() {
+                    self.relayout();
+                }
                 true
             }
             None => {
-                self.nodes.push(node);
+                *self = backup;
                 false
             }
         }
@@ -439,46 +489,74 @@ impl Document {
     }
 
     /// Drop destination for a dragged node at a world point
-    /// (RFC §9 precedence): `Reject` when the point targets the
-    /// dragged node or a descendant frame (no fall-through);
-    /// otherwise the deepest, then topmost, eligible frame
-    /// containing the point, or root.
+    /// (RFC §9 precedence): `Reject` when the point targets a
+    /// visible descendant frame (no fall-through); otherwise the
+    /// deepest, then topmost, eligible frame containing the point
+    /// within its ancestor clip, or root. Clip semantics match
+    /// canvas hit-testing (Astra PR24 P2-07).
     pub fn drop_destination(&self, dragged: u64, px: f32, py: f32) -> DropDestination {
+        type Clip = Option<(f32, f32, f32, f32)>;
+        fn in_clip(clip: Clip, px: f32, py: f32) -> bool {
+            match clip {
+                None => true,
+                Some((x, y, w, h)) => px >= x && px <= x + w && py >= y && py <= y + h,
+            }
+        }
         if let Some(node) = self.find(dragged) {
-            fn descendant_frame_contains(node: &Node, px: f32, py: f32) -> bool {
+            fn descendant_visible(node: &Node, clip: Clip, px: f32, py: f32) -> bool {
+                if !in_clip(clip, px, py) {
+                    return false;
+                }
+                let child_clip = if node.kind == NodeKind::Frame {
+                    crate::combine_clip(clip, (node.x, node.y, node.w, node.h))
+                } else {
+                    clip
+                };
+                if node.kind == NodeKind::Frame && child_clip.is_none() {
+                    return false;
+                }
                 node.children.iter().any(|c| {
-                    (c.kind == NodeKind::Frame && c.contains(px, py))
-                        || descendant_frame_contains(c, px, py)
+                    (c.kind == NodeKind::Frame && c.contains(px, py) && in_clip(child_clip, px, py))
+                        || descendant_visible(c, child_clip, px, py)
                 })
             }
-            if descendant_frame_contains(node, px, py) {
+            if descendant_visible(node, None, px, py) {
                 return DropDestination::Reject;
             }
         }
-        // Deepest then topmost eligible frame containing the point.
         fn walk(
             nodes: &[Node],
             dragged: u64,
             px: f32,
             py: f32,
             depth: usize,
+            clip: Clip,
             best: &mut Option<(usize, u64)>,
         ) {
+            if !in_clip(clip, px, py) {
+                return;
+            }
             for n in nodes {
                 if n.id == dragged {
-                    continue; // exclude dragged subtree entirely
+                    continue;
                 }
                 if n.kind == NodeKind::Frame && n.contains(px, py) {
-                    // Later siblings are topmost: >= keeps the last.
                     if best.map(|(d, _)| depth >= d).unwrap_or(true) {
                         *best = Some((depth, n.id));
                     }
                 }
-                walk(&n.children, dragged, px, py, depth + 1, best);
+                let child_clip = if n.kind == NodeKind::Frame {
+                    crate::combine_clip(clip, (n.x, n.y, n.w, n.h))
+                } else {
+                    clip
+                };
+                if n.kind != NodeKind::Frame || child_clip.is_some() {
+                    walk(&n.children, dragged, px, py, depth + 1, child_clip, best);
+                }
             }
         }
         let mut best = None;
-        walk(&self.nodes, dragged, px, py, 0, &mut best);
+        walk(&self.nodes, dragged, px, py, 0, None, &mut best);
         match best {
             Some((_, id)) => DropDestination::Frame(id),
             None => DropDestination::Root,
@@ -846,7 +924,16 @@ mod tests {
             let n = doc.find(a).unwrap();
             (n.x, n.y, n.w, n.h)
         };
-        assert!(doc.resize_node(a, orig, (orig.0, orig.1, 80.0, orig.3), None));
+        assert!(doc.resize_node(
+            a,
+            orig,
+            (orig.0, orig.1, 80.0, orig.3),
+            None,
+            crate::LayoutSizing {
+                width: crate::AxisSizing::fill(50.0),
+                height: crate::AxisSizing::fixed()
+            }
+        ));
         assert_eq!(doc.find(a).unwrap().sizing.width.mode, SizeMode::Fixed);
         doc.relayout();
         assert_eq!(doc.find(a).unwrap().w, 80.0);
@@ -859,7 +946,16 @@ mod tests {
             let n = doc.find(frame).unwrap();
             (n.x, n.y, n.w, n.h)
         };
-        assert!(doc.resize_node(frame, forig, (forig.0, forig.1, 500.0, forig.3), None));
+        assert!(doc.resize_node(
+            frame,
+            forig,
+            (forig.0, forig.1, 500.0, forig.3),
+            None,
+            crate::LayoutSizing {
+                width: crate::AxisSizing::hug(),
+                height: crate::AxisSizing::hug()
+            }
+        ));
         let f = doc.find(frame).unwrap();
         assert_eq!(f.sizing.width.mode, SizeMode::Fixed);
         assert_eq!(f.sizing.height.mode, SizeMode::Hug);
@@ -870,9 +966,15 @@ mod tests {
             let n = doc.find(b).unwrap();
             (n.x, n.y, n.w, n.h)
         };
-        assert!(doc.resize_node(b, orig2, (orig2.0, orig2.1, 90.0, orig2.3), None));
+        assert!(doc.resize_node(
+            b,
+            orig2,
+            (orig2.0, orig2.1, 90.0, orig2.3),
+            None,
+            crate::LayoutSizing::default()
+        ));
         assert_eq!(doc.find(b).unwrap().w, 90.0);
-        assert!(doc.resize_node(b, orig2, orig2, None));
+        assert!(doc.resize_node(b, orig2, orig2, None, crate::LayoutSizing::default()));
         assert_eq!(doc.find(b).unwrap().w, orig2.2);
         // Paste managed Fill child to root converts to Fixed (P2).
         assert!(doc.set_sizing_mode(b, true, SizeMode::Fill));
@@ -898,6 +1000,68 @@ mod tests {
         assert_eq!(child_ids(&doc, Some(outer)), vec![other, frame]);
         assert!(doc.find(frame).unwrap().x > doc.find(other).unwrap().x);
         assert_eq!(doc.find(a).unwrap().x, doc.find(frame).unwrap().x);
+    }
+
+    #[test]
+    fn astra_pr24_atomicity_regressions() {
+        // Fill resize away and back restores intent exactly.
+        let (mut doc, _frame, a, _b, _c) = auto_doc();
+        assert!(doc.set_sizing_mode(a, true, SizeMode::Fill));
+        doc.relayout();
+        let orig = {
+            let n = doc.find(a).unwrap();
+            (n.x, n.y, n.w, n.h)
+        };
+        let sizing = doc.find(a).unwrap().sizing;
+        assert!(doc.resize_node(a, orig, (orig.0, orig.1, 80.0, orig.3), None, sizing));
+        assert_eq!(doc.find(a).unwrap().sizing.width.mode, SizeMode::Fixed);
+        assert!(doc.resize_node(a, orig, orig, None, sizing));
+        assert_eq!(doc.find(a).unwrap().sizing, sizing);
+        // Batch move boundary rejection is atomic.
+        let mut d2 = Document::new();
+        let r1 = d2.create(NodeKind::Rectangle, 999_950.0, 0.0, 100.0, 10.0);
+        let r2 = d2.create(NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0);
+        let before = d2.clone();
+        assert!(!d2.align(&[r2, r1], crate::Align::Right));
+        assert_eq!(d2, before);
+        // Duplicate/paste boundary: no mutation, no ID allocation.
+        let far = d2.create(NodeKind::Rectangle, 999_990.0, 100.0, 10.0, 10.0);
+        let next = d2.next_id;
+        assert!(d2.duplicate(&[far]).is_empty());
+        assert_eq!(d2.next_id, next);
+        let clip = d2.copy(&[far]);
+        assert!(d2.paste(&clip, None).is_empty());
+        assert_eq!(d2.next_id, next);
+        // Clipped nested frame is not a drop target in invisible part.
+        let mut d3 = Document::new();
+        let outer = d3.create(NodeKind::Frame, 0.0, 0.0, 200.0, 200.0);
+        let inner = d3
+            .create_child(outer, NodeKind::Frame, 150.0, 150.0, 200.0, 200.0)
+            .unwrap();
+        let dragged = d3.create(NodeKind::Rectangle, 500.0, 500.0, 10.0, 10.0);
+        assert_eq!(
+            d3.drop_destination(dragged, 300.0, 300.0),
+            DropDestination::Root,
+            "inner clipped out at 300,300"
+        );
+        assert_eq!(
+            d3.drop_destination(dragged, 180.0, 180.0),
+            DropDestination::Frame(inner)
+        );
+        // Sibling freeform frame reflows after removal: visual kept.
+        let (mut d4, frame4, a4, _b4, _c4) = auto_doc();
+        let sibling = d4
+            .create_child(frame4, NodeKind::Frame, 180.0, 0.0, 100.0, 100.0)
+            .unwrap();
+        d4.relayout();
+        let sib_x = d4.find(sibling).unwrap().x;
+        // Ghost at sibling_x+20; simulate app shift then reparent.
+        if let Some(n) = d4.find_mut(a4) {
+            n.x = sib_x + 20.0;
+        }
+        assert!(d4.reparent_node(a4, Some(sibling), None));
+        d4.relayout();
+        assert_eq!(d4.find(a4).unwrap().x, sib_x + 20.0, "visual preserved");
     }
 
     #[test]

@@ -97,9 +97,7 @@ impl Document {
                 deltas.insert(id, (dx, dy));
             }
         }
-        let moved = !deltas.is_empty();
-        self.move_nodes(&deltas);
-        moved
+        !deltas.is_empty() && self.move_nodes(&deltas)
     }
 
     /// Equalise gaps between >=3 top-level nodes; outer edges fixed.
@@ -148,9 +146,7 @@ impl Document {
             }
             cursor += size(&r) + gap;
         }
-        let moved = !deltas.is_empty();
-        self.move_nodes(&deltas);
-        moved
+        !deltas.is_empty() && self.move_nodes(&deltas)
     }
 }
 

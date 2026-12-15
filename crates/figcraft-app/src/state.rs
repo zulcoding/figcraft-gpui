@@ -194,6 +194,7 @@ pub(crate) enum Drag {
         start_world: (f32, f32),
         orig_bbox: Rect,
         snapshot: Document,
+        valid: bool,
     },
     /// Managed-child drag (RFC §9): document untouched until drop;
     /// ghost follows pointer, insertion index from sibling
@@ -210,7 +211,9 @@ pub(crate) enum Drag {
         handle: Handle,
         orig: (f32, f32, f32, f32),
         orig_offset: Option<DocPoint>,
+        orig_sizing: figcraft_doc::LayoutSizing,
         start_world: (f32, f32),
+        valid: bool,
         id: u64,
         snapshot: Document,
     },
@@ -1276,6 +1279,9 @@ impl CraftApp {
         }
         if self.active_field.is_some() {
             return; // the focused field handles its own keys
+        }
+        if !matches!(self.drag, Drag::None) && ev.keystroke.key.as_str() != "escape" {
+            return; // no intervening edits mid-gesture (Astra P2-08)
         }
         let m = &ev.keystroke.modifiers;
         let ctrl = m.control || m.platform;
