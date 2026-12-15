@@ -522,6 +522,7 @@ impl Document {
             }
             // Inherited clip from ancestors above the dragged node.
             let mut inherited: Clip = None;
+            let mut clip_empty = false;
             let mut chain = Vec::new();
             let mut cur = self.parent_id(dragged);
             while let Some(pid) = cur {
@@ -533,12 +534,13 @@ impl Document {
                     if p.kind == NodeKind::Frame {
                         inherited = crate::combine_clip(inherited, (p.x, p.y, p.w, p.h));
                         if inherited.is_none() {
+                            clip_empty = true;
                             break;
                         }
                     }
                 }
             }
-            if descendant_visible(node, inherited, px, py) {
+            if !clip_empty && descendant_visible(node, inherited, px, py) {
                 return DropDestination::Reject;
             }
         }
