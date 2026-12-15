@@ -1,4 +1,4 @@
-//! Auto-layout intent types (RFC 0001 §5). Pure data; solver is PR21.
+//! Auto-layout intent types (RFC 0001 §5). Pure data; solver in `solver.rs`.
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

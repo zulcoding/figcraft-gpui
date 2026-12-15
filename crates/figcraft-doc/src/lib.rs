@@ -13,6 +13,7 @@ mod handles;
 mod history;
 mod layout;
 mod node;
+mod solver;
 mod svg;
 mod validate;
 
@@ -29,3 +30,4 @@ pub use layout::{
     AutoLayout, Axis, AxisSizing, CrossAlign, Insets, LayoutSizing, MainAlign, Point, SizeMode,
 };
 pub use node::{Node, NodeKind};
+pub use solver::{ApproxTextMeasurer, FakeTextMeasurer, TextMeasurer};
