@@ -587,6 +587,7 @@ fn double_click_existing_text_edits_without_duplicating(cx: &mut TestAppContext)
         app.canvas_mouse_down(&dbl, window, cx);
         assert!(app.text_edit.is_some());
         assert_eq!(app.doc.node_count(), 4, "no duplicate node");
+        app.on_key_down(&key("end"), window, cx);
         type_text(app, window, cx, "!");
         app.on_key_down(&key("enter"), window, cx);
         assert!(app.text_edit.is_none());
@@ -681,6 +682,7 @@ fn ime_composition_marked_cancel_and_commit_no_double(cx: &mut TestAppContext) {
         let mut dbl = down(200.0, 335.0);
         dbl.click_count = 2;
         app.canvas_mouse_down(&dbl, window, cx);
+        app.on_key_down(&key("end"), window, cx);
         // Composition: preedit marked, doc untouched, not final.
         app.replace_and_mark_text_in_range(None, "にほ", None, window, cx);
         let s = app.text_edit.as_ref().unwrap();
@@ -778,6 +780,7 @@ fn session_undo_redo_and_chrome_delete_mid_edit(cx: &mut TestAppContext) {
         let mut dbl = down(200.0, 335.0);
         dbl.click_count = 2;
         app.canvas_mouse_down(&dbl, window, cx);
+        app.on_key_down(&key("end"), window, cx);
         type_text(app, window, cx, "ABC");
         // Ctrl+Z mid-edit: session undo only, doc history untouched.
         app.on_key_down(&ctrl_key("z"), window, cx);
