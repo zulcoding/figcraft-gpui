@@ -142,18 +142,13 @@ impl CraftApp {
             "Gap" => 28.0,
             _ => 16.0,
         };
-        let row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .w(px(label_w))
-                    .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child(label.to_string()),
-            );
+        let row = div().flex().flex_row().items_center().gap_2().child(
+            div()
+                .w(px(label_w))
+                .text_sm()
+                .text_color(rgb(TEXT_MUTED))
+                .child(label.to_string()),
+        );
         if self.field_enabled(id) {
             row.child(self.field(id, display, cx))
         } else {
@@ -222,30 +217,20 @@ impl CraftApp {
     }
     /// Width/Height sizing selector row (Fixed/Hug/Fill). Hug is
     /// disabled where unsupported (leaf/freeform frame, RFC §5.2).
-    pub(crate) fn sizing_row(
-        &self,
-        node: &Node,
-        width_axis: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    pub(crate) fn sizing_row(&self, node: &Node, width_axis: bool, cx: &mut Context<Self>) -> Div {
         let mode = if width_axis {
             node.sizing.width.mode
         } else {
             node.sizing.height.mode
         };
         let axis_name = if width_axis { "W" } else { "H" };
-        let mut row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .child(
-                div()
-                    .w(px(16.0))
-                    .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child(axis_name.to_string()),
-            );
+        let mut row = div().flex().flex_row().items_center().gap_1().child(
+            div()
+                .w(px(16.0))
+                .text_sm()
+                .text_color(rgb(TEXT_MUTED))
+                .child(axis_name.to_string()),
+        );
         for (label, m) in [
             ("Fixed", SizeMode::Fixed),
             ("Hug", SizeMode::Hug),
@@ -273,17 +258,15 @@ impl CraftApp {
     pub(crate) fn layout_section(&self, node: &Node, cx: &mut Context<Self>) -> Div {
         let mut section = div().flex().flex_col().gap_2();
         let Some(layout) = node.layout else {
-            return section
-                .child(self.section_label("Auto-layout"))
-                .child(
-                    self.segmented(
-                        "layout-enable".to_string(),
-                        "Enable auto-layout",
-                        false,
-                        true,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_layout(cx))),
-                );
+            return section.child(self.section_label("Auto-layout")).child(
+                self.segmented(
+                    "layout-enable".to_string(),
+                    "Enable auto-layout",
+                    false,
+                    true,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_layout(cx))),
+            );
         };
         section = section
             .child(self.section_label("Auto-layout"))
@@ -324,9 +307,7 @@ impl CraftApp {
                     )
                     .child(
                         self.segmented("layout-disable".to_string(), "Off", false, true)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.toggle_auto_layout(cx)),
-                            ),
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_layout(cx))),
                     ),
             )
             .child(self.labeled_field("Gap", FieldId::Gap, cx))
@@ -364,11 +345,7 @@ impl CraftApp {
                             true,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_layout(
-                                |l| l.main_align = align,
-                                "Main align updated",
-                                cx,
-                            )
+                            this.update_layout(|l| l.main_align = align, "Main align updated", cx)
                         })),
                     );
                 }
@@ -390,11 +367,7 @@ impl CraftApp {
                             true,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_layout(
-                                |l| l.cross_align = align,
-                                "Cross align updated",
-                                cx,
-                            )
+                            this.update_layout(|l| l.cross_align = align, "Cross align updated", cx)
                         })),
                     );
                 }
@@ -536,9 +509,8 @@ impl CraftApp {
                             .child(self.labeled_field("H", FieldId::H, cx)),
                     );
                 if self.doc.is_managed(sel) {
-                    panel = panel.child(self.section_label(
-                        "Position managed by parent auto-layout",
-                    ));
+                    panel =
+                        panel.child(self.section_label("Position managed by parent auto-layout"));
                 }
                 panel = panel
                     .child(self.section_label("Sizing"))

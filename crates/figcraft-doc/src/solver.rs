@@ -5,7 +5,7 @@
 //! origins are propagated unrounded and saturation to the materialized
 //! `f32` cache domain happens only when writing `x/y/w/h` (§6).
 
-use crate::layout::{Axis, AxisSizing, AutoLayout, CrossAlign, MainAlign, SizeMode};
+use crate::layout::{AutoLayout, Axis, AxisSizing, CrossAlign, MainAlign, SizeMode};
 use crate::{Document, Node, NodeKind, Point};
 
 /// Intrinsic single-line text size source (RFC §7). The app injects a
@@ -527,7 +527,10 @@ impl Document {
             layout.padding.top,
             layout.padding.bottom,
         ];
-        if values.iter().any(|v| !v.is_finite() || !(0.0..=1e6).contains(v)) {
+        if values
+            .iter()
+            .any(|v| !v.is_finite() || !(0.0..=1e6).contains(v))
+        {
             return false;
         }
         let Some(node) = self.find_mut(id) else {
@@ -1255,7 +1258,10 @@ mod tests {
         assert_eq!(geom(&d, 2), (100.0, 100.0, 260.0, 20.0));
         assert_eq!(geom(&d, 3), (360.0, 100.0, 40.0, 20.0));
         let back = Document::from_json(&d.to_json().unwrap()).unwrap();
-        assert_eq!(back.find(3).unwrap().offset, Some(Point { x: 260.0, y: 0.0 }));
+        assert_eq!(
+            back.find(3).unwrap().offset,
+            Some(Point { x: 260.0, y: 0.0 })
+        );
     }
 
     #[test]
@@ -1335,7 +1341,15 @@ mod tests {
         free_child.x = 130.0;
         free_child.y = 120.0;
         free_child.offset = Some(Point { x: 30.0, y: 20.0 });
-        let mut free = Node::new(3, NodeKind::Frame, "Free".into(), 100.0, 100.0, 200.0, 100.0);
+        let mut free = Node::new(
+            3,
+            NodeKind::Frame,
+            "Free".into(),
+            100.0,
+            100.0,
+            200.0,
+            100.0,
+        );
         free.children = vec![free_child];
         let mut d = doc(vec![frame, free]);
         d.relayout_with(&FakeTextMeasurer);

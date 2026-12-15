@@ -825,12 +825,8 @@ impl CraftApp {
         };
         if !self.field_enabled(id) {
             self.status = match id {
-                FieldId::X | FieldId::Y => {
-                    "Position is managed by parent auto-layout".to_string()
-                }
-                FieldId::W | FieldId::H => {
-                    "Size is Hug/Fill — use the sizing selector".to_string()
-                }
+                FieldId::X | FieldId::Y => "Position is managed by parent auto-layout".to_string(),
+                FieldId::W | FieldId::H => "Size is Hug/Fill — use the sizing selector".to_string(),
                 _ => "Field is not editable for this node".to_string(),
             };
             cx.notify();

@@ -1248,7 +1248,10 @@ fn properties_auto_layout_enable_edit_sizing_disable_undo(cx: &mut TestAppContex
         app.selection = vec![frame];
         // Enable: defaults Horizontal/gap0/pad0, children flow, 1 undo.
         app.toggle_auto_layout(cx);
-        assert_eq!(app.doc.find(frame).unwrap().layout.unwrap().axis, Axis::Horizontal);
+        assert_eq!(
+            app.doc.find(frame).unwrap().layout.unwrap().axis,
+            Axis::Horizontal
+        );
         assert_eq!(app.doc.find(rect).unwrap().x, 100.0);
         assert_eq!(app.doc.find(ellipse).unwrap().x, 300.0);
         assert_eq!(app.history.undo_depth(), 1);
@@ -1281,7 +1284,10 @@ fn properties_auto_layout_enable_edit_sizing_disable_undo(cx: &mut TestAppContex
         app.activate_field(FieldId::X, window, cx);
         assert_eq!(app.active_field, None, "managed x cannot activate");
         app.set_sizing(true, SizeMode::Fill, cx);
-        assert_eq!(app.doc.find(rect).unwrap().sizing.width.mode, SizeMode::Fill);
+        assert_eq!(
+            app.doc.find(rect).unwrap().sizing.width.mode,
+            SizeMode::Fill
+        );
         assert!(!app.field_enabled(FieldId::W), "Fill w read-only");
         // inner 616 - ellipse160 - text320 - gaps32 = 104.
         assert_eq!(app.doc.find(rect).unwrap().w, 104.0);
