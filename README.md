@@ -197,7 +197,8 @@ figcraft-gpui/
 Repository: https://github.com/zulcoding/figcraft-gpui — public, anyone
 can open issues and comment on / review pull requests. See
 [CONTRIBUTING.md](CONTRIBUTING.md) for workflow, verification, and
-review rules.
+review rules. Architecture proposals live in
+[docs/rfcs/](docs/rfcs/0001-auto-layout.md).
 
 ## Linux alpha release
 
