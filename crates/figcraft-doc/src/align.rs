@@ -154,7 +154,7 @@ pub fn snap_move(moving: Rect, targets: &[Rect], threshold: f32) -> (f32, f32, V
                 let delta = g - a;
                 if delta.abs() <= threshold {
                     let cand = (delta.abs(), g, ai, delta, *t);
-                    if best_x.map_or(true, |b| (cand.0, cand.1, cand.2) < (b.0, b.1, b.2)) {
+                    if best_x.is_none_or(|b| (cand.0, cand.1, cand.2) < (b.0, b.1, b.2)) {
                         best_x = Some(cand);
                     }
                 }
@@ -165,7 +165,7 @@ pub fn snap_move(moving: Rect, targets: &[Rect], threshold: f32) -> (f32, f32, V
                 let delta = g - a;
                 if delta.abs() <= threshold {
                     let cand = (delta.abs(), g, ai, delta, *t);
-                    if best_y.map_or(true, |b| (cand.0, cand.1, cand.2) < (b.0, b.1, b.2)) {
+                    if best_y.is_none_or(|b| (cand.0, cand.1, cand.2) < (b.0, b.1, b.2)) {
                         best_y = Some(cand);
                     }
                 }
