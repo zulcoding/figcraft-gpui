@@ -577,12 +577,22 @@ output is sanitized by the solver (non-finite → 1, clamped), and
 expansion translation arithmetic is `f64` with resolved origins
 clamped to ±2e6 and sizes to 1..=1e6 through the same solver
 sanitizers before narrowing to `f32`. Resolved geometry is therefore
-always finite and serializable (never JSON `null`); a mutation whose
-prospective resolved geometry would need clamping beyond authored
-intent is still deterministic and identical under any measurer
-because clamping bounds are constants. Overflow/atomic-rejection/
-save→load regressions required, including instance-at-boundary ×
-descendant-at-boundary. Moving an
+always finite and serializable (never JSON `null`), and within the
+historical reader's cache-coordinate domain (±2e6, `validate.rs`).
+Geometry determinism is per-measurer (§8.3); clamping bounds being
+constant guarantees finiteness and admission, not identical geometry
+across measurers. **Saturation rules:** authoritative re-expansion
+always supersedes incremental cache translation — moving an instance
+ends with resolve, and subtree translation is only an optimization
+when no clamp engaged, so translate-then-expand disagreement at
+saturation cannot persist. **Detach representability:** detach
+preflights that every resulting authored coord/offset lies in the
+authored domain (top-level ±1e6, freeform-child offset ±2e6, cache
+±2e6); if exact appearance cannot be represented, detach is rejected
+atomically with a status message rather than silently moving nodes.
+Overflow, saturation-translation, detach-at-boundary, historical
+load, and save→load regressions required, including
+instance-at-boundary × descendant-at-boundary. Moving an
 instance translates its cache subtree like any frame (existing
 subtree-translation code path), and the next resolve pass re-derives
 the same result — translation and expansion must agree, tested.
