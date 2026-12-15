@@ -520,7 +520,25 @@ impl Document {
                         || descendant_visible(c, child_clip, px, py)
                 })
             }
-            if descendant_visible(node, None, px, py) {
+            // Inherited clip from ancestors above the dragged node.
+            let mut inherited: Clip = None;
+            let mut chain = Vec::new();
+            let mut cur = self.parent_id(dragged);
+            while let Some(pid) = cur {
+                chain.push(pid);
+                cur = self.parent_id(pid);
+            }
+            for pid in chain.iter().rev() {
+                if let Some(p) = self.find(*pid) {
+                    if p.kind == NodeKind::Frame {
+                        inherited = crate::combine_clip(inherited, (p.x, p.y, p.w, p.h));
+                        if inherited.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if descendant_visible(node, inherited, px, py) {
                 return DropDestination::Reject;
             }
         }
@@ -1048,6 +1066,19 @@ mod tests {
         assert_eq!(
             d3.drop_destination(dragged, 180.0, 180.0),
             DropDestination::Frame(inner)
+        );
+        // Descendant rejection respects inherited ancestor clip.
+        let mut d5 = Document::new();
+        let outer5 = d5.create(NodeKind::Frame, 0.0, 0.0, 100.0, 100.0);
+        let dragged5 = d5
+            .create_child(outer5, NodeKind::Frame, 80.0, 0.0, 100.0, 100.0)
+            .unwrap();
+        d5.create_child(dragged5, NodeKind::Frame, 120.0, 0.0, 40.0, 100.0)
+            .unwrap();
+        assert_ne!(
+            d5.drop_destination(dragged5, 130.0, 50.0),
+            DropDestination::Reject,
+            "child invisible outside outer clip"
         );
         // Sibling freeform frame reflows after removal: visual kept.
         let (mut d4, frame4, a4, _b4, _c4) = auto_doc();

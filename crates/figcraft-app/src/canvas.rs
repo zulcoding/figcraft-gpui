@@ -260,11 +260,11 @@ impl CraftApp {
                 if let Some(cur) = cur_bbox {
                     let mx = proposed.0 + corr_x - cur.0;
                     let my = proposed.1 + corr_y - cur.1;
-                    let mut ok = true;
-                    for id in &top_ids {
-                        ok &= self.doc.move_node(*id, mx, my);
-                    }
-                    *valid = ok;
+                    // Atomic batch preview (Astra P2-02): partial
+                    // rejection never distorts relative geometry.
+                    let deltas: std::collections::HashMap<u64, (f32, f32)> =
+                        top_ids.iter().map(|&id| (id, (mx, my))).collect();
+                    *valid = (mx == 0.0 && my == 0.0) || self.doc.move_nodes(&deltas);
                     self.relayout(cx);
                 }
             }
@@ -405,6 +405,17 @@ impl CraftApp {
                 *cur = clamped;
             }
             _ => {}
+        }
+        // Evaluate the release target independently of the last
+        // preview (Astra P2-01): synthesize a final move at the
+        // mouse-up coordinates for move/resize gestures.
+        if matches!(self.drag, Drag::Move { .. } | Drag::Resize { .. }) {
+            let final_move = MouseMoveEvent {
+                position: ev.position,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: ev.modifiers,
+            };
+            self.canvas_mouse_move(&final_move, _window, cx);
         }
         self.guides.clear();
         let drag = std::mem::replace(&mut self.drag, Drag::None);
