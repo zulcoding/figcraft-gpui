@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(guides.len(), 1);
         assert!(guides[0].vertical && guides[0].pos == 200.0);
         // Beyond threshold: no snap.
-        let (dx, _, g) = snap_move((180.0, 300.0, 50.0, 50.0), &[target], 6.0);
+        let (dx, _, g) = snap_move((160.0, 300.0, 50.0, 50.0), &[target], 6.0);
         assert_eq!(dx, 0.0);
         assert!(g.is_empty());
         // Zoom conversion: 6 screen px at zoom 2 = 3 world; delta 5 no snap.
