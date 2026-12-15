@@ -299,7 +299,9 @@ impl TextInput {
 pub(crate) fn utf16_to_byte(text: &str, utf16: usize) -> usize {
     let mut units = 0usize;
     for (i, ch) in text.char_indices() {
-        if units >= utf16 {
+        // Offset inside a surrogate pair maps to that char's start,
+        // so range expansion can cover the whole grapheme.
+        if units + ch.len_utf16() > utf16 {
             return i;
         }
         units += ch.len_utf16();
