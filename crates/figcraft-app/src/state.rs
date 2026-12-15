@@ -92,6 +92,7 @@ pub(crate) enum Drag {
         kind: NodeKind,
         start: (f32, f32),
         cur: (f32, f32),
+        snapshot: Document,
     },
     Move {
         last_world: (f32, f32),
@@ -129,6 +130,7 @@ pub(crate) struct CraftApp {
     pub(crate) status: String,
     pub(crate) fields: [TextField; 7],
     pub(crate) active_field: Option<FieldId>,
+    pub(crate) text_edit: Option<TextEditSession>,
     /// Last known canvas rect in window coords: (origin_x, origin_y, w, h).
     pub(crate) canvas_rect: Rc<Cell<(f32, f32, f32, f32)>>,
 }
@@ -159,6 +161,7 @@ impl CraftApp {
             status: "Ready — drag on canvas to create, Ctrl+S to save".to_string(),
             fields: std::array::from_fn(|_| TextField::new(cx)),
             active_field: None,
+            text_edit: None,
             canvas_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
         }
     }
@@ -202,6 +205,9 @@ impl CraftApp {
             .collect()
     }
     pub(crate) fn set_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        if self.text_edit.is_some() {
+            self.commit_text_edit(cx);
+        }
         self.tool = tool;
         self.status = format!("Tool: {}", tool.label());
         cx.notify();
@@ -446,6 +452,9 @@ impl CraftApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.text_edit.is_some() {
+            self.commit_text_edit(cx);
+        }
         if let Some(active) = self.active_field {
             if active != id {
                 self.commit_field(active);
@@ -553,6 +562,9 @@ impl CraftApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.text_edit_key_down(ev, cx) {
+            return; // editor consumes keys; tool shortcuts type instead
+        }
         if self.active_field.is_some() {
             return; // the focused field handles its own keys
         }
