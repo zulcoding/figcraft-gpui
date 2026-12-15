@@ -207,7 +207,7 @@ impl CraftApp {
             })
             .text_xs()
             .child(label.to_string())
-                }
+    }
     pub(crate) fn section_label(&self, label: &str) -> Div {
         div()
             .text_xs()
