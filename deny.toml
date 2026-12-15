@@ -1,5 +1,3 @@
-version = 2
-
 # cargo-deny policy (PR #18 dependency audit). See DEPENDENCIES.md.
 # Checked in CI by .github/workflows/supply-chain.yml (PR, main, weekly).
 
