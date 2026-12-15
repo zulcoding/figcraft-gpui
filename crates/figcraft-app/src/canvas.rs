@@ -766,20 +766,11 @@ impl CraftApp {
                             .map(|n| n.layout.is_some())
                             .unwrap_or(false) =>
                     {
-                        fid
+                        Some(fid)
                     }
-                    _ => *parent,
+                    _ => None,
                 };
-                let pointer_in_dest = self
-                    .doc
-                    .find(dest_parent)
-                    .map(|f| {
-                        cur.0 >= f.x && cur.0 <= f.x + f.w && cur.1 >= f.y && cur.1 <= f.y + f.h
-                    })
-                    .unwrap_or(false);
-                let insertion = if !pointer_in_dest {
-                    None
-                } else {
+                let insertion = dest_parent.and_then(|dest_parent| {
                     self.doc.find(dest_parent).and_then(|frame| {
                         let layout = frame.layout?;
                         let horizontal = layout.axis == Axis::Horizontal;
@@ -822,7 +813,7 @@ impl CraftApp {
                             (false, pos, frame.x, frame.x + frame.w)
                         })
                     })
-                };
+                });
                 (ghost, insertion)
             }
             _ => (None, None),

@@ -301,9 +301,9 @@ impl Document {
     /// Move `id` under `new_parent` (`None` = root) at
     /// `insert_index` (clamped; `None` = append), translating
     /// intent per RFC §9 destination rules:
-    /// - Auto destination: insertion index + destination layout own
+    /// Auto destination: insertion index + destination layout own
     ///   geometry; sizing intent preserved, offset cleared.
-    /// - Freeform/root destination: visual rect preserved, offset
+    /// Freeform/root destination: visual rect preserved, offset
     ///   recomputed; Fill axes convert to Fixed at resolved size,
     ///   Hug leaves to Fixed, Hug text/auto-frame preserved.
     /// Destination-domain preflight rejects atomically (false, no
