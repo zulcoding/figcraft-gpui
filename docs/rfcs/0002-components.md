@@ -82,7 +82,7 @@ Verified against `436e9f8`, not assumed:
 - Auto-layout interaction both ways: instance as managed child
   (Fixed/Hug/Fill), auto-layout inside masters, text override changing
   a Hug instance's size.
-- Serialization (schema v3, derived), undo, clipboard closure,
+- Serialization (schema v2 minimum-reader, §10.1), undo, clipboard closure,
   export consistency, benchmarks, properties/layers UI.
 
 ### 3.2 Explicit non-goals for v1
@@ -386,10 +386,14 @@ while amplifying a 1 MiB leaf text into tens of GiB of cache — the
 byte budgets exist to reject exactly that, atomically and without
 attempting the allocation (required regression). Serialized-size
 admission is **measurer-independent**: invariant content is accounted
-exactly, and every measurer-dependent serialized field (resolved
-geometry, cache ids) is reserved at a conservative fixed upper bound
-per field (maximum `f32` JSON width), so a document admitted under
-one measurer remains writable and reopenable under any other.
+exactly, and every variable-width serialized field is reserved at a
+conservative upper bound per field: resolved geometry at the
+serializer's maximum finite `f32` JSON width, every id (node, cache,
+component, variant, and prospective `next_id`/`next_key`) at 20
+bytes (maximum `u64` decimal width). The admission bound must
+dominate actual canonical output in regression tests, including with
+`next_id > 10^19`. A document admitted under one measurer therefore
+remains writable and reopenable under any other.
 Byte-stable round-trip (§10.3) is qualified to the same measurement
 environment. Regression: two deliberately different deterministic
 measurers, near-cap document, save/load/save in both orders.
@@ -440,6 +444,13 @@ layers) address nodes by id. Rules:
   in cache are read-only annotations, not intent.
 - Undo snapshots include cache ids, so undo/redo restores selection
   targets exactly. History memory impact is benchmarked in §12.
+- **Allocator exhaustion** is part of the transactional invariant:
+  before any mutation (including load-time cache rebuild) that needs
+  fresh ids or keys, capacity is preflighted with checked arithmetic
+  (`next_id`/`next_key` plus prospective allocations must not
+  overflow `u64`). Insufficient capacity rejects atomically.
+  Wrapping, saturating into duplicates, and counter reuse are
+  forbidden.
 
 ## 7. Overrides
 
@@ -605,8 +616,8 @@ instance intent (§8.2). Canvas, SVG, and PNG therefore
 paint the root background through the ordinary frame path, and an old
 binary (§10.3) shows the same static result. Parity tests with a
 non-default root fill + auto-layout root are required in PR30
-(canvas screenshot, SVG, PNG, and a simulated legacy read that drops
-unknown fields).
+(canvas screenshot, SVG, PNG, and the actual `436e9f8` loader
+reading the canonical fixture, §10.1).
 
 ## 9. Behavior matrix
 
@@ -650,9 +661,13 @@ variant being edited, master mode exits to the canvas with a status
 message — it never holds a stale target, and no pending inline edit
 survives a variant switch, detach, delete, or undo that invalidates
 its target (the edit session is cancelled, document unchanged by it).
-Cache-node selection inside nested instances is owned by the
-outermost canvas instance: overrides and resets are stored there
-with the full boundary path (§6.2).
+Cache-node selection inside nested instances is owned relative to
+the active editing domain: in canvas mode, the outermost authored
+canvas instance; in master mode, the outermost authored instance
+within the edited variant (so editing B's expanded text inside
+unused master A stores the override on A's authored B instance).
+Temporary expansion nodes never own persisted overrides. Edit/reset,
+undo/redo, and save/load tests cover the unused-master case.
 
 ### 9.2 Component lifecycle operations
 
@@ -728,11 +743,19 @@ before §7.4 validation. One undo step.
 
 ## 10. Serialization
 
-### 10.1 Schema v3, derived
+### 10.1 Schema version stays 2 (minimum reader version)
 
-`MAX_SCHEMA_VERSION` becomes 3. Derived version: 3 iff the document
-has any component payload (`components` non-empty or any
-`instance: Some(..)`), else 2/1 as today. Canonicalize-on-save
+`MAX_SCHEMA_VERSION` stays 2, and the derived version is 2 iff the
+document has layout **or component** payload, else 1. Rationale:
+`schema_version` is the minimum reader version that can open the
+file meaningfully. A pre-PR29 (v2) binary ignores the unknown
+`components`/`instance`/`key` fields and shows the expanded cache
+with root projection as static frames (§10.3) — bumping to 3 would
+make its explicit version gate reject the file outright and destroy
+that degradation for no benefit. Component *editing* requires a
+PR29+ binary; that is a capability fact, not a format-version fact.
+PR29 must prove this with the actual `436e9f8` loader/validator
+against a canonical component fixture, not a simulated field-drop. Canonicalize-on-save
 extends: instance `fill`/`layout` refreshed from the root projection
 (§8.4), instance `text/font_size` reset to defaults, cache refreshed
 by resolve before writing (so the static-degradation geometry is
@@ -740,7 +763,7 @@ current), nested-instance caches stripped inside definitions (§5.1),
 `props` sorted by axis order, keys cleared outside variant trees and
 cache annotations. PR29 implements the complete doc-level resolve
 pass (expansion + existing layout solver, §8.1) and canonicalize
-runs it before writing, so the v3 writer can never emit stale cache
+runs it before writing, so the writer can never emit stale cache
 geometry — structural expansion alone would not suffice for a Hug
 instance whose text override changed its size. PR30 then wires
 resolve into the app/export paths; it does not introduce a second
@@ -748,13 +771,12 @@ geometry semantics.
 
 ### 10.2 Load validation (reject with clear error, never panic)
 
-- Schema version 0 or > 3; component payload present with
-  `schema_version < 3` (rejected, fail-loud, exactly as v2 rejects
-  layout payload in a v1 document today — `validate.rs`); layout
-  payload with version 1 likewise. Version is derived on save, but a
-  too-low version on load means the file was written by something
-  that did not understand the payload, and silently accepting it
-  risks dropping intent.
+- Schema version 0 or > 2; component or layout payload present with
+  `schema_version == 1` (rejected, fail-loud, exactly as v2 rejects
+  layout payload in a v1 document today — `validate.rs`). Version is
+  derived on save, but a too-low version on load means the file was
+  written by something that did not understand the payload, and
+  silently accepting it risks dropping intent.
 - Duplicate component ids, duplicate variant ids within a component,
   `default_variant` not in variants, empty variants list.
 - Duplicate component names; duplicate axis names; axis with no
@@ -794,7 +816,7 @@ geometry semantics.
 - **Cap applicability:** the §6.2 caps apply to documents with
   component payload and to any prospective mutation that would
   introduce it (first create-component preflights the whole
-  prospective v3 document and rejects atomically). Component-free
+  prospective component document and rejects atomically). Component-free
   v1/v2 documents keep exactly today's validation — a legacy 2 MiB
   text node still loads — and removing the last component returns
   the document to legacy semantics. The compatibility promise in
@@ -803,7 +825,7 @@ geometry semantics.
 ### 10.3 Compatibility
 
 - New binary, old file: unchanged behavior.
-- Old binary, v3 file: parses (unknown fields ignored), shows expanded
+- Old (pre-PR29, v2) binary, component file: parses (unknown fields ignored), shows expanded
   cache as static frames, drops definitions/overrides/instance refs
   if re-saved. Documented in RELEASE.md when PR29 lands; not promised
   beyond that.
@@ -888,7 +910,7 @@ applied bottom-up over the definition DAG (dependencies first):
 
 | PR | Scope | Proof |
 |---|---|---|
-| PR29 | Model + serialization + validation (§5, §10), schema v3, fixture, complete doc-level resolve in canonicalize (§8.1), history estimator extension (§12) | Unit/round-trip/validation tests incl. key-reuse, nested-swap lineage, byte-amplification DAG, layout-disable save→load oracles, CI |
+| PR29 | Model + serialization + validation (§5, §10), schema-v2 component payload, fixture, complete doc-level resolve in canonicalize (§8.1), history estimator extension (§12) | Unit/round-trip/validation tests incl. key-reuse, nested-swap lineage, byte-amplification DAG, layout-disable save→load oracles, CI |
 | PR30 | App wiring of resolve (paint/hit-test/export), legacy-read parity (§8, §10.3) | Idempotence cold/warm/corrupted cache, nested Hug/Fill, hit-test/SVG/PNG parity tests |
 | PR31 | Create/insert instance, master-edit mode, layers/properties basics (§9, §13) | Interaction tests + visual screenshot |
 | PR32 | Overrides UI + detach/swap/reset (§7, §9.2) | Interaction tests + visual |
@@ -899,13 +921,13 @@ applied bottom-up over the definition DAG (dependencies first):
 Each PR: Gemini pre-push review of the diff, CI exact-head green,
 Astra High final ≥ 90, merge on gate; publish remains Rizky's call.
 
-**Intermediate-state safety:** from PR29 on, a v3 document may exist
+**Intermediate-state safety:** from PR29 on, a component document may exist
 in the editor before every operation in §9 is implemented. PR29
 therefore also lands foundational mutation guards: any existing
 command that would mutate a cache descendant, duplicate/paste an
 instance without closure, or otherwise violate §9 is rejected with a
 status message until its implementation PR lands. No intermediate
-build may silently corrupt a v3 document or produce edits that
+build may silently corrupt a component document or produce edits that
 canonical resolve then overwrites; each PR31–PR34 removes exactly the
 guards for the operations it implements, with tests.
 
