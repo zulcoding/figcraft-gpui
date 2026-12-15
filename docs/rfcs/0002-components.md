@@ -213,12 +213,22 @@ pub struct InstanceRef {
 }
 
 pub struct Override {
-    /// Path of template keys (§6.1) from the variant root's children
-    /// down to the target node. Never empty; never targets the root
-    /// itself (root appearance is master intent; instance placement
-    /// and sizing are instance intent, §7.3).
-    pub path: Vec<u64>,
+    /// Boundary path (§6.2). Never empty; never targets a root or an
+    /// instance node itself (§7.1).
+    pub path: Vec<OverrideSegment>,
     pub value: OverrideValue,
+}
+
+pub struct OverrideSegment {
+    /// Template key (§6.1) of the boundary instance node, or of the
+    /// final target node in the last segment.
+    pub key: u64,
+    /// Component family in which `key` was authored. Lineage is part
+    /// of identity: if a nested instance is swapped to another
+    /// component whose nodes coincidentally share numeric keys, the
+    /// segment no longer matches and the override is pruned (§7.4) —
+    /// numeric coincidence across families is never correspondence.
+    pub component: u64,
 }
 
 pub enum OverrideValue {
@@ -236,7 +246,7 @@ unchanged:
 
 ```rust
 #[serde(default, skip_serializing_if = "Option::is_none")]
-pub instance: Option<InstanceRef>,  // Some only on Frame; layout must be None
+pub instance: Option<InstanceRef>,  // Some only on Frame; fill/layout are root projection cache (§8.4)
 #[serde(default, skip_serializing_if = "is_zero_u64")]
 pub key: u64,                       // template key, §6.1; 0 = not in a master
 ```
@@ -326,10 +336,16 @@ instance boundaries do not appear in the path. Resolution: in the
 current variant's authored tree, find the node with the segment key
 (keys are unique per variant, so lookup is by key, not by tree
 position); every segment except the last must resolve to an instance
-node, and resolution descends into that instance's referenced
-variant; the last segment resolves to the target authored node. A
-path resolving to a variant root (its key) is invalid — roots are
-never override targets (§7.1), however it is spelled. Expansion applies
+node referencing the segment's recorded `component` family, and
+resolution descends into that instance's referenced variant; the
+last segment resolves to the target authored node in its recorded
+family. A segment whose family does not match the family actually
+crossed (nested swap to a component with coincidentally equal keys)
+does not resolve — the override is pruned by §7.4 revalidation, never
+transferred. A path resolving to a variant root (its key) or to an
+instance node itself is invalid — roots and instance nodes are never
+override endpoints (§7.1), however spelled; instance nodes appear
+only as non-terminal boundary segments. Expansion applies
 overrides at the level where the target lives: when expanding a
 nested instance, the outer instance's overrides with that path prefix
 are merged over the nested instance's own stored overrides (outer
@@ -348,11 +364,21 @@ error.** Caps: component-reference depth 32; composed tree depth
 (authored depth + expansion nesting) 512; document-wide expanded
 node count (canvas nodes + all cache nodes) 100_000; authored nodes
 across all definitions 100_000; any single text payload (node text
-or override) 1 MiB. Every mutation that can grow expansion — master
-edit, insert/duplicate/paste instance, variant switch, swap — first
-computes the prospective expanded count/depth with checked
-arithmetic and bounded traversal (counting stops at the cap; no
-allocation proportional to the excess), and is **rejected atomically**
+or override) 1 MiB; **aggregate authored payload** (all strings,
+override payloads, collection storage, estimated as in §12) 64 MiB;
+**aggregate expanded materialization** (per expanded node: fixed
+overhead estimate + its string payloads, overrides included) 256 MiB;
+serialized file ingestion 512 MiB, with cache payload counted before
+any expansion allocation. Node-count caps alone are insufficient: a
+binary-branching definition DAG can stay under 100_000 expanded nodes
+while amplifying a 1 MiB leaf text into tens of GiB of cache — the
+byte budgets exist to reject exactly that, atomically and without
+attempting the allocation (required regression). Every mutation that
+can grow expansion — master edit, insert/duplicate/paste instance,
+variant switch, swap, detach-all — first computes prospective
+count/depth/bytes with checked, saturating-at-budget arithmetic and
+bounded traversal (counting stops at the cap; no allocation
+proportional to the excess), and is **rejected atomically**
 before commit if a cap would break: document, allocator, selection,
 and history are exactly as before, status line explains. Unused
 definitions count toward authored caps, not expanded caps. Load
@@ -394,7 +420,7 @@ layers) address nodes by id. Rules:
 | Target kind | Override | Notes |
 |---|---|---|
 | Text | `Text(String)` | The headline case (button labels) |
-| Any | `Fill(Color)` | Including frames/ellipses |
+| Any non-instance node | `Fill(Color)` | Frames/ellipses/text; instance nodes are never endpoints (§6.2) — their fill is root projection |
 | Text | `FontSize(f32)` | Validated like properties input (> 0, finite) |
 | Frame with auto-layout | `Layout(AutoLayout)` | Gap/padding/align as one value |
 
@@ -511,10 +537,16 @@ The instance node's `sizing` (per axis) means, exactly as for frames:
   that size (root's own sizing ignored for that axis; root layout
   still arranges children, Fill children stretch, Hug root content
   may overflow and clip like any frame).
-- **Hug:** instance size = master root's intrinsic size with
-  overrides applied (text override lengthening a label widens a Hug
-  button). Root sizing Fixed/Hug both contribute their intrinsic
-  size; root Fill contributes its `basis` (RFC 0001 §6.2 fallback).
+- **Hug:** instance size = the size the materialized ordinary frame
+  (projected layout + cache children) hugs to, with overrides
+  applied (text override lengthening a label widens a Hug button).
+  Root sizing contributes only as an ordinary frame's would: Fixed
+  root size is the frame's fixed size, Hug root hugs content, and
+  root **Fill basis plays no role** in intrinsic measurement. This
+  restriction is deliberate: Hug geometry must be representable by
+  the materialized frame alone, so detach (§9.3) and legacy readers
+  (§10.3) reproduce it exactly. Tests cross Fixed/Hug/Fill roots with
+  Fixed/Hug/Fill instance sizing.
 - **Fill:** as a managed child, the parent auto frame assigns the
   size; internal arrangement follows Fixed rules at the assigned
   size. Fill basis captured on entering Fill, as today.
@@ -613,9 +645,16 @@ with the full boundary path (§6.2).
   inside a master replaces the nested instance with its expanded tree
   as authored nodes: fresh keys from that component's `next_key`,
   and outer overrides that targeted the nested subtree are remapped
-  to the new keys (path collapses to the new target key), so two
-  instances of the outer component with different overrides keep
-  their different values. One undo step including all detaches and
+  to the new keys by **boundary-local path rewriting**: unaffected
+  outer prefix segments are preserved, exactly the detached boundary
+  segment is removed, newly authored nodes are remapped to their
+  fresh keys (with the containing family recorded), and suffixes
+  crossing still-linked deeper instances are preserved — e.g.
+  deleting B in `D→A→B→C→Text` rewrites `[a,b,c,t]` to `[a,c′,t]`,
+  not to a bare target key. Rewriting happens before §7.4 closure
+  validation. Two instances of the outer component with different
+  overrides keep their different values (multilevel regression with
+  undo/redo required). One undo step including all detaches and
   remaps; §6.2 caps revalidated transactionally.
 - **Add axis / add value / add variant**: adding an axis gives every
   existing variant the axis's first value; adding a value creates no
@@ -659,10 +698,13 @@ extends: instance `fill`/`layout` refreshed from the root projection
 by resolve before writing (so the static-degradation geometry is
 current), nested-instance caches stripped inside definitions (§5.1),
 `props` sorted by axis order, keys cleared outside variant trees and
-cache annotations. PR29 implements structural expansion
-(`expand_structure`, measurer-independent) as part of canonicalize,
-so the v3 writer can never emit a stale or invalid cache even before
-PR30's layout integration lands.
+cache annotations. PR29 implements the complete doc-level resolve
+pass (expansion + existing layout solver, §8.1) and canonicalize
+runs it before writing, so the v3 writer can never emit stale cache
+geometry — structural expansion alone would not suffice for a Hug
+instance whose text override changed its size. PR30 then wires
+resolve into the app/export paths; it does not introduce a second
+geometry semantics.
 
 ### 10.2 Load validation (reject with clear error, never panic)
 
@@ -777,8 +819,8 @@ applied bottom-up over the definition DAG (dependencies first):
 
 | PR | Scope | Proof |
 |---|---|---|
-| PR29 | Model + serialization + validation (§5, §10), schema v3, fixture, structural expansion in canonicalize, history estimator extension (§12) | Unit/round-trip/validation tests incl. key-reuse and layout-disable save→load oracles, CI |
-| PR30 | Resolve pass + layout integration (§6, §8), export + legacy-read parity | Idempotence cold/warm/corrupted cache, nested Hug/Fill, hit-test/SVG/PNG parity tests |
+| PR29 | Model + serialization + validation (§5, §10), schema v3, fixture, complete doc-level resolve in canonicalize (§8.1), history estimator extension (§12) | Unit/round-trip/validation tests incl. key-reuse, nested-swap lineage, byte-amplification DAG, layout-disable save→load oracles, CI |
+| PR30 | App wiring of resolve (paint/hit-test/export), legacy-read parity (§8, §10.3) | Idempotence cold/warm/corrupted cache, nested Hug/Fill, hit-test/SVG/PNG parity tests |
 | PR31 | Create/insert instance, master-edit mode, layers/properties basics (§9, §13) | Interaction tests + visual screenshot |
 | PR32 | Overrides UI + detach/swap/reset (§7, §9.2) | Interaction tests + visual |
 | PR33 | Variants: axes, duplicate variant, switch UI (§7.5, §9.2) | Interaction tests + visual |
