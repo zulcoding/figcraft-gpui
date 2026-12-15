@@ -5,8 +5,8 @@
 //! origins are propagated unrounded and saturation to the materialized
 //! `f32` cache domain happens only when writing `x/y/w/h` (§6).
 
-use crate::layout::{Axis, CrossAlign, MainAlign, SizeMode};
-use crate::{Document, Node, NodeKind};
+use crate::layout::{AutoLayout, Axis, AxisSizing, CrossAlign, MainAlign, SizeMode};
+use crate::{Document, Node, NodeKind, Point};
 
 /// Intrinsic single-line text size source (RFC §7). The app injects a
 /// GPUI-backed measurer in PR22; tests inject a deterministic fake.
@@ -424,6 +424,154 @@ impl Document {
         self.nodes.iter().any(walk)
     }
 
+    /// True when the node's parent frame owns its position via
+    /// auto-layout (RFC §5.1: managed-ness is derived, never stored).
+    pub fn is_managed(&self, id: u64) -> bool {
+        self.parent_id(id)
+            .and_then(|parent| self.find(parent))
+            .map(|parent| parent.layout.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Enable auto-layout on a frame with RFC §9 defaults (Horizontal,
+    /// gap/padding 0, Start/Start). Child order and sizing intent are
+    /// preserved (dormant Hug/Fill activates); child offsets clear.
+    /// Returns false for non-frames / already-auto frames.
+    pub fn enable_auto_layout(&mut self, id: u64) -> bool {
+        let Some(node) = self.find_mut(id) else {
+            return false;
+        };
+        if node.kind != NodeKind::Frame || node.layout.is_some() {
+            return false;
+        }
+        node.layout = Some(AutoLayout::default());
+        for child in &mut node.children {
+            child.offset = None;
+        }
+        true
+    }
+
+    /// Disable auto-layout, preserving resolved geometry (RFC §9).
+    /// Assumes `x/y/w/h` cache is current (call `relayout` first).
+    /// Direct children gain offset intent; Fill axes and Hug leaves
+    /// convert to Fixed at resolved size, active Hug on nested auto
+    /// frames/text is preserved, the frame's own Hug resets to Fixed
+    /// and a preserved outer Fill axis gets `basis` = intrinsic
+    /// contribution. Rejected atomically (false, no mutation) when
+    /// derived intent would leave the §8.2 domain.
+    pub fn disable_auto_layout(&mut self, id: u64) -> bool {
+        self.disable_auto_layout_with(id, &ApproxTextMeasurer)
+    }
+
+    pub fn disable_auto_layout_with(&mut self, id: u64, measurer: &dyn TextMeasurer) -> bool {
+        let Some(frame) = self.find(id) else {
+            return false;
+        };
+        if !is_auto_frame(frame) {
+            return false;
+        }
+        // Preflight before any mutation (§9 destination-domain rule).
+        let intrinsic = measure(frame, measurer).intrinsic;
+        for (axis, contribution) in [
+            (&frame.sizing.width, intrinsic.0),
+            (&frame.sizing.height, intrinsic.1),
+        ] {
+            if axis.mode == SizeMode::Fill && contribution > MAX_SIZE {
+                return false;
+            }
+        }
+        let (fx, fy) = (f64::from(frame.x), f64::from(frame.y));
+        for child in &frame.children {
+            let (ox, oy) = (f64::from(child.x) - fx, f64::from(child.y) - fy);
+            if ox.abs() > MAX_ORIGIN || oy.abs() > MAX_ORIGIN {
+                return false;
+            }
+        }
+        let frame = self.find_mut(id).expect("checked above");
+        for (axis, contribution) in [
+            (&mut frame.sizing.width, intrinsic.0),
+            (&mut frame.sizing.height, intrinsic.1),
+        ] {
+            match axis.mode {
+                SizeMode::Hug => *axis = AxisSizing::fixed(),
+                SizeMode::Fill => axis.basis = contribution as f32,
+                SizeMode::Fixed => axis.basis = 0.0,
+            }
+        }
+        for child in &mut frame.children {
+            child.offset = Some(Point {
+                x: (f64::from(child.x) - fx) as f32,
+                y: (f64::from(child.y) - fy) as f32,
+            });
+            let hug_supported = is_auto_frame(child) || child.kind == NodeKind::Text;
+            for axis in [&mut child.sizing.width, &mut child.sizing.height] {
+                match axis.mode {
+                    SizeMode::Fill => *axis = AxisSizing::fixed(),
+                    SizeMode::Hug if !hug_supported => *axis = AxisSizing::fixed(),
+                    _ => axis.basis = 0.0,
+                }
+            }
+        }
+        frame.layout = None;
+        true
+    }
+
+    /// Replace a frame's auto-layout intent (axis/gap/padding/align).
+    /// Gap/padding must be finite within `0..=1e6` (§8.2); invalid or
+    /// unchanged intent returns false with no mutation.
+    pub fn set_auto_layout(&mut self, id: u64, layout: AutoLayout) -> bool {
+        let values = [
+            layout.gap,
+            layout.padding.left,
+            layout.padding.right,
+            layout.padding.top,
+            layout.padding.bottom,
+        ];
+        if values
+            .iter()
+            .any(|v| !v.is_finite() || !(0.0..=1e6).contains(v))
+        {
+            return false;
+        }
+        let Some(node) = self.find_mut(id) else {
+            return false;
+        };
+        if !is_auto_frame(node) || node.layout == Some(layout) {
+            return false;
+        }
+        node.layout = Some(layout);
+        true
+    }
+
+    /// Explicit sizing-selector transition (RFC §9): entering Fill
+    /// captures `basis` = current resolved size; Fill/Hug -> Fixed
+    /// makes the resolved size the Fixed intent; -> Hug clears basis.
+    /// Hug is only offered for auto frames and text (§5.2). Assumes
+    /// resolved cache is current. Same-mode returns false.
+    pub fn set_sizing_mode(&mut self, id: u64, width_axis: bool, mode: SizeMode) -> bool {
+        let Some(node) = self.find_mut(id) else {
+            return false;
+        };
+        if mode == SizeMode::Hug && !is_auto_frame(node) && node.kind != NodeKind::Text {
+            return false;
+        }
+        let resolved = if width_axis { node.w } else { node.h };
+        let axis = if width_axis {
+            &mut node.sizing.width
+        } else {
+            &mut node.sizing.height
+        };
+        if axis.mode == mode {
+            return false;
+        }
+        *axis = match mode {
+            SizeMode::Fixed => AxisSizing::fixed(),
+            SizeMode::Hug => AxisSizing::hug(),
+            SizeMode::Fill => AxisSizing::fill(resolved.clamp(1.0, 1e6)),
+        };
+        true
+    }
+
     /// Recompute resolved geometry from layout intent with the
     /// approximate default measurer (RFC §6/§7). Prefer
     /// [`Document::relayout_with`] with a real measurer in the app.
@@ -457,7 +605,7 @@ impl Document {
 mod tests {
     use super::*;
     use crate::layout::{AutoLayout, AxisSizing, Insets, LayoutSizing};
-    use crate::Point;
+    use crate::{Point, RectAxis, RectEdit};
 
     fn rect(id: u64, w: f32, h: f32) -> Node {
         Node::new(id, NodeKind::Rectangle, format!("R{id}"), 0.0, 0.0, w, h)
@@ -1068,5 +1216,190 @@ mod tests {
         assert_eq!(d.hit_test(175.0, 65.0), Some(4));
         let svg = d.to_svg();
         assert!(svg.contains("x=\"170.0\""), "svg uses resolved x: {svg}");
+    }
+
+    #[test]
+    fn enable_disable_preserves_geometry_and_converts_sizing() {
+        // Freeform frame with offset children -> enable (defaults,
+        // offsets cleared, dormant Fill activates) -> disable
+        // (geometry preserved, Fill/Hug-leaf -> Fixed, Hug text kept).
+        let mut a = rect(2, 50.0, 20.0);
+        a.x = 130.0;
+        a.y = 110.0;
+        a.offset = Some(Point { x: 30.0, y: 10.0 });
+        set_sizing(&mut a, AxisSizing::fill(50.0), AxisSizing::hug());
+        let mut t = text(3, "abcd", 20.0);
+        t.x = 200.0;
+        t.y = 110.0;
+        t.offset = Some(Point { x: 100.0, y: 10.0 });
+        set_sizing(&mut t, AxisSizing::hug(), AxisSizing::hug());
+        let mut frame = Node::new(1, NodeKind::Frame, "F".into(), 100.0, 100.0, 300.0, 80.0);
+        frame.children = vec![a, t];
+        let mut d = doc(vec![frame]);
+        assert!(!d.is_managed(2));
+        assert!(d.enable_auto_layout(1));
+        assert!(!d.enable_auto_layout(1), "already auto");
+        assert!(d.is_managed(2));
+        assert_eq!(d.find(2).unwrap().offset, None);
+        d.relayout_with(&FakeTextMeasurer);
+        // Fill a: remaining 300-40(hug text) = 260; hug text 40x20.
+        assert_eq!(geom(&d, 2), (100.0, 100.0, 260.0, 20.0));
+        assert_eq!(geom(&d, 3), (360.0, 100.0, 40.0, 20.0));
+        assert!(d.disable_auto_layout_with(1, &FakeTextMeasurer));
+        assert!(!d.is_managed(2));
+        assert_eq!(d.find(1).unwrap().layout, None);
+        assert_eq!(d.find(2).unwrap().offset, Some(Point { x: 0.0, y: 0.0 }));
+        assert_eq!(d.find(3).unwrap().offset, Some(Point { x: 260.0, y: 0.0 }));
+        assert_eq!(d.find(2).unwrap().sizing.width.mode, SizeMode::Fixed);
+        assert_eq!(d.find(2).unwrap().sizing.height.mode, SizeMode::Fixed);
+        assert_eq!(d.find(3).unwrap().sizing.width.mode, SizeMode::Hug);
+        // Geometry identical after relayout + save/load round-trip.
+        d.relayout_with(&FakeTextMeasurer);
+        assert_eq!(geom(&d, 2), (100.0, 100.0, 260.0, 20.0));
+        assert_eq!(geom(&d, 3), (360.0, 100.0, 40.0, 20.0));
+        let back = Document::from_json(&d.to_json().unwrap()).unwrap();
+        assert_eq!(
+            back.find(3).unwrap().offset,
+            Some(Point { x: 260.0, y: 0.0 })
+        );
+    }
+
+    #[test]
+    fn disable_fill_frame_basis_is_intrinsic_not_allocated() {
+        // Managed Fill auto frame allocated 500 by outer, intrinsic
+        // content 120: disable keeps Fill with basis 120 (§9).
+        let mut inner = auto_frame(2, Axis::Horizontal, 500.0, 40.0, vec![rect(4, 120.0, 40.0)]);
+        set_sizing(&mut inner, AxisSizing::fill(10.0), AxisSizing::fixed());
+        let outer = auto_frame(1, Axis::Horizontal, 500.0, 40.0, vec![inner]);
+        let mut d = doc(vec![outer]);
+        d.relayout_with(&FakeTextMeasurer);
+        assert_eq!(geom(&d, 2).2, 500.0);
+        assert!(d.disable_auto_layout_with(2, &FakeTextMeasurer));
+        let inner = d.find(2).unwrap();
+        assert_eq!(inner.layout, None);
+        assert_eq!(inner.sizing.width.mode, SizeMode::Fill);
+        assert_eq!(inner.sizing.width.basis, 120.0);
+        assert_eq!(d.find(4).unwrap().offset, Some(Point { x: 0.0, y: 0.0 }));
+    }
+
+    #[test]
+    fn disable_rejects_intrinsic_beyond_basis_domain() {
+        // Two Fixed 750k children: intrinsic 1.5M > 1e6 basis domain,
+        // disable rejected atomically (§9 named case).
+        let mut frame = auto_frame(
+            1,
+            Axis::Horizontal,
+            500.0,
+            40.0,
+            vec![rect(2, 750_000.0, 40.0), rect(3, 750_000.0, 40.0)],
+        );
+        set_sizing(&mut frame, AxisSizing::fill(10.0), AxisSizing::fixed());
+        let mut d = doc(vec![frame]);
+        d.relayout_with(&FakeTextMeasurer);
+        let before = d.clone();
+        assert!(!d.disable_auto_layout_with(1, &FakeTextMeasurer));
+        assert_eq!(d, before, "no mutation on rejection");
+    }
+
+    #[test]
+    fn sizing_selector_transitions_and_layout_validation() {
+        let mut frame = auto_frame(1, Axis::Horizontal, 300.0, 80.0, vec![rect(2, 50.0, 20.0)]);
+        frame.children[0].w = 50.0;
+        let mut d = doc(vec![frame]);
+        d.relayout_with(&FakeTextMeasurer);
+        // Hug not offered for rectangle; Fill captures resolved basis.
+        assert!(!d.set_sizing_mode(2, true, SizeMode::Hug));
+        assert!(d.set_sizing_mode(2, true, SizeMode::Fill));
+        assert_eq!(d.find(2).unwrap().sizing.width.basis, 50.0);
+        assert!(!d.set_sizing_mode(2, true, SizeMode::Fill), "same mode");
+        d.relayout_with(&FakeTextMeasurer);
+        assert_eq!(geom(&d, 2).2, 300.0);
+        // Fill -> Fixed keeps resolved size as intent.
+        assert!(d.set_sizing_mode(2, true, SizeMode::Fixed));
+        assert_eq!(d.find(2).unwrap().w, 300.0);
+        // Frame Hug allowed (auto frame); layout validation domain.
+        assert!(d.set_sizing_mode(1, true, SizeMode::Hug));
+        let mut layout = d.find(1).unwrap().layout.unwrap();
+        layout.gap = -1.0;
+        assert!(!d.set_auto_layout(1, layout));
+        layout.gap = f32::NAN;
+        assert!(!d.set_auto_layout(1, layout));
+        layout.gap = 12.0;
+        assert!(d.set_auto_layout(1, layout));
+        assert!(!d.set_auto_layout(1, layout), "unchanged");
+        assert!(!d.set_auto_layout(2, layout), "not an auto frame");
+    }
+
+    #[test]
+    fn set_rect_intent_respects_ownership() {
+        // Managed x/y kept, Fill w kept, Fixed h edited; freeform
+        // child offset follows x/y edit.
+        let mut a = rect(2, 50.0, 20.0);
+        set_sizing(&mut a, AxisSizing::fill(50.0), AxisSizing::fixed());
+        let frame = auto_frame(1, Axis::Horizontal, 300.0, 80.0, vec![a]);
+        let mut free_child = rect(4, 30.0, 30.0);
+        free_child.x = 130.0;
+        free_child.y = 120.0;
+        free_child.offset = Some(Point { x: 30.0, y: 20.0 });
+        let mut free = Node::new(
+            3,
+            NodeKind::Frame,
+            "Free".into(),
+            100.0,
+            100.0,
+            200.0,
+            100.0,
+        );
+        free.children = vec![free_child];
+        let mut d = doc(vec![frame, free]);
+        d.relayout_with(&FakeTextMeasurer);
+        assert_eq!(
+            d.set_rect_axis_intent(2, RectAxis::X, 999.0),
+            RectEdit::Rejected
+        );
+        assert_eq!(
+            d.set_rect_axis_intent(2, RectAxis::W, 999.0),
+            RectEdit::Rejected
+        );
+        assert_eq!(
+            d.set_rect_axis_intent(2, RectAxis::H, 33.0),
+            RectEdit::Changed
+        );
+        assert_eq!(geom(&d, 2), (0.0, 0.0, 300.0, 33.0));
+        // Axis-specific: X edit preserves offset.y exactly and vice versa.
+        assert_eq!(
+            d.set_rect_axis_intent(4, RectAxis::X, 150.0),
+            RectEdit::Changed
+        );
+        assert_eq!(d.find(4).unwrap().offset, Some(Point { x: 50.0, y: 20.0 }));
+        assert_eq!(
+            d.set_rect_axis_intent(4, RectAxis::Y, 140.0),
+            RectEdit::Changed
+        );
+        assert_eq!(d.find(4).unwrap().offset, Some(Point { x: 50.0, y: 40.0 }));
+        d.relayout_with(&FakeTextMeasurer);
+        assert_eq!(geom(&d, 4), (150.0, 140.0, 30.0, 30.0));
+        // Saturated cache: H-only edit must not reconstruct offset.x.
+        let mut sat_child = rect(6, 30.0, 30.0);
+        sat_child.x = 2e6; // saturated resolved cache
+        sat_child.offset = Some(Point { x: 500.0, y: 20.0 });
+        let mut sat = Node::new(5, NodeKind::Frame, "Sat".into(), 2e6, 0.0, 200.0, 100.0);
+        sat.children = vec![sat_child];
+        let mut d2 = doc(vec![sat]);
+        assert_eq!(
+            d2.set_rect_axis_intent(6, RectAxis::H, 44.0),
+            RectEdit::Changed
+        );
+        assert_eq!(
+            d2.find(6).unwrap().offset,
+            Some(Point { x: 500.0, y: 20.0 })
+        );
+        // Out-of-domain derived offset rejected atomically.
+        let before = d2.clone();
+        assert_eq!(
+            d2.set_rect_axis_intent(6, RectAxis::X, -100_000.0),
+            RectEdit::Rejected
+        );
+        assert_eq!(d2, before);
     }
 }
