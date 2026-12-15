@@ -1508,7 +1508,7 @@ mod measure_cache_tests {
         assert!(cache.get(&key("keep")).is_some());
         cache.insert(key("a"), (1.0, 1.0));
         cache.insert(key("a"), (2.0, 2.0));
-        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.len(), 2, "keep + a; reinsert adds no entry");
         assert_eq!(cache.get(&key("a")), Some((2.0, 2.0)));
     }
 }
