@@ -9,7 +9,9 @@ use crate::layout::{AutoLayout, Axis, AxisSizing, CrossAlign, MainAlign, SizeMod
 use crate::{Document, Node, NodeKind, Point};
 
 /// Intrinsic single-line text size source (RFC §7). The app injects a
-/// GPUI-backed measurer in PR22; tests inject a deterministic fake.
+/// GPUI-backed measurer; tests inject a deterministic fake.
+/// Implementations must be deterministic for the same text/font_size:
+/// the solver's idempotence guarantee depends on it.
 pub trait TextMeasurer {
     /// Intrinsic single-line size of `text` at `font_size`, in points.
     /// Output is sanitized by the solver: non-finite becomes 1, each
