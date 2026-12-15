@@ -540,10 +540,11 @@ impl Document {
                 if n.id == dragged {
                     continue;
                 }
-                if n.kind == NodeKind::Frame && n.contains(px, py) {
-                    if best.map(|(d, _)| depth >= d).unwrap_or(true) {
-                        *best = Some((depth, n.id));
-                    }
+                if n.kind == NodeKind::Frame
+                    && n.contains(px, py)
+                    && best.map(|(d, _)| depth >= d).unwrap_or(true)
+                {
+                    *best = Some((depth, n.id));
                 }
                 let child_clip = if n.kind == NodeKind::Frame {
                     crate::combine_clip(clip, (n.x, n.y, n.w, n.h))
