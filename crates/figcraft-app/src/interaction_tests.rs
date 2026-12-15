@@ -821,3 +821,26 @@ fn empty_existing_text_edit_commits_empty(cx: &mut TestAppContext) {
         assert_eq!(app.doc.find(text).unwrap().text, "Hello, Figcraft GPUI");
     });
 }
+
+#[gpui::test]
+fn paste_crlf_normalised_and_chrome_flushes_marked(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let text = id_of_kind(app, NodeKind::Text);
+        let mut dbl = down(200.0, 335.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        app.on_key_down(&ctrl_key("a"), window, cx);
+        cx.write_to_clipboard(ClipboardItem::new_string("Satu\r\nDua\rTiga".into()));
+        app.on_key_down(&ctrl_key("v"), window, cx);
+        assert_eq!(app.text_edit.as_ref().unwrap().buffer, "Satu\nDua\nTiga");
+        // Live composition + chrome Save action: marked flushed into
+        // committed text, session closed.
+        app.replace_and_mark_text_in_range(None, "日本", None, window, cx);
+        assert!(app.text_edit.as_ref().unwrap().marked.is_some());
+        app.do_action(ActionKind::ExportSvg, cx);
+        assert!(app.text_edit.is_none());
+        assert_eq!(app.doc.find(text).unwrap().text, "Satu\nDua\nTiga日本");
+    });
+}

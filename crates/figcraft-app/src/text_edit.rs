@@ -220,6 +220,12 @@ impl CraftApp {
     /// session (creation included for new nodes); unchanged or
     /// empty-new sessions record nothing.
     pub(crate) fn commit_text_edit(&mut self, cx: &mut Context<Self>) {
+        // Flush any live IME composition: marked text becomes final
+        // (chrome actions commit through here, so no preedit is lost
+        // or left dangling).
+        if let Some(s) = &mut self.text_edit {
+            s.marked = None;
+        }
         let Some(session) = self.text_edit.take() else {
             return;
         };
@@ -415,7 +421,10 @@ impl CraftApp {
             }
             "v" if ctrl => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    // Normalise CRLF/CR paste to LF, drop other controls.
                     let text: String = text
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n")
                         .chars()
                         .filter(|c| !c.is_control() || *c == '\n')
                         .collect();
