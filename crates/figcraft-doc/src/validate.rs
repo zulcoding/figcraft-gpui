@@ -179,7 +179,10 @@ mod tests {
         // v1 with payload
         let bad = legacy().replace("\"next_id\":3", "\"next_id\":3,\"schema_version\":1");
         // legacy has no payload fields, so inject layout on frame:
-        let bad = bad.replace("\"children\":[{", "\"layout\":{\"axis\":\"Horizontal\"},\"children\":[{");
+        let bad = bad.replace(
+            "\"children\":[{",
+            "\"layout\":{\"axis\":\"Horizontal\"},\"children\":[{",
+        );
         assert!(Document::from_json(&bad).is_err());
         // future version
         let bad = legacy().replace("\"next_id\":3", "\"next_id\":3,\"schema_version\":99");
