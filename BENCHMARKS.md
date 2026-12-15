@@ -13,8 +13,9 @@ Locally (release build):
 cargo run --release -p figcraft-export --example perf_baseline
 ```
 
-In CI (manual only, does not slow down normal PRs): run the `CI`
-workflow via *workflow_dispatch*, or add the `perf` label to a PR.
+In CI (manual only, does not slow down normal PRs): run the
+`Perf baseline` workflow (`.github/workflows/perf.yml`) via
+*workflow_dispatch*, or add the `perf` label to a PR.
 Results land in the job summary and the `perf-baseline-results`
 artifact.
 
@@ -38,6 +39,7 @@ run 49496258942. Microseconds per call, p50/p95.
 
 | op | nodes | p50 us | p95 us | note |
 |---|---:|---:|---:|---|
+| json load | 100 | 47.9 | 49.4 | 37 KiB json |
 | hit_test | 100 | 0.0 | 0.0 | per probe, 64 pts |
 | align frames | 100 | 5.7 | 6.8 | 10 frames |
 | snap_move | 100 | 0.6 | 0.7 | all nodes as targets |
