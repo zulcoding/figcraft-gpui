@@ -27,6 +27,7 @@ enum Preserve {
     Redo,
 }
 
+#[derive(Debug)]
 struct Entry {
     doc: Document,
     bytes: usize,

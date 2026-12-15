@@ -1502,8 +1502,10 @@ mod measure_cache_tests {
     fn oversized_key_never_cached_and_reinsert_no_double_count() {
         let mut cache = MeasureCacheInner::new();
         let huge = "x".repeat(MeasureCacheInner::MAX_KEY_BYTES / 16 + 1);
+        cache.insert(key("keep"), (1.0, 1.0));
         cache.insert(key(&huge), (1.0, 1.0));
-        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.len(), 1, "oversized key must not flush cache");
+        assert!(cache.get(&key("keep")).is_some());
         cache.insert(key("a"), (1.0, 1.0));
         cache.insert(key("a"), (2.0, 2.0));
         assert_eq!(cache.len(), 1);
