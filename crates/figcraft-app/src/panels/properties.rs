@@ -137,8 +137,12 @@ impl CraftApp {
     pub(crate) fn labeled_field(&self, label: &str, id: FieldId, cx: &mut Context<Self>) -> Div {
         let display = self.field_value(id);
         // Long labels ("Name", "Text") need a wider gutter than "X"/"Y"/"#".
-        let label_w = if label.len() > 1 { 40.0 } else { 16.0 };
-        div()
+        let label_w = match label {
+            "Name" | "Text" => 40.0,
+            "Gap" => 28.0,
+            _ => 16.0,
+        };
+        let row = div()
             .flex()
             .flex_row()
             .items_center()
@@ -149,8 +153,254 @@ impl CraftApp {
                     .text_sm()
                     .text_color(rgb(TEXT_MUTED))
                     .child(label.to_string()),
+            );
+        if self.field_enabled(id) {
+            row.child(self.field(id, display, cx))
+        } else {
+            // Read-only resolved value (managed x/y, Hug/Fill w/h):
+            // same geometry, muted, no focus/IME/click activation.
+            row.child(
+                div()
+                    .id(format!("field-{id:?}-disabled"))
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .h(px(28.0))
+                    .flex_1()
+                    .bg(rgb(BG_PANEL))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_sm()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(div().truncate().child(display))
+                    .test_support(),
             )
-            .child(self.field(id, display, cx))
+        }
+    }
+
+    /// Segmented-control button (direction/align/sizing). Active is
+    /// accent-filled; disabled is muted with no click handler added
+    /// by the caller.
+    pub(crate) fn segmented(
+        &self,
+        id: String,
+        label: &str,
+        active: bool,
+        enabled: bool,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex_1()
+            .px_1()
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .bg(if active {
+                rgb(ACCENT)
+            } else if enabled {
+                rgb(0x3f3f46)
+            } else {
+                rgb(BG_PANEL)
+            })
+            .text_color(if enabled || active {
+                rgb(0xffffff)
+            } else {
+                rgb(TEXT_MUTED)
+            })
+            .text_xs()
+            .child(label.to_string())
+            .test_support()
+    }
+    pub(crate) fn section_label(&self, label: &str) -> Div {
+        div()
+            .text_xs()
+            .text_color(rgb(TEXT_MUTED))
+            .child(label.to_string())
+    }
+    /// Width/Height sizing selector row (Fixed/Hug/Fill). Hug is
+    /// disabled where unsupported (leaf/freeform frame, RFC §5.2).
+    pub(crate) fn sizing_row(
+        &self,
+        node: &Node,
+        width_axis: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mode = if width_axis {
+            node.sizing.width.mode
+        } else {
+            node.sizing.height.mode
+        };
+        let axis_name = if width_axis { "W" } else { "H" };
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .w(px(16.0))
+                    .text_sm()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(axis_name.to_string()),
+            );
+        for (label, m) in [
+            ("Fixed", SizeMode::Fixed),
+            ("Hug", SizeMode::Hug),
+            ("Fill", SizeMode::Fill),
+        ] {
+            let enabled = m != SizeMode::Hug || hug_offered(node);
+            let btn = self.segmented(
+                format!("sizing-{axis_name}-{label}"),
+                label,
+                mode == m,
+                enabled,
+            );
+            row = row.child(if enabled {
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_sizing(width_axis, m, cx);
+                }))
+            } else {
+                btn
+            });
+        }
+        row
+    }
+    /// Auto-layout section for a frame: enable/disable toggle plus,
+    /// when enabled, direction/gap/padding/main+cross align controls.
+    pub(crate) fn layout_section(&self, node: &Node, cx: &mut Context<Self>) -> Div {
+        let mut section = div().flex().flex_col().gap_2();
+        let Some(layout) = node.layout else {
+            return section
+                .child(self.section_label("Auto-layout"))
+                .child(
+                    self.segmented(
+                        "layout-enable".to_string(),
+                        "Enable auto-layout",
+                        false,
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_layout(cx))),
+                );
+        };
+        section = section
+            .child(self.section_label("Auto-layout"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .child(
+                        self.segmented(
+                            "layout-axis-h".to_string(),
+                            "Horizontal",
+                            layout.axis == Axis::Horizontal,
+                            true,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.update_layout(
+                                |l| l.axis = Axis::Horizontal,
+                                "Direction: Horizontal",
+                                cx,
+                            )
+                        })),
+                    )
+                    .child(
+                        self.segmented(
+                            "layout-axis-v".to_string(),
+                            "Vertical",
+                            layout.axis == Axis::Vertical,
+                            true,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.update_layout(
+                                |l| l.axis = Axis::Vertical,
+                                "Direction: Vertical",
+                                cx,
+                            )
+                        })),
+                    )
+                    .child(
+                        self.segmented("layout-disable".to_string(), "Off", false, true)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.toggle_auto_layout(cx)),
+                            ),
+                    ),
+            )
+            .child(self.labeled_field("Gap", FieldId::Gap, cx))
+            .child(self.section_label("Padding"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(self.labeled_field("L", FieldId::PadLeft, cx))
+                    .child(self.labeled_field("R", FieldId::PadRight, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(self.labeled_field("T", FieldId::PadTop, cx))
+                    .child(self.labeled_field("B", FieldId::PadBottom, cx)),
+            )
+            .child(self.section_label("Main align"))
+            .child({
+                let mut row = div().flex().flex_row().gap_1();
+                for (label, align) in [
+                    ("Start", MainAlign::Start),
+                    ("Center", MainAlign::Center),
+                    ("End", MainAlign::End),
+                    ("Space", MainAlign::SpaceBetween),
+                ] {
+                    row = row.child(
+                        self.segmented(
+                            format!("layout-main-{label}"),
+                            label,
+                            layout.main_align == align,
+                            true,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_layout(
+                                |l| l.main_align = align,
+                                "Main align updated",
+                                cx,
+                            )
+                        })),
+                    );
+                }
+                row
+            })
+            .child(self.section_label("Cross align"))
+            .child({
+                let mut row = div().flex().flex_row().gap_1();
+                for (label, align) in [
+                    ("Start", CrossAlign::Start),
+                    ("Center", CrossAlign::Center),
+                    ("End", CrossAlign::End),
+                ] {
+                    row = row.child(
+                        self.segmented(
+                            format!("layout-cross-{label}"),
+                            label,
+                            layout.cross_align == align,
+                            true,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_layout(
+                                |l| l.cross_align = align,
+                                "Cross align updated",
+                                cx,
+                            )
+                        })),
+                    );
+                }
+                row
+            });
+        section
     }
 
     pub(crate) fn align_button(
@@ -195,8 +445,10 @@ impl CraftApp {
             .hover(|this| this.bg(rgb(0x52525b)))
             .on_click(cx.listener(move |this, _, _, cx| this.distribute_selection(dir, cx)))
     }
-    pub(crate) fn render_properties(&self, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_properties(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = div()
+            .id("properties-panel")
+            .overflow_y_scroll()
             .w(px(264.0))
             .flex_shrink_0()
             .flex()
@@ -283,6 +535,18 @@ impl CraftApp {
                             .child(self.labeled_field("W", FieldId::W, cx))
                             .child(self.labeled_field("H", FieldId::H, cx)),
                     );
+                if self.doc.is_managed(sel) {
+                    panel = panel.child(self.section_label(
+                        "Position managed by parent auto-layout",
+                    ));
+                }
+                panel = panel
+                    .child(self.section_label("Sizing"))
+                    .child(self.sizing_row(&node, true, cx))
+                    .child(self.sizing_row(&node, false, cx));
+                if node.kind == NodeKind::Frame {
+                    panel = panel.child(self.layout_section(&node, cx));
+                }
                 if node.kind == NodeKind::Text {
                     panel = panel.child(self.labeled_field("Text", FieldId::Text, cx));
                 }

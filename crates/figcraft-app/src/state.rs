@@ -51,6 +51,11 @@ pub(crate) enum FieldId {
     W,
     H,
     Hex,
+    Gap,
+    PadLeft,
+    PadRight,
+    PadTop,
+    PadBottom,
 }
 
 impl FieldId {
@@ -63,6 +68,11 @@ impl FieldId {
             FieldId::W => 4,
             FieldId::H => 5,
             FieldId::Hex => 6,
+            FieldId::Gap => 7,
+            FieldId::PadLeft => 8,
+            FieldId::PadRight => 9,
+            FieldId::PadTop => 10,
+            FieldId::PadBottom => 11,
         }
     }
 }
@@ -101,7 +111,15 @@ impl TextField {
 pub(crate) fn sanitize_field_text(id: FieldId, text: &str) -> String {
     text.chars()
         .filter(|c| match id {
-            FieldId::X | FieldId::Y | FieldId::W | FieldId::H => {
+            FieldId::X
+            | FieldId::Y
+            | FieldId::W
+            | FieldId::H
+            | FieldId::Gap
+            | FieldId::PadLeft
+            | FieldId::PadRight
+            | FieldId::PadTop
+            | FieldId::PadBottom => {
                 c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+' | 'e' | 'E' | 'p' | 'x')
             }
             FieldId::Hex => c.is_ascii_hexdigit() || *c == '#',
@@ -125,6 +143,40 @@ pub(crate) fn parse_field_number(buffer: &str) -> Option<f32> {
     };
     let v: f32 = t.parse().ok()?;
     (v.is_finite() && v.abs() <= 100_000.0).then_some(v)
+}
+
+/// Gap/padding input (RFC §8.2): finite values clamp to `0..=1e6`
+/// before intent is written instead of erroring.
+pub(crate) fn parse_layout_number(buffer: &str) -> Option<f32> {
+    let t = buffer
+        .trim()
+        .strip_suffix("px")
+        .unwrap_or(buffer.trim())
+        .trim();
+    let t = if t.contains(',') && !t.contains('.') {
+        t.replace(',', ".")
+    } else {
+        t.to_string()
+    };
+    let v: f32 = t.parse().ok()?;
+    v.is_finite().then(|| v.clamp(0.0, 1e6))
+}
+
+/// w/h editable iff effective sizing is Fixed (unsupported Hug on a
+/// leaf/freeform frame behaves as Fixed, RFC §5.2).
+pub(crate) fn axis_editable(n: &Node, width_axis: bool) -> bool {
+    let mode = if width_axis {
+        n.sizing.width.mode
+    } else {
+        n.sizing.height.mode
+    };
+    let hug_supported =
+        (n.kind == NodeKind::Frame && n.layout.is_some()) || n.kind == NodeKind::Text;
+    mode == SizeMode::Fixed || (mode == SizeMode::Hug && !hug_supported)
+}
+/// Hug selector offered only where Hug is active (RFC §5.2).
+pub(crate) fn hug_offered(n: &Node) -> bool {
+    (n.kind == NodeKind::Frame && n.layout.is_some()) || n.kind == NodeKind::Text
 }
 
 pub(crate) enum Drag {
@@ -178,7 +230,7 @@ pub(crate) struct CraftApp {
     pub(crate) drag: Drag,
     pub(crate) space_held: bool,
     pub(crate) status: String,
-    pub(crate) fields: [TextField; 7],
+    pub(crate) fields: [TextField; 12],
     pub(crate) active_field: Option<FieldId>,
     pub(crate) text_edit: Option<TextEditSession>,
     pub(crate) snap_enabled: bool,
@@ -241,6 +293,12 @@ impl TextMeasurer for GpuiMeasurer {
 }
 
 impl CraftApp {
+    pub(crate) fn measurer(&self, cx: &App) -> GpuiMeasurer {
+        GpuiMeasurer {
+            text_system: WindowTextSystem::new(cx.text_system().clone()),
+            cache: self.measure_cache.clone(),
+        }
+    }
     /// Recompute resolved geometry when the document carries layout
     /// intent (RFC §4.2). Called before paint, hit-testing after a
     /// commit, save and export — no path reads stale cache. Freeform
@@ -249,10 +307,7 @@ impl CraftApp {
         if !self.doc.has_layout() {
             return;
         }
-        let measurer = GpuiMeasurer {
-            text_system: WindowTextSystem::new(cx.text_system().clone()),
-            cache: self.measure_cache.clone(),
-        };
+        let measurer = self.measurer(cx);
         self.doc.relayout_with(&measurer);
         #[cfg(debug_assertions)]
         {
@@ -545,6 +600,108 @@ impl CraftApp {
         }
         cx.notify();
     }
+    // -- auto-layout properties (PR23, RFC §9) ------------------------------
+    // Every committed edit: relayout first (resolved cache current for
+    // basis/geometry capture), snapshot once, mutate intent, relayout.
+    // No-op/rejected edits record no history.
+    pub(crate) fn toggle_auto_layout(&mut self, cx: &mut Context<Self>) {
+        self.flush_active_field();
+        let Some(sel) = self.single_selection() else {
+            return;
+        };
+        self.relayout(cx);
+        let snapshot = self.doc.clone();
+        let enabled = self
+            .doc
+            .find(sel)
+            .map(|n| n.layout.is_some())
+            .unwrap_or(false);
+        let changed = if enabled {
+            let measurer = self.measurer(cx);
+            self.doc.disable_auto_layout_with(sel, &measurer)
+        } else {
+            self.doc.enable_auto_layout(sel)
+        };
+        if changed {
+            self.history.push_snapshot(snapshot);
+            self.relayout(cx);
+            self.status = if enabled {
+                "Auto-layout off (geometry preserved)".to_string()
+            } else {
+                "Auto-layout on (horizontal)".to_string()
+            };
+        } else {
+            self.status = if enabled {
+                "Cannot disable: derived intent out of domain".to_string()
+            } else {
+                "Auto-layout needs a frame".to_string()
+            };
+        }
+        cx.notify();
+    }
+    pub(crate) fn update_layout(
+        &mut self,
+        edit: impl Fn(&mut AutoLayout),
+        label: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_active_field();
+        let Some(sel) = self.single_selection() else {
+            return;
+        };
+        let Some(mut layout) = self.doc.find(sel).and_then(|n| n.layout) else {
+            return;
+        };
+        edit(&mut layout);
+        self.relayout(cx);
+        let snapshot = self.doc.clone();
+        if self.doc.set_auto_layout(sel, layout) {
+            self.history.push_snapshot(snapshot);
+            self.relayout(cx);
+            self.status = label.to_string();
+        }
+        cx.notify();
+    }
+    pub(crate) fn set_sizing(&mut self, width_axis: bool, mode: SizeMode, cx: &mut Context<Self>) {
+        self.flush_active_field();
+        let Some(sel) = self.single_selection() else {
+            return;
+        };
+        self.relayout(cx);
+        let snapshot = self.doc.clone();
+        if self.doc.set_sizing_mode(sel, width_axis, mode) {
+            self.history.push_snapshot(snapshot);
+            self.relayout(cx);
+            self.status = format!(
+                "{} sizing: {mode:?}",
+                if width_axis { "Width" } else { "Height" }
+            );
+        }
+        cx.notify();
+    }
+    /// Whether a Properties field is editable for the current single
+    /// selection (RFC §9: managed x/y read-only, w/h Fixed-only,
+    /// gap/padding only on auto frames).
+    pub(crate) fn field_enabled(&self, id: FieldId) -> bool {
+        let Some(sel) = self.single_selection() else {
+            return false;
+        };
+        let Some(n) = self.doc.find(sel) else {
+            return false;
+        };
+        match id {
+            FieldId::X | FieldId::Y => !self.doc.is_managed(sel),
+            FieldId::W => axis_editable(n, true),
+            FieldId::H => axis_editable(n, false),
+            FieldId::Gap
+            | FieldId::PadLeft
+            | FieldId::PadRight
+            | FieldId::PadTop
+            | FieldId::PadBottom => n.layout.is_some(),
+            FieldId::Text => n.kind == NodeKind::Text,
+            FieldId::Name | FieldId::Hex => true,
+        }
+    }
     /// Snap targets: every node except the selection and its
     /// descendants (selected objects never snap to themselves).
     pub(crate) fn snap_targets(&self) -> Vec<Rect> {
@@ -641,6 +798,11 @@ impl CraftApp {
             FieldId::W => fmt_num(n.w),
             FieldId::H => fmt_num(n.h),
             FieldId::Hex => n.fill.to_hex(),
+            FieldId::Gap => fmt_num(n.layout.map(|l| l.gap).unwrap_or(0.0)),
+            FieldId::PadLeft => fmt_num(n.layout.map(|l| l.padding.left).unwrap_or(0.0)),
+            FieldId::PadRight => fmt_num(n.layout.map(|l| l.padding.right).unwrap_or(0.0)),
+            FieldId::PadTop => fmt_num(n.layout.map(|l| l.padding.top).unwrap_or(0.0)),
+            FieldId::PadBottom => fmt_num(n.layout.map(|l| l.padding.bottom).unwrap_or(0.0)),
         }
     }
     pub(crate) fn activate_field(
@@ -661,6 +823,19 @@ impl CraftApp {
         let Some(sel) = self.single_selection() else {
             return;
         };
+        if !self.field_enabled(id) {
+            self.status = match id {
+                FieldId::X | FieldId::Y => {
+                    "Position is managed by parent auto-layout".to_string()
+                }
+                FieldId::W | FieldId::H => {
+                    "Size is Hug/Fill — use the sizing selector".to_string()
+                }
+                _ => "Field is not editable for this node".to_string(),
+            };
+            cx.notify();
+            return;
+        }
         let value = self.field_value(id);
         let focus = self.fields[id.idx()].focus.clone();
         let field = &mut self.fields[id.idx()];
@@ -783,6 +958,35 @@ impl CraftApp {
                 }
                 None => return invalid(self, "Invalid hex colour (use #rrggbb)"),
             },
+            FieldId::Gap
+            | FieldId::PadLeft
+            | FieldId::PadRight
+            | FieldId::PadTop
+            | FieldId::PadBottom => {
+                let Some(v) = parse_layout_number(&buffer) else {
+                    return invalid(self, "Invalid number");
+                };
+                let Some(mut layout) = self.doc.find(sel).and_then(|n| n.layout) else {
+                    self.deactivate_field(id);
+                    return true;
+                };
+                match id {
+                    FieldId::Gap => layout.gap = v,
+                    FieldId::PadLeft => layout.padding.left = v,
+                    FieldId::PadRight => layout.padding.right = v,
+                    FieldId::PadTop => layout.padding.top = v,
+                    FieldId::PadBottom => layout.padding.bottom = v,
+                    _ => unreachable!(),
+                }
+                let snapshot = self.doc.clone();
+                if self.doc.set_auto_layout(sel, layout) {
+                    self.history.push_snapshot(snapshot);
+                    // Immediate resolved geometry; render relayouts
+                    // with the GPUI measurer before paint anyway.
+                    self.doc.relayout();
+                }
+                self.status = format!("{id:?} = {}", fmt_num(v));
+            }
             FieldId::X | FieldId::Y | FieldId::W | FieldId::H => {
                 let Some(v) = parse_field_number(&buffer) else {
                     return invalid(self, "Invalid number");
@@ -804,7 +1008,8 @@ impl CraftApp {
                 }
                 if (x, y, w, h) != (n.x, n.y, n.w, n.h) {
                     self.history.commit(&self.doc);
-                    self.doc.set_rect(sel, x, y, w, h);
+                    self.doc.set_rect_intent(sel, x, y, w, h);
+                    self.doc.relayout();
                 }
                 self.status = format!("{id:?} = {}", fmt_num(v));
             }
@@ -824,31 +1029,27 @@ impl CraftApp {
         }
     }
     fn next_field(&self, id: FieldId, backwards: bool) -> FieldId {
-        let is_text = self
-            .single_selection()
-            .and_then(|sel| self.doc.find(sel))
-            .map(|n| n.kind == NodeKind::Text)
-            .unwrap_or(false);
-        let order: &[FieldId] = if is_text {
-            &[
-                FieldId::Name,
-                FieldId::X,
-                FieldId::Y,
-                FieldId::W,
-                FieldId::H,
-                FieldId::Text,
-                FieldId::Hex,
-            ]
-        } else {
-            &[
-                FieldId::Name,
-                FieldId::X,
-                FieldId::Y,
-                FieldId::W,
-                FieldId::H,
-                FieldId::Hex,
-            ]
-        };
+        // Tab order follows panel order, skipping read-only fields
+        // (managed x/y, Hug/Fill w/h) and absent sections.
+        let mut order = vec![FieldId::Name];
+        for f in [FieldId::X, FieldId::Y, FieldId::W, FieldId::H] {
+            if self.field_enabled(f) {
+                order.push(f);
+            }
+        }
+        if self.field_enabled(FieldId::Text) {
+            order.push(FieldId::Text);
+        }
+        if self.field_enabled(FieldId::Gap) {
+            order.extend([
+                FieldId::Gap,
+                FieldId::PadLeft,
+                FieldId::PadRight,
+                FieldId::PadTop,
+                FieldId::PadBottom,
+            ]);
+        }
+        order.push(FieldId::Hex);
         let pos = order.iter().position(|f| *f == id).unwrap_or(0);
         let len = order.len();
         order[if backwards {

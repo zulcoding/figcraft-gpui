@@ -1236,3 +1236,82 @@ fn auto_layout_example_relayouts_before_hit_test(cx: &mut TestAppContext) {
         assert!(app.doc.to_svg().contains("x=\"248.0\""));
     });
 }
+
+#[gpui::test]
+fn properties_auto_layout_enable_edit_sizing_disable_undo(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let frame = id_of_kind(app, NodeKind::Frame); // 100,80 640x480
+        let rect = id_of_kind(app, NodeKind::Rectangle);
+        let ellipse = id_of_kind(app, NodeKind::Ellipse);
+        app.selection = vec![frame];
+        // Enable: defaults Horizontal/gap0/pad0, children flow, 1 undo.
+        app.toggle_auto_layout(cx);
+        assert_eq!(app.doc.find(frame).unwrap().layout.unwrap().axis, Axis::Horizontal);
+        assert_eq!(app.doc.find(rect).unwrap().x, 100.0);
+        assert_eq!(app.doc.find(ellipse).unwrap().x, 300.0);
+        assert_eq!(app.history.undo_depth(), 1);
+        // Gap field commit (PR17 input reuse): 1 undo, reflow.
+        app.activate_field(FieldId::Gap, window, cx);
+        type_text(app, window, cx, "16");
+        app.field_key_down(FieldId::Gap, &key("enter"), window, cx);
+        assert_eq!(app.doc.find(frame).unwrap().layout.unwrap().gap, 16.0);
+        assert_eq!(app.doc.find(ellipse).unwrap().x, 316.0);
+        assert_eq!(app.history.undo_depth(), 2);
+        // Padding clamp: negative clamps to 0 (no history), 24 applies.
+        app.activate_field(FieldId::PadLeft, window, cx);
+        type_text(app, window, cx, "-5");
+        app.field_key_down(FieldId::PadLeft, &key("enter"), window, cx);
+        assert_eq!(app.history.undo_depth(), 2, "clamped unchanged, no undo");
+        app.activate_field(FieldId::PadLeft, window, cx);
+        type_text(app, window, cx, "24");
+        app.field_key_down(FieldId::PadLeft, &key("enter"), window, cx);
+        assert_eq!(app.doc.find(rect).unwrap().x, 124.0);
+        assert_eq!(app.history.undo_depth(), 3);
+        // Axis + align via segmented handlers, 1 undo each.
+        app.update_layout(|l| l.axis = Axis::Vertical, "V", cx);
+        assert_eq!(app.doc.find(ellipse).unwrap().y, 80.0 + 140.0 + 16.0);
+        assert_eq!(app.history.undo_depth(), 4);
+        app.update_layout(|l| l.axis = Axis::Horizontal, "H", cx);
+        assert_eq!(app.history.undo_depth(), 5);
+        // Managed child: x/y read-only, W Fill selector reallocates.
+        app.selection = vec![rect];
+        assert!(!app.field_enabled(FieldId::X));
+        app.activate_field(FieldId::X, window, cx);
+        assert_eq!(app.active_field, None, "managed x cannot activate");
+        app.set_sizing(true, SizeMode::Fill, cx);
+        assert_eq!(app.doc.find(rect).unwrap().sizing.width.mode, SizeMode::Fill);
+        assert!(!app.field_enabled(FieldId::W), "Fill w read-only");
+        // inner 616 - ellipse160 - text320 - gaps32 = 104.
+        assert_eq!(app.doc.find(rect).unwrap().w, 104.0);
+        assert_eq!(app.history.undo_depth(), 6);
+        // Save/reopen preserves intent + resolved geometry.
+        let json = app.doc.to_json().unwrap();
+        let mut back = Document::from_json(&json).unwrap();
+        back.relayout();
+        assert_eq!(back.find(frame).unwrap().layout.unwrap().gap, 16.0);
+        assert_eq!(back.find(rect).unwrap().w, 104.0);
+        // Disable preserves geometry, 1 undo; undo/redo round-trip.
+        app.selection = vec![frame];
+        let before: Vec<(f32, f32, f32, f32)> = [rect, ellipse]
+            .iter()
+            .map(|id| {
+                let n = app.doc.find(*id).unwrap();
+                (n.x, n.y, n.w, n.h)
+            })
+            .collect();
+        app.toggle_auto_layout(cx);
+        assert_eq!(app.doc.find(frame).unwrap().layout, None);
+        assert_eq!(app.history.undo_depth(), 7);
+        app.relayout(cx);
+        for (id, geom) in [rect, ellipse].iter().zip(before.iter()) {
+            let n = app.doc.find(*id).unwrap();
+            assert_eq!((n.x, n.y, n.w, n.h), *geom, "geometry preserved id {id}");
+        }
+        app.undo(cx);
+        assert!(app.doc.find(frame).unwrap().layout.is_some());
+        app.redo(cx);
+        assert_eq!(app.doc.find(frame).unwrap().layout, None);
+    });
+}

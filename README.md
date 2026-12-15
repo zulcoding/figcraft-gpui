@@ -118,6 +118,13 @@ packages are wiped — re-install them with `./restore-deps.sh`
   cancels, Tab/Shift+Tab moves between fields, invalid input stays
   open with an error instead of reaching the document. One undo entry
   per commit; unchanged commits record nothing.
+- **Auto-layout** (RFC 0001): select a frame and enable it in
+  Properties — direction (horizontal/vertical), gap, per-side padding,
+  main/cross alignment, and per-axis **Fixed/Hug/Fill** sizing
+  selectors for any node. Managed children show read-only x/y (and
+  w/h unless Fixed); disabling preserves geometry. One undo per
+  committed edit; intent round-trips in `.craft.json` schema v2.
+  See `examples/auto-layout.craft.json`.
 - **Align/distribute**: Properties buttons or Alt+A/D/W/S (edges),
   Alt+H/V (centers), Alt+Shift+H/V (distribute, 3+ nodes). Reference:
   selection bbox for 2+ nodes, parent frame for a single node.
@@ -155,7 +162,7 @@ packages are wiped — re-install them with `./restore-deps.sh`
 
 ## Explicitly out of scope for this MVP
 
-- Auto-layout
+- Wrap/grid layout, absolute-positioned children in auto frames
 - Components / variants / styles
 - Vector networks / pen tool / boolean ops
 - Prototyping / interactions

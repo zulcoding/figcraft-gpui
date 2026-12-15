@@ -195,6 +195,47 @@ impl Document {
         }
     }
 
+    /// Properties rect edit translated into intent (RFC §4.2/§9):
+    /// managed x/y is layout-owned and kept; a freeform child's
+    /// offset follows the new position; w/h only change on axes
+    /// whose effective sizing is Fixed (incl. unsupported Hug).
+    pub fn set_rect_intent(&mut self, id: u64, x: f32, y: f32, w: f32, h: f32) {
+        let parent = self
+            .parent_id(id)
+            .and_then(|pid| self.find(pid))
+            .map(|p| (p.layout.is_some(), p.x, p.y));
+        let Some(n) = self.find_mut(id) else {
+            return;
+        };
+        match parent {
+            Some((true, _, _)) => {} // managed: position is cache
+            Some((false, px, py)) => {
+                n.x = x;
+                n.y = y;
+                n.offset = Some(Point {
+                    x: x - px,
+                    y: y - py,
+                });
+            }
+            None => {
+                n.x = x;
+                n.y = y;
+            }
+        }
+        let hug_supported =
+            (n.kind == NodeKind::Frame && n.layout.is_some()) || n.kind == NodeKind::Text;
+        if n.sizing.width.mode == SizeMode::Fixed
+            || (n.sizing.width.mode == SizeMode::Hug && !hug_supported)
+        {
+            n.w = w.max(1.0);
+        }
+        if n.sizing.height.mode == SizeMode::Fixed
+            || (n.sizing.height.mode == SizeMode::Hug && !hug_supported)
+        {
+            n.h = h.max(1.0);
+        }
+    }
+
     pub fn set_fill(&mut self, id: u64, fill: Color) {
         if let Some(n) = self.find_mut(id) {
             n.fill = fill;
