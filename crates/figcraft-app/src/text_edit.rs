@@ -21,166 +21,30 @@
 #[allow(unused_imports)]
 use crate::*;
 use gpui::{ClipboardItem, EntityInputHandler, TestSupportExt, TextRun, UTF16Selection};
-use std::ops::Range;
-use unicode_segmentation::UnicodeSegmentation;
+use std::ops::{Deref, DerefMut, Range};
 
 pub(crate) struct TextEditSession {
     pub(crate) id: u64,
     pub(crate) original: String,
-    pub(crate) buffer: String,
-    /// Cursor and selection anchor as byte offsets on char boundaries.
-    pub(crate) cursor: usize,
-    pub(crate) anchor: usize,
+    /// Shared input primitive (buffer/cursor/selection/marked/undo).
+    pub(crate) input: TextInput,
     /// Node was created by this session (T tool): cancel removes it,
     /// commit's undo snapshot predates its creation.
     pub(crate) is_new: bool,
     /// Document before the session (before creation when `is_new`).
     pub(crate) snapshot: Document,
-    /// IME composition (preedit) range in buffer bytes, if composing.
-    /// Marked text lives in the buffer (rendered underlined) but is
-    /// not final: cancel removes it, commit/unmark keeps it.
-    pub(crate) marked: Option<Range<usize>>,
-    /// Session-local undo/redo of buffer edits (Ctrl+Z mid-edit must
-    /// not touch document history). One entry per edit operation;
-    /// composition updates coalesce into the entry that started it.
-    pub(crate) undo_stack: Vec<BufferSnapshot>,
-    pub(crate) redo_stack: Vec<BufferSnapshot>,
 }
 
-#[derive(Clone)]
-pub(crate) struct BufferSnapshot {
-    buffer: String,
-    cursor: usize,
-    anchor: usize,
-    marked: Option<Range<usize>>,
-}
-
-impl TextEditSession {
-    pub(crate) fn selection_range(&self) -> (usize, usize) {
-        if self.anchor <= self.cursor {
-            (self.anchor, self.cursor)
-        } else {
-            (self.cursor, self.anchor)
-        }
-    }
-    fn delete_selection(&mut self) -> bool {
-        let (a, b) = self.selection_range();
-        if a == b {
-            return false;
-        }
-        self.buffer.replace_range(a..b, "");
-        self.cursor = a;
-        self.anchor = a;
-        true
-    }
-    fn insert(&mut self, text: &str) {
-        self.delete_selection();
-        self.buffer.insert_str(self.cursor, text);
-        self.cursor += text.len();
-        self.anchor = self.cursor;
-    }
-    fn move_cursor(&mut self, to: usize, extend: bool) {
-        self.cursor = to.min(self.buffer.len());
-        if !extend {
-            self.anchor = self.cursor;
-        }
-    }
-    /// Grapheme-cluster boundaries: emoji ZWJ sequences, flags,
-    /// skin tones and combining marks move/delete as one unit.
-    fn prev_boundary(&self, from: usize) -> usize {
-        self.buffer[..from]
-            .grapheme_indices(true)
-            .next_back()
-            .map(|(i, _)| i)
-            .unwrap_or(0)
-    }
-    fn next_boundary(&self, from: usize) -> usize {
-        self.buffer[from..]
-            .grapheme_indices(true)
-            .nth(1)
-            .map(|(i, _)| from + i)
-            .unwrap_or(self.buffer.len())
-    }
-    fn snap_boundary(&self, at: usize) -> usize {
-        let at = at.min(self.buffer.len());
-        if at == 0 || at == self.buffer.len() {
-            return at;
-        }
-        let mut prev = 0;
-        for (i, _) in self.buffer.grapheme_indices(true) {
-            if i > at {
-                break;
-            }
-            prev = i;
-        }
-        prev
-    }
-    fn snapshot_buffer(&self) -> BufferSnapshot {
-        BufferSnapshot {
-            buffer: self.buffer.clone(),
-            cursor: self.cursor,
-            anchor: self.anchor,
-            marked: self.marked.clone(),
-        }
-    }
-    fn restore_buffer(&mut self, snap: BufferSnapshot) {
-        self.buffer = snap.buffer;
-        self.cursor = snap.cursor;
-        self.anchor = snap.anchor;
-        self.marked = snap.marked;
-    }
-    /// Record pre-edit state for session undo. Call before mutating.
-    fn push_undo(&mut self) {
-        self.undo_stack.push(self.snapshot_buffer());
-        if self.undo_stack.len() > 100 {
-            self.undo_stack.remove(0);
-        }
-        self.redo_stack.clear();
-    }
-    pub(crate) fn session_undo(&mut self) -> bool {
-        let Some(snap) = self.undo_stack.pop() else {
-            return false;
-        };
-        let current = self.snapshot_buffer();
-        self.redo_stack.push(current);
-        self.restore_buffer(snap);
-        true
-    }
-    pub(crate) fn session_redo(&mut self) -> bool {
-        let Some(snap) = self.redo_stack.pop() else {
-            return false;
-        };
-        let current = self.snapshot_buffer();
-        self.undo_stack.push(current);
-        self.restore_buffer(snap);
-        true
-    }
-    fn selected_text(&self) -> String {
-        let (a, b) = self.selection_range();
-        self.buffer[a..b].to_string()
+impl Deref for TextEditSession {
+    type Target = TextInput;
+    fn deref(&self) -> &TextInput {
+        &self.input
     }
 }
-
-/// UTF-16 offset (platform IME/clipboard convention) -> byte offset,
-/// snapped to a grapheme boundary.
-fn utf16_to_byte(text: &str, utf16: usize) -> usize {
-    let mut units = 0usize;
-    for (i, ch) in text.char_indices() {
-        if units >= utf16 {
-            return i;
-        }
-        units += ch.len_utf16();
+impl DerefMut for TextEditSession {
+    fn deref_mut(&mut self) -> &mut TextInput {
+        &mut self.input
     }
-    text.len()
-}
-fn byte_to_utf16(text: &str, byte: usize) -> usize {
-    text[..byte.min(text.len())]
-        .chars()
-        .map(|c| c.len_utf16())
-        .sum()
-}
-fn range_to_utf16(text: &str, range: Range<usize>) -> Range<usize> {
-    byte_to_utf16(text, range.start)..byte_to_utf16(text, range.end)
 }
 
 impl CraftApp {
@@ -198,19 +62,13 @@ impl CraftApp {
             return;
         }
         let original = node.text.clone();
-        let end = original.len();
         self.selection = vec![id];
         self.text_edit = Some(TextEditSession {
             id,
-            buffer: original.clone(),
+            input: TextInput::new(original.clone()),
             original,
-            cursor: end,
-            anchor: end,
             is_new,
             snapshot,
-            marked: None,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
         });
         self.status = "Editing text — Enter/click outside to commit, Esc to cancel".to_string();
         cx.notify();
@@ -269,7 +127,12 @@ impl CraftApp {
     /// Shape one buffer line with the real GPUI text layout (same
     /// font the overlay div renders with), for cursor hit-testing
     /// and IME candidate bounds. No fixed-width assumption (PR #13).
-    fn shape_editor_line(&self, window: &Window, line: &str, font_px: f32) -> gpui::ShapedLine {
+    pub(crate) fn shape_editor_line(
+        &self,
+        window: &Window,
+        line: &str,
+        font_px: f32,
+    ) -> gpui::ShapedLine {
         let style = window.text_style();
         let run = TextRun {
             len: line.len(),
@@ -631,16 +494,49 @@ impl CraftApp {
 }
 
 // ---------------------------------------------------------------------------
-// Native text input / IME (PR #10). Registered during canvas paint
-// while editing; inactive (accepts_text_input=false) otherwise, so
-// canvas shortcuts and the internal node clipboard keep working.
-// All platform ranges are UTF-16; buffer ranges are bytes snapped
-// to grapheme boundaries.
+// Native text input / IME (PR #10 canvas, PR #17 Properties fields).
+// One EntityInputHandler for the app, dispatched to whichever input
+// is active: the canvas session wins, else the active Properties
+// field. Registration happens during paint (canvas editor rect /
+// field bounds), inactive otherwise so canvas shortcuts and the
+// internal node clipboard keep working. All platform ranges are
+// UTF-16; buffer ranges are bytes snapped to grapheme boundaries.
 // ---------------------------------------------------------------------------
+
+impl CraftApp {
+    pub(crate) fn active_input(&self) -> Option<&TextInput> {
+        if let Some(s) = &self.text_edit {
+            return Some(&s.input);
+        }
+        self.active_field.map(|id| &self.fields[id.idx()].input)
+    }
+    pub(crate) fn active_input_mut(&mut self) -> Option<&mut TextInput> {
+        if self.text_edit.is_some() {
+            return self.text_edit.as_mut().map(|s| &mut s.input);
+        }
+        match self.active_field {
+            Some(id) => Some(&mut self.fields[id.idx()].input),
+            None => None,
+        }
+    }
+    /// Text destined for a Properties field is single-line and, for
+    /// numeric/hex fields, restricted to characters that can ever
+    /// validate — IME/paste cannot smuggle in junk. Canvas text is
+    /// untouched (multi-line).
+    fn sanitize_incoming(&self, text: &str) -> String {
+        if self.text_edit.is_some() {
+            return text.to_string();
+        }
+        match self.active_field {
+            Some(id) => sanitize_field_text(id, text),
+            None => text.to_string(),
+        }
+    }
+}
 
 impl EntityInputHandler for CraftApp {
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        self.text_edit.is_some()
+        self.active_input().is_some()
     }
 
     fn text_for_range(
@@ -650,12 +546,9 @@ impl EntityInputHandler for CraftApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let s = self.text_edit.as_ref()?;
-        let start = s.snap_boundary(utf16_to_byte(&s.buffer, range_utf16.start));
-        let end = s.snap_boundary(utf16_to_byte(&s.buffer, range_utf16.end));
-        let (start, end) = (start.min(end), start.max(end));
-        *adjusted_range = Some(range_to_utf16(&s.buffer, start..end));
-        Some(s.buffer[start..end].to_string())
+        let (text, adjusted) = self.active_input()?.text_for_range_utf16(range_utf16);
+        *adjusted_range = Some(adjusted);
+        Some(text)
     }
 
     fn selected_text_range(
@@ -664,12 +557,8 @@ impl EntityInputHandler for CraftApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let s = self.text_edit.as_ref()?;
-        let (a, b) = s.selection_range();
-        Some(UTF16Selection {
-            range: range_to_utf16(&s.buffer, a..b),
-            reversed: s.cursor < s.anchor,
-        })
+        let (range, reversed) = self.active_input()?.selected_range_utf16();
+        Some(UTF16Selection { range, reversed })
     }
 
     fn marked_text_range(
@@ -677,13 +566,12 @@ impl EntityInputHandler for CraftApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        let s = self.text_edit.as_ref()?;
-        s.marked.clone().map(|r| range_to_utf16(&s.buffer, r))
+        self.active_input()?.marked_range_utf16()
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(s) = &mut self.text_edit {
-            s.marked = None;
+        if let Some(input) = self.active_input_mut() {
+            input.marked = None;
         }
         cx.notify();
     }
@@ -695,27 +583,11 @@ impl EntityInputHandler for CraftApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(s) = &mut self.text_edit else {
-            return;
-        };
-        let target = match range_utf16 {
-            Some(r) => {
-                let a = s.snap_boundary(utf16_to_byte(&s.buffer, r.start));
-                let b = s.snap_boundary(utf16_to_byte(&s.buffer, r.end));
-                a.min(b)..a.max(b)
-            }
-            // No explicit range: replace composition if present,
-            // else the selection (platform commit semantics).
-            None => s.marked.clone().unwrap_or_else(|| {
-                let (a, b) = s.selection_range();
-                a..b
-            }),
-        };
-        s.push_undo();
-        s.buffer.replace_range(target.clone(), text);
-        s.cursor = target.start + text.len();
-        s.anchor = s.cursor;
-        s.marked = None;
+        let text = self.sanitize_incoming(text);
+        if let Some(input) = self.active_input_mut() {
+            input.replace_range_utf16(range_utf16, &text);
+        }
+        self.clear_field_error();
         cx.notify();
     }
 
@@ -727,46 +599,13 @@ impl EntityInputHandler for CraftApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(s) = &mut self.text_edit else {
-            return;
-        };
-        let was_composing = s.marked.is_some();
-        let target = match range_utf16 {
-            Some(r) => {
-                let a = s.snap_boundary(utf16_to_byte(&s.buffer, r.start));
-                let b = s.snap_boundary(utf16_to_byte(&s.buffer, r.end));
-                a.min(b)..a.max(b)
-            }
-            None => s.marked.clone().unwrap_or_else(|| {
-                let (a, b) = s.selection_range();
-                a..b
-            }),
-        };
-        // Composition updates coalesce: only the first preedit of a
-        // composition records a session-undo entry.
-        if !was_composing {
-            s.push_undo();
+        // Sanitising can shrink the marked text; the platform's
+        // selected-range is then clamped inside replace_and_mark.
+        let text = self.sanitize_incoming(new_text);
+        if let Some(input) = self.active_input_mut() {
+            input.replace_and_mark_utf16(range_utf16, &text, new_selected_range);
         }
-        s.buffer.replace_range(target.clone(), new_text);
-        let marked_end = target.start + new_text.len();
-        s.marked = if new_text.is_empty() {
-            None
-        } else {
-            Some(target.start..marked_end)
-        };
-        match new_selected_range {
-            // Relative to the marked text start, in UTF-16 units.
-            Some(sel) => {
-                let a = utf16_to_byte(new_text, sel.start) + target.start;
-                let b = utf16_to_byte(new_text, sel.end) + target.start;
-                s.anchor = s.snap_boundary(a.min(marked_end));
-                s.cursor = s.snap_boundary(b.min(marked_end));
-            }
-            None => {
-                s.cursor = marked_end;
-                s.anchor = marked_end;
-            }
-        }
+        self.clear_field_error();
         cx.notify();
     }
 
@@ -777,6 +616,20 @@ impl EntityInputHandler for CraftApp {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.text_edit.is_none() {
+            // Properties field: anchor at the field's painted bounds,
+            // x from the shaped single line (14px = text_sm).
+            let id = self.active_field?;
+            let (fx, fy, _fw, fh) = self.fields[id.idx()].bounds.get();
+            let buffer = self.fields[id.idx()].input.buffer.clone();
+            let byte = utf16_to_byte(&buffer, range_utf16.start).min(buffer.len());
+            let shaped = self.shape_editor_line(window, &buffer, 14.0);
+            let x = fx + 8.0 + f32p(shaped.x_for_index(byte));
+            return Some(Bounds::new(
+                point(px(x), px(fy)),
+                size(px(8.0), px(fh.max(20.0))),
+            ));
+        }
         // Candidate-window anchor from the actual shaped layout
         // (PR #13, replaces the monospace estimate): x of the range
         // start on its line, y of that line, both zoom-scaled.
@@ -807,6 +660,17 @@ impl EntityInputHandler for CraftApp {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.text_edit.is_none() {
+            let id = self.active_field?;
+            let (fx, _fy, _fw, _fh) = self.fields[id.idx()].bounds.get();
+            let buffer = self.fields[id.idx()].input.buffer.clone();
+            let shaped = self.shape_editor_line(window, &buffer, 14.0);
+            let byte = shaped
+                .closest_index_for_x(px(f32p(point.x) - fx - 8.0))
+                .min(buffer.len());
+            let input = &self.fields[id.idx()].input;
+            return Some(byte_to_utf16(&buffer, input.snap_boundary(byte)));
+        }
         let (ox, oy, _, _) = self.canvas_rect.get();
         let byte = self.text_offset_at(window, f32p(point.x) - ox, f32p(point.y) - oy)?;
         let s = self.text_edit.as_ref()?;
@@ -819,11 +683,8 @@ impl EntityInputHandler for CraftApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(s) = &mut self.text_edit {
-            let a = s.snap_boundary(utf16_to_byte(&s.buffer, range_utf16.start));
-            let b = s.snap_boundary(utf16_to_byte(&s.buffer, range_utf16.end));
-            s.anchor = a;
-            s.cursor = b;
+        if let Some(input) = self.active_input_mut() {
+            input.set_selected_range_utf16(range_utf16);
         }
         cx.notify();
     }
@@ -833,8 +694,6 @@ impl EntityInputHandler for CraftApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        self.text_edit
-            .as_ref()
-            .map(|s| byte_to_utf16(&s.buffer, s.buffer.len()))
+        self.active_input().map(|i| i.length_utf16())
     }
 }

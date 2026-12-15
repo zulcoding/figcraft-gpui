@@ -110,7 +110,14 @@ packages are wiped — re-install them with `./restore-deps.sh`
   Ctrl+Shift+] / Ctrl+Shift+[ for front/back). Every operation is a
   single undo step.
 - Properties panel edits name, x, y, w, h, fill colour (swatches + hex
-  field), and text content for text nodes.
+  field), and text content for text nodes. Fields are full text inputs
+  (shared primitive with the canvas editor): click selects all, cursor/
+  selection, native IME composition, OS clipboard, session undo;
+  Enter commits (validated: finite numbers, w/h >= 1, non-empty name,
+  `#rrggbb` hex; decimal comma and `px` suffix accepted), Escape
+  cancels, Tab/Shift+Tab moves between fields, invalid input stays
+  open with an error instead of reaching the document. One undo entry
+  per commit; unchanged commits record nothing.
 - **Align/distribute**: Properties buttons or Alt+A/D/W/S (edges),
   Alt+H/V (centers), Alt+Shift+H/V (distribute, 3+ nodes). Reference:
   selection bbox for 2+ nodes, parent frame for a single node.
