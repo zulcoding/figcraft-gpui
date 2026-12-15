@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "PNG export for Figcraft-GPUI (SVG -> resvg + tiny-skia), isolated from figcraft-doc"
 license = "MIT OR Apache-2.0"
+publish = false
 
 [dependencies]
 figcraft-doc = { path = "../figcraft-doc" }

@@ -1,0 +1,57 @@
+# cargo-deny policy (PR #18 dependency audit). See DEPENDENCIES.md.
+# Checked in CI by .github/workflows/supply-chain.yml (PR, main, weekly).
+
+[graph]
+# Linux x86_64 is the only shipped target; auditing every platform's
+# deps (windows/macos/wasm trees in the lockfile) adds noise, not signal.
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = false
+no-default-features = false
+
+[advisories]
+# RustSec vulnerabilities / unsound / notices: error (cargo-deny
+# defaults; yanked = warn, unmaintained = workspace, so deep
+# transitive crates do not break CI). Ignores, if ever needed, must carry a reason
+# and an expiry and be reviewed in the PR that adds them.
+ignore = []
+
+[licenses]
+# Strong/library copyleft (GPL/AGPL/LGPL/EPL) is denied by omission;
+# file-level MPL-2.0 is allowed for the font/text stack. This project
+# ships MIT OR Apache-2.0 binaries.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "0BSD",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CC0-1.0",
+    "BSL-1.0",
+    "MPL-2.0",
+    "OpenSSL",
+    "Unlicense",
+]
+confidence-threshold = 0.8
+unused-allowed-license = "warn"
+
+[bans]
+# 88 duplicate names in the 858-package lockfile, almost all from
+# gpui-kit shipping two backends (gpui 0.3 + gpui-fast) — see
+# DEPENDENCIES.md. Warn, don't block, until upstream converges;
+# new duplicates still surface in CI logs for review.
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace path deps carry no version by design.
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
