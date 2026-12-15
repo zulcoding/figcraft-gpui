@@ -184,3 +184,11 @@ Repository: https://github.com/zulcoding/figcraft-gpui — public, anyone
 can open issues and comment on / review pull requests. See
 [CONTRIBUTING.md](CONTRIBUTING.md) for workflow, verification, and
 review rules.
+
+## Linux alpha release
+
+`scripts/package-linux.sh` builds the portable
+`figcraft-0.1.0-alpha.1-linux-x86_64.tar.gz` (+ `.sha256`) with binary,
+README, licenses, and `examples/welcome.craft.json`; see
+[RELEASE.md](RELEASE.md) for runtime dependencies, smoke procedure, and
+known limitations. Linux x86_64 only; Windows/macOS unverified.

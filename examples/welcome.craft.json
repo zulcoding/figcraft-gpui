@@ -1,0 +1,78 @@
+{
+    "next_id": 5,
+    "nodes": [
+        {
+            "children": [
+                {
+                    "children": [],
+                    "fill": {
+                        "a": 255,
+                        "b": 246,
+                        "g": 130,
+                        "r": 59
+                    },
+                    "font_size": 16.0,
+                    "h": 140.0,
+                    "id": 2,
+                    "kind": "Rectangle",
+                    "name": "Rectangle 1",
+                    "text": "",
+                    "w": 200.0,
+                    "x": 140.0,
+                    "y": 120.0
+                },
+                {
+                    "children": [],
+                    "fill": {
+                        "a": 255,
+                        "b": 11,
+                        "g": 158,
+                        "r": 245
+                    },
+                    "font_size": 16.0,
+                    "h": 160.0,
+                    "id": 3,
+                    "kind": "Ellipse",
+                    "name": "Ellipse 1",
+                    "text": "",
+                    "w": 160.0,
+                    "x": 400.0,
+                    "y": 140.0
+                },
+                {
+                    "children": [],
+                    "fill": {
+                        "a": 255,
+                        "b": 231,
+                        "g": 228,
+                        "r": 228
+                    },
+                    "font_size": 16.0,
+                    "h": 40.0,
+                    "id": 4,
+                    "kind": "Text",
+                    "name": "Text 1",
+                    "text": "Hello, Figcraft GPUI",
+                    "w": 320.0,
+                    "x": 140.0,
+                    "y": 320.0
+                }
+            ],
+            "fill": {
+                "a": 255,
+                "b": 46,
+                "g": 42,
+                "r": 42
+            },
+            "font_size": 16.0,
+            "h": 480.0,
+            "id": 1,
+            "kind": "Frame",
+            "name": "Frame 1",
+            "text": "",
+            "w": 640.0,
+            "x": 100.0,
+            "y": 80.0
+        }
+    ]
+}

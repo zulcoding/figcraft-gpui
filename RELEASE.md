@@ -1,0 +1,74 @@
+# Figcraft GPUI — Linux alpha 0.1.0-alpha.1
+
+Native Rust + GPUI Kit design canvas. **Linux x86_64 only** for this alpha;
+Windows/macOS are not built or verified yet — no support claim.
+
+## Run
+
+```sh
+tar xzf figcraft-0.1.0-alpha.1-linux-x86_64.tar.gz
+cd figcraft-0.1.0-alpha.1-linux-x86_64
+./figcraft-gpui --version          # version + git commit
+./figcraft-gpui examples/welcome.craft.json
+```
+
+No Rust toolchain needed to run the archive. Save/load/export write
+`document.craft.json` / `document.svg` / `document.png` in the current
+working directory (Ctrl+S / Ctrl+O / Ctrl+E / Ctrl+Shift+E).
+
+## Runtime dependencies (system libraries)
+
+The default archive is Wayland + X11 and links (verify with
+`ldd ./figcraft-gpui`): glibc, libxkbcommon + **libxkbcommon-x11**,
+libwayland-client, libX11/libxcb, fontconfig/freetype, Vulkan loader
+(`libvulkan.so.1`) with a working GPU driver or lavapipe
+(`mesa-vulkan-drivers`). Debian/Ubuntu packages: `libxkbcommon0
+libxkbcommon-x11-0 libwayland-client0 libx11-6 libxcb1 libfontconfig1
+libfreetype6 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core` (a font
+such as DejaVu/Noto is needed for text in PNG export).
+
+A Wayland-only build (`scripts/package-linux.sh --wayland-only`, i.e.
+`--no-default-features`) drops the X11 libraries entirely.
+
+## Build from source / packaging
+
+Rust 1.100.1 (see `rust-toolchain.toml`). Release profile is in the
+workspace `Cargo.toml`: opt-level 3, thin LTO, codegen-units 1, symbols
+stripped, panic unwind.
+
+```sh
+scripts/package-linux.sh            # dist/*.tar.gz + .sha256
+scripts/package-linux.sh --wayland-only
+```
+
+The script stamps the git short SHA into `--version` output and the
+archive `VERSION` file. It does not publish anything.
+
+## Smoke procedure (release gate)
+
+1. Extract the archive to a clean directory, run `./figcraft-gpui
+   --version` (no toolchain on PATH).
+2. X11: launch under Xvfb or a desktop, create a rectangle + text,
+   edit text inline, Ctrl+S, quit, relaunch with
+   `./figcraft-gpui document.craft.json`, Ctrl+Shift+E, check
+   `document.png` exists.
+3. Wayland: launch in a native Wayland session/compositor (not
+   XWayland), repeat create/edit; screenshot the compositor.
+4. Open `examples/welcome.craft.json` — 4 nodes, no data loss.
+
+## Known limitations (alpha)
+
+- No auto-layout, components/variants, vector pen, prototyping,
+  multiplayer, or `.fig` import.
+- PNG export is whole-document, fixed 2x transparent from the UI;
+  no font installed ⇒ blank text in PNG.
+- IME composition is implemented via the platform input handler but
+  not yet smoke-tested with a real CJK input method (fcitx5/ibus).
+- Clicking inside the text editor does not yet reposition the cursor
+  per character; properties fields have no IME.
+- Node copy/paste uses an internal clipboard (text uses the OS
+  clipboard); documents are single-file `.craft.json` in the CWD.
+- Driver screenshot (`--features driver`) is not implemented on Linux
+  by the platform; use compositor screenshots for visual evidence.
+- Performance is not benchmarked yet; no speed/RAM claims vs other
+  editors.

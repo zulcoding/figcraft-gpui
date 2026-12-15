@@ -140,7 +140,38 @@ impl Render for CraftApp {
     }
 }
 
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const GIT_SHA: &str = match option_env!("FIGCRAFT_GIT_SHA") {
+    Some(sha) => sha,
+    None => "unknown",
+};
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut initial: Option<(figcraft_doc::Document, String)> = None;
+    for arg in &args {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                println!("figcraft-gpui {VERSION} ({GIT_SHA})");
+                return;
+            }
+            "--help" | "-h" => {
+                println!("figcraft-gpui {VERSION} ({GIT_SHA})\n\nUsage: figcraft-gpui [FILE.craft.json]\n       figcraft-gpui --version");
+                return;
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("unknown option: {flag} (try --help)");
+                std::process::exit(2);
+            }
+            path => match figcraft_doc::Document::load(std::path::Path::new(path)) {
+                Ok(doc) => initial = Some((doc, format!("Loaded {path}"))),
+                Err(e) => {
+                    eprintln!("failed to load {path}: {e}");
+                    std::process::exit(2);
+                }
+            },
+        }
+    }
     application()
         .with_assets(assets::Assets)
         .run(|cx: &mut App| {
@@ -153,7 +184,10 @@ fn main() {
                 },
                 cx,
                 |window, cx| {
-                    let view = cx.new(|cx| CraftApp::new(cx));
+                    let view = cx.new(|cx| match initial {
+                        Some((doc, status)) => CraftApp::with_document(cx, doc, &status),
+                        None => CraftApp::new(cx),
+                    });
                     let handle = view.read(cx).focus_handle.clone();
                     window.focus(&handle, cx);
                     view

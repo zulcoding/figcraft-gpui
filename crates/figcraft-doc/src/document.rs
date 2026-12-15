@@ -407,4 +407,18 @@ mod tests {
         assert!(svg.contains(&format!("<clipPath id=\"clip-{frame}\">")));
         assert!(svg.contains(&format!("clip-path=\"url(#clip-{frame})\"")));
     }
+    #[test]
+    fn shipped_example_fixture_loads_without_loss() {
+        // examples/welcome.craft.json doubles as the legacy-format fixture:
+        // it must load and round-trip byte-semantically (same nodes/ids).
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/welcome.craft.json"
+        );
+        let doc = Document::load(std::path::Path::new(path)).expect("example loads");
+        assert_eq!(doc.node_count(), 4);
+        assert_eq!(doc.next_id, 5);
+        let again = Document::from_json(&doc.to_json().unwrap()).expect("round-trip");
+        assert_eq!(doc, again);
+    }
 }
