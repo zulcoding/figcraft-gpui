@@ -493,7 +493,7 @@ fn ctrl_shift_e_exports_png_file(cx: &mut TestAppContext) {
         ev.keystroke.modifiers.shift = true;
         app.on_key_down(&ev, window, cx);
         assert!(
-            app.status.contains("Exported PNG (2x)"),
+            app.status.contains("Exported PNG (document, 2x)"),
             "status: {}",
             app.status
         );
