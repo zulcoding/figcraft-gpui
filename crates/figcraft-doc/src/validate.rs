@@ -228,4 +228,17 @@ mod tests {
         let back = Document::from_json(&doc.to_json().unwrap()).unwrap();
         assert_eq!(back.find(c).unwrap().offset.unwrap().x, 0.01);
     }
+    #[test]
+    fn axis_edit_preserves_other_axis_offset() {
+        let mut doc = Document::new();
+        let f = doc.create(NodeKind::Frame, 1_000_000.0, 0.0, 400.0, 300.0);
+        let c = doc
+            .create_child(f, NodeKind::Rectangle, 1_000_000.0, 10.0, 50.0, 50.0)
+            .unwrap();
+        doc.find_mut(c).unwrap().offset = Some(crate::Point { x: 0.01, y: 10.0 });
+        doc.move_node(c, 0.0, 1.0);
+        let back = Document::from_json(&doc.to_json().unwrap()).unwrap();
+        let o = back.find(c).unwrap().offset.unwrap();
+        assert_eq!((o.x, o.y), (0.01, 11.0));
+    }
 }

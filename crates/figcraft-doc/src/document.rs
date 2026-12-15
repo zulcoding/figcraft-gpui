@@ -321,19 +321,18 @@ impl Document {
                 match parent {
                     None => n.offset = None,
                     Some((true, px, py)) => {
-                        // Preserve offset intent when cache is consistent
-                        // with reconstructed origin (Astra B2: f32 cache
-                        // cannot represent small offsets at large origin).
-                        let consistent = n.offset.is_some_and(|o| {
-                            (px + f64::from(o.x)) as f32 == n.x
-                                && (py + f64::from(o.y)) as f32 == n.y
-                        });
-                        if !consistent {
-                            n.offset = Some(Point {
-                                x: (f64::from(n.x) - px) as f32,
-                                y: (f64::from(n.y) - py) as f32,
-                            });
+                        // Preserve per axis (Astra B2): f32 cache cannot
+                        // represent small offsets at large origins.
+                        fn sync(origin: f64, cached: f32, old: Option<f32>) -> f32 {
+                            match old {
+                                Some(o) if (origin + f64::from(o)) as f32 == cached => o,
+                                _ => (f64::from(cached) - origin) as f32,
+                            }
                         }
+                        n.offset = Some(Point {
+                            x: sync(px, n.x, n.offset.map(|o| o.x)),
+                            y: sync(py, n.y, n.offset.map(|o| o.y)),
+                        });
                     }
                     Some((false, _, _)) => n.offset = None,
                 }
