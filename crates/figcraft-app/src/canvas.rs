@@ -27,6 +27,7 @@ pub(crate) struct PaintData {
     pub(crate) zoom: f32,
     pub(crate) preview: Option<(NodeKind, (f32, f32, f32, f32))>,
     pub(crate) marquee: Option<(f32, f32, f32, f32)>,
+    pub(crate) guides: Vec<SnapGuide>,
 }
 
 // ---------------------------------------------------------------------------
@@ -119,8 +120,10 @@ impl CraftApp {
                     } else if !self.selection.contains(&hit) {
                         self.selection = vec![hit];
                     }
+                    let orig_bbox = self.selection_bbox().unwrap_or((wx, wy, 0.0, 0.0));
                     self.drag = Drag::Move {
-                        last_world: (wx, wy),
+                        start_world: (wx, wy),
+                        orig_bbox,
                         snapshot: self.doc.clone(),
                     };
                 } else {
@@ -171,6 +174,11 @@ impl CraftApp {
             return;
         }
         let top_ids = self.top_level_selection();
+        let snap_on = self.snap_enabled && !ev.modifiers.alt;
+        let snap_targets = if snap_on { self.snap_targets() } else { Vec::new() };
+        let snap_threshold = 6.0 / self.zoom;
+        let cur_bbox = self.selection_bbox();
+        let mut new_guides: Vec<SnapGuide> = Vec::new();
         match &mut self.drag {
             Drag::None | Drag::TextSelect => return,
             Drag::Pan { last } => {
@@ -181,12 +189,32 @@ impl CraftApp {
             Drag::Create { cur, .. } => {
                 *cur = (wx, wy);
             }
-            Drag::Move { last_world, .. } => {
-                let dx = wx - last_world.0;
-                let dy = wy - last_world.1;
-                *last_world = (wx, wy);
-                for id in &top_ids {
-                    self.doc.move_node(*id, dx, dy);
+            Drag::Move {
+                start_world,
+                orig_bbox,
+                ..
+            } => {
+                // Proposed bbox from drag start (not incremental), so
+                // snapping cannot oscillate between nearby targets.
+                let proposed = (
+                    orig_bbox.0 + (wx - start_world.0),
+                    orig_bbox.1 + (wy - start_world.1),
+                    orig_bbox.2,
+                    orig_bbox.3,
+                );
+                let (mut corr_x, mut corr_y) = (0.0, 0.0);
+                if snap_on {
+                    let (dx, dy, guides) = snap_move(proposed, &snap_targets, snap_threshold);
+                    corr_x = dx;
+                    corr_y = dy;
+                    new_guides = guides;
+                }
+                if let Some(cur) = cur_bbox {
+                    let mx = proposed.0 + corr_x - cur.0;
+                    let my = proposed.1 + corr_y - cur.1;
+                    for id in &top_ids {
+                        self.doc.move_node(*id, mx, my);
+                    }
                 }
             }
             Drag::Resize {
@@ -231,6 +259,33 @@ impl CraftApp {
                     }
                     h = 1.0;
                 }
+                if snap_on {
+                    // Snap only the moving edge(s) to target lines.
+                    let (ml2, mt2, mr2, mb2) = (ml, mt, mr, mb);
+                    let probe = (
+                        if ml2 { x } else if mr2 { x + w } else { x },
+                        if mt2 { y } else if mb2 { y + h } else { y },
+                        0.0,
+                        0.0,
+                    );
+                    let (dx, dy, guides) = snap_move(probe, &snap_targets, snap_threshold);
+                    if ml2 && w - dx >= 1.0 {
+                        x += dx;
+                        w -= dx;
+                    } else if mr2 && w + dx >= 1.0 {
+                        w += dx;
+                    }
+                    if mt2 && h - dy >= 1.0 {
+                        y += dy;
+                        h -= dy;
+                    } else if mb2 && h + dy >= 1.0 {
+                        h += dy;
+                    }
+                    new_guides = guides
+                        .into_iter()
+                        .filter(|g| (g.vertical && (ml2 || mr2)) || (!g.vertical && (mt2 || mb2)))
+                        .collect();
+                }
                 let id = *id;
                 self.doc.set_rect(id, x, y, w, h);
             }
@@ -238,6 +293,7 @@ impl CraftApp {
                 *cur = (wx, wy);
             }
         }
+        self.guides = new_guides;
         cx.notify();
     }
     pub(crate) fn canvas_mouse_up(
@@ -268,6 +324,7 @@ impl CraftApp {
             }
             _ => {}
         }
+        self.guides.clear();
         let drag = std::mem::replace(&mut self.drag, Drag::None);
         match drag {
             Drag::None | Drag::Pan { .. } | Drag::TextSelect => {}
@@ -487,6 +544,7 @@ impl CraftApp {
             zoom,
             preview,
             marquee,
+            guides: self.guides.clone(),
         };
 
         // Text nodes are real text elements positioned over the canvas.
@@ -818,6 +876,23 @@ pub(crate) fn paint_canvas(bounds: Bounds<Pixels>, data: &PaintData, window: &mu
             accent,
             Default::default(),
         ));
+    }
+
+    // Smart guides (magenta, 1px) while a move/resize drag snaps.
+    let guide_color = rgb(0xff00ff);
+    for g in &data.guides {
+        let b = if g.vertical {
+            Bounds {
+                origin: point(px(sx(g.pos) - 0.5), px(sy(g.start))),
+                size: size(px(1.0), px((g.end - g.start) * zoom)),
+            }
+        } else {
+            Bounds {
+                origin: point(px(sx(g.start)), px(sy(g.pos) - 0.5)),
+                size: size(px((g.end - g.start) * zoom), px(1.0)),
+            }
+        };
+        window.paint_quad(fill(b, guide_color));
     }
 }
 

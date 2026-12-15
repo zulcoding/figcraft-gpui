@@ -4,6 +4,7 @@
 //! hit-testing, undo/redo, serialization and SVG export can be tested
 //! without a window.
 
+mod align;
 mod color;
 mod document;
 mod edit;
@@ -13,6 +14,7 @@ mod history;
 mod node;
 mod svg;
 
+pub use align::{selection_bbox, snap_move, Align, Distribute, SnapGuide};
 pub use color::Color;
 pub use document::Document;
 pub use edit::{Clipboard, ZOrder, DUPLICATE_OFFSET};

@@ -65,6 +65,25 @@ impl CraftApp {
             )
             .child(self.field(id, display, cx))
     }
+
+    pub(crate) fn align_button(&self, label: &str, align: Align, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id(format!("align-{label}"))
+            .px_2().h(px(24.0)).flex().items_center().justify_center()
+            .rounded_md().bg(rgb(0x3f3f46)).text_color(rgb(TEXT)).text_xs()
+            .child(label.to_string())
+            .hover(|this| this.bg(rgb(0x52525b)))
+            .on_click(cx.listener(move |this, _, _, cx| this.align_selection(align, cx)))
+    }
+    pub(crate) fn distribute_button(&self, label: &str, dir: Distribute, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id(format!("distribute-{label}"))
+            .px_2().h(px(24.0)).flex().items_center().justify_center()
+            .rounded_md().bg(rgb(0x3f3f46)).text_color(rgb(TEXT)).text_xs()
+            .child(label.to_string())
+            .hover(|this| this.bg(rgb(0x52525b)))
+            .on_click(cx.listener(move |this, _, _, cx| this.distribute_selection(dir, cx)))
+    }
     pub(crate) fn render_properties(&self, cx: &mut Context<Self>) -> Div {
         let mut panel = div()
             .w(px(264.0))
@@ -82,6 +101,27 @@ impl CraftApp {
                     .text_color(rgb(TEXT))
                     .child("Properties".to_string()),
             );
+
+
+        if !self.selection.is_empty() {
+            panel = panel
+                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("Align (Alt+A/D/W/S/H/V)".to_string()))
+                .child(div().flex().flex_row().gap_1()
+                    .child(self.align_button("Left", Align::Left, cx))
+                    .child(self.align_button("Center", Align::CenterX, cx))
+                    .child(self.align_button("Right", Align::Right, cx)))
+                .child(div().flex().flex_row().gap_1()
+                    .child(self.align_button("Top", Align::Top, cx))
+                    .child(self.align_button("Middle", Align::CenterY, cx))
+                    .child(self.align_button("Bottom", Align::Bottom, cx)));
+            if self.selection.len() >= 3 {
+                panel = panel.child(div().flex().flex_row().gap_1()
+                    .child(self.distribute_button("Dist H", Distribute::Horizontal, cx))
+                    .child(self.distribute_button("Dist V", Distribute::Vertical, cx)));
+            }
+            panel = panel.child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(
+                format!("Snapping {} (Alt+G toggle, Alt-drag bypass)", if self.snap_enabled { "on" } else { "off" })));
+        }
 
         match self.single_selection() {
             Some(sel) => {

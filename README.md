@@ -111,6 +111,11 @@ packages are wiped — re-install them with `./restore-deps.sh`
   single undo step.
 - Properties panel edits name, x, y, w, h, fill colour (swatches + hex
   field), and text content for text nodes.
+- **Align/distribute**: Properties buttons or Alt+A/D/W/S (edges),
+  Alt+H/V (centers), Alt+Shift+H/V (distribute, 3+ nodes). Reference:
+  selection bbox for 2+ nodes, parent frame for a single node.
+  **Smart guides** snap move/resize edges+centers within 6 screen px
+  (zoom-independent); Alt-drag bypasses, Alt+G toggles. One undo each.
 - **Inline text editing**: click with the Text tool (or drag a box) to
   create a text node and type immediately; double-click a text node to
   edit it in place. Cursor/selection (click to position from the actual text layout,
