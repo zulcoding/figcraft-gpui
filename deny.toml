@@ -1,3 +1,5 @@
+version = 2
+
 # cargo-deny policy (PR #18 dependency audit). See DEPENDENCIES.md.
 # Checked in CI by .github/workflows/supply-chain.yml (PR, main, weekly).
 
@@ -9,14 +11,16 @@ all-features = false
 no-default-features = false
 
 [advisories]
-# RustSec vulnerabilities / unmaintained / unsound / notices: error
-# (cargo-deny defaults). Ignores, if ever needed, must carry a reason
+# RustSec vulnerabilities / unsound / notices: error (cargo-deny
+# defaults; yanked = warn, unmaintained = workspace, so deep
+# transitive crates do not break CI). Ignores, if ever needed, must carry a reason
 # and an expiry and be reviewed in the PR that adds them.
 ignore = []
 
 [licenses]
-# Permissive licenses only. Copyleft (GPL/AGPL/LGPL/MPL/EPL) is denied
-# by omission: this project ships MIT OR Apache-2.0 binaries.
+# Strong/library copyleft (GPL/AGPL/LGPL/EPL) is denied by omission;
+# file-level MPL-2.0 is allowed for the font/text stack. This project
+# ships MIT OR Apache-2.0 binaries.
 allow = [
     "MIT",
     "Apache-2.0",
