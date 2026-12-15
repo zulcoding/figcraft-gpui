@@ -386,6 +386,15 @@ impl CraftApp {
         cx.notify();
     }
     pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
+        // Mid-edit undo is session-local; document history is only
+        // touched by the single commit entry.
+        if self.text_edit.is_some() {
+            if let Some(s) = &mut self.text_edit {
+                s.session_undo();
+            }
+            cx.notify();
+            return;
+        }
         if self.history.undo(&mut self.doc) {
             self.prune_selection();
             self.status = "Undo".to_string();
@@ -395,6 +404,13 @@ impl CraftApp {
         cx.notify();
     }
     pub(crate) fn redo(&mut self, cx: &mut Context<Self>) {
+        if self.text_edit.is_some() {
+            if let Some(s) = &mut self.text_edit {
+                s.session_redo();
+            }
+            cx.notify();
+            return;
+        }
         if self.history.redo(&mut self.doc) {
             self.prune_selection();
             self.status = "Redo".to_string();

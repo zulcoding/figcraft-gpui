@@ -1802,6 +1802,7 @@ dependencies = [
  "figcraft-doc",
  "figcraft-export",
  "gpui-kit",
+ "unicode-segmentation",
 ]
 
 [[package]]

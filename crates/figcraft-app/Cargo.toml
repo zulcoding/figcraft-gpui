@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 figcraft-doc = { path = "../figcraft-doc" }
 figcraft-export = { path = "../figcraft-export" }
+unicode-segmentation = "1.14"
 # Spike F1: GPUI Kit 1.0 facade (official GPUI backend).
 # Alias keeps existing `gpui::` call sites unchanged; gpui_kit re-exports GPUI.
 # gpui-pre (official backend) must be explicit with default-features=false:

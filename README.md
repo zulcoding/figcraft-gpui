@@ -117,6 +117,12 @@ packages are wiped — re-install them with `./restore-deps.sh`
   Enter or click-outside commits, Escape cancels; one editing session
   (creation included) is a single undo step, and cancelling a new node
   leaves nothing behind. Tool shortcut letters type while editing.
+  Native IME composition (preedit underlined, Escape cancels the
+  composition first, Enter commits it first) via GPUI's
+  `EntityInputHandler`; grapheme-safe cursor/delete (emoji, flags,
+  combining marks); OS clipboard plain text with Ctrl+C/X/V inside
+  the editor (node copy/paste stays internal outside editing);
+  Ctrl+Z/Y mid-edit is session-local undo/redo.
 - Export: **SVG** (`document.svg`, Ctrl+E / toolbar button), with frame
   children clipped via `<clipPath>`; **PNG** (`document.png`,
   Ctrl+Shift+E / toolbar button) at **2x scale, transparent
@@ -141,8 +147,8 @@ packages are wiped — re-install them with `./restore-deps.sh`
 - Prototyping / interactions
 - Multiplayer / collaboration / CRDT sync
 - `.fig` import (or any Figma file import)
-- IME/composition and OS clipboard for text (inline editing uses
-  platform character input only; native IME is the next step)
+- Rich text / mixed styles in the inline editor (plain text only;
+  click-inside does not yet reposition the cursor per character)
 
 ## Performance
 
