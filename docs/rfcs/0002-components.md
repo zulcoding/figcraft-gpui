@@ -748,10 +748,13 @@ geometry semantics.
 
 ### 10.2 Load validation (reject with clear error, never panic)
 
-- Schema version > 3, or version inconsistent with payload in the
-  direction that would lose data (payload present but version < 3 is
-  *accepted* and re-derived — version is derived, not authoritative,
-  exactly as v2 behaves today).
+- Schema version 0 or > 3; component payload present with
+  `schema_version < 3` (rejected, fail-loud, exactly as v2 rejects
+  layout payload in a v1 document today — `validate.rs`); layout
+  payload with version 1 likewise. Version is derived on save, but a
+  too-low version on load means the file was written by something
+  that did not understand the payload, and silently accepting it
+  risks dropping intent.
 - Duplicate component ids, duplicate variant ids within a component,
   `default_variant` not in variants, empty variants list.
 - Duplicate component names; duplicate axis names; axis with no
