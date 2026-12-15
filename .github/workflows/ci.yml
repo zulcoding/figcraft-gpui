@@ -110,3 +110,132 @@ jobs:
 
       - name: cargo test
         run: cargo test --workspace --locked ${{ matrix.features }}
+
+  # PR #12 distribution hardening: build release archives in CI
+  # (no local Rust builds), upload as workflow artifacts. This does
+  # NOT publish a GitHub Release; publishing stays a separate,
+  # Rizky-approved step.
+  package:
+    name: package (${{ matrix.variant }})
+    needs: check-test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: default
+            args: ""
+            x11_dev: true
+          - variant: wayland-only
+            args: "--wayland-only"
+            x11_dev: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install GPUI Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libfreetype-dev libvulkan1 \
+            libwayland-dev libxkbcommon-dev mesa-vulkan-drivers
+          if [ "${{ matrix.x11_dev }}" = "true" ]; then
+            sudo apt-get install -y --no-install-recommends \
+              libx11-dev libx11-xcb-dev libxkbcommon-x11-dev
+          else
+            sudo apt-get remove -y libxkbcommon-x11-dev libx11-dev libx11-xcb-dev || true
+          fi
+      - name: Install Rust (rust-toolchain.toml)
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          cache: false
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Package archive
+        run: scripts/package-linux.sh ${{ matrix.args }}
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: figcraft-linux-${{ matrix.variant }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  # Clean-distro smoke: fresh ubuntu:24.04 container, runtime
+  # packages only (no Rust, no -dev), extract CI-built archives.
+  clean-distro:
+    name: clean-distro smoke (ubuntu:24.04)
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    container: ubuntu:24.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Install runtime dependencies only
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates file fonts-dejavu-core libfontconfig1 \
+            libfreetype6 libvulkan1 libwayland-client0 libx11-6 \
+            libxcb1 libxkbcommon0 libxkbcommon-x11-0 \
+            mesa-vulkan-drivers xvfb cage
+          if command -v cargo >/dev/null; then echo "ERROR: cargo present"; exit 1; fi
+          echo "no Rust toolchain in clean container"
+      - name: Smoke both archives
+        run: |
+          set -eu
+          ls -lh artifacts/
+          for tarball in artifacts/*.tar.gz; do
+            echo "== $tarball"
+            (cd artifacts && sha256sum -c "$(basename "$tarball").sha256")
+            rm -rf smoke && mkdir smoke
+            tar xzf "$tarball" -C smoke --strip-components=1
+            cat smoke/VERSION
+            if ldd smoke/figcraft-gpui | grep -q "not found"; then
+              echo "ERROR: unresolved shared libraries"; ldd smoke/figcraft-gpui; exit 1
+            fi
+            ldd smoke/figcraft-gpui
+            ./smoke/figcraft-gpui --version
+            ./smoke/figcraft-gpui --help >/dev/null
+            if ./smoke/figcraft-gpui /nonexistent.craft.json 2>/dev/null; then
+              echo "ERROR: bad file arg should fail"; exit 1
+            fi
+          done
+      - name: X11 launch smoke (default archive, Xvfb)
+        run: |
+          set -eu
+          rm -rf smoke && mkdir smoke
+          tar xzf artifacts/figcraft-0.1.0-alpha.1-linux-x86_64.tar.gz -C smoke --strip-components=1
+          timeout 10 xvfb-run -a ./smoke/figcraft-gpui smoke/examples/welcome.craft.json &
+          pid=$!
+          sleep 6
+          if ! kill -0 $pid 2>/dev/null; then echo "ERROR: app exited early (X11)"; wait $pid; exit 1; fi
+          kill $pid; echo "X11 launch smoke PASS"
+      - name: Wayland launch smoke (wayland-only archive, cage)
+        run: |
+          set -eu
+          rm -rf smoke && mkdir smoke
+          tar xzf artifacts/figcraft-0.1.0-alpha.1-linux-x86_64-wayland-only.tar.gz -C smoke --strip-components=1
+          if ldd smoke/figcraft-gpui | grep -qi xkbcommon-x11; then
+            echo "ERROR: wayland-only links libxkbcommon-x11"; exit 1
+          fi
+          export XDG_RUNTIME_DIR="$(mktemp -d)"; chmod 700 "$XDG_RUNTIME_DIR"
+          export WLR_BACKENDS=headless WLR_RENDERER=pixman LIBSEAT_BACKEND=noop
+          unset DISPLAY
+          timeout 15 cage -- ./smoke/figcraft-gpui smoke/examples/welcome.craft.json &
+          pid=$!
+          sleep 8
+          if ! kill -0 $pid 2>/dev/null; then echo "ERROR: app exited early (Wayland)"; wait $pid; exit 1; fi
+          kill $pid; echo "Wayland launch smoke PASS"
