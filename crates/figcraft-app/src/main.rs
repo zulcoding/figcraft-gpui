@@ -15,9 +15,9 @@ mod text_edit;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use figcraft_doc::{
     clamp_point_to_rect, combine_clip, handle_position, hit_handle, normalize_rect, selection_bbox,

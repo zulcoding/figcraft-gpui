@@ -187,6 +187,7 @@ pub(crate) struct CraftApp {
     pub(crate) canvas_rect: Rc<Cell<(f32, f32, f32, f32)>>,
     /// Shaped-text size cache for Hug measurement (text, font bits).
     pub(crate) measure_cache: Rc<RefCell<HashMap<(String, u32), (f32, f32)>>>,
+}
 
 /// GPUI-backed text measurer (RFC §7): shaped line width with the
 /// default font (same font canvas text renders with), line height
