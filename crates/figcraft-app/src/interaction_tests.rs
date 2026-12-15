@@ -1217,3 +1217,22 @@ fn field_number_parser_and_sanitiser() {
     assert_eq!(sanitize_field_text(FieldId::Hex, "#12zz34"), "#1234");
     assert_eq!(sanitize_field_text(FieldId::Name, "a\nb"), "ab");
 }
+
+#[gpui::test]
+fn auto_layout_example_relayouts_before_hit_test(cx: &mut TestAppContext) {
+    // Stale serialized cache (children at 0,0) must resolve before
+    // hit-testing/export read geometry (RFC §4.2, PR22).
+    let json = include_str!("../../../examples/auto-layout.craft.json");
+    let doc = Document::from_json(json).expect("example parses");
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, _window, cx| {
+        app.relayout(cx);
+        let fill = app.doc.find(5).unwrap();
+        // Row inner width 372-24=348; fixed 80 + dot 56 + gaps 24.
+        assert_eq!((fill.x, fill.w), (248.0, 188.0));
+        assert_eq!(app.doc.hit_test(260.0, 220.0), Some(5));
+        let title = app.doc.find(2).unwrap();
+        assert!(title.w > 100.0, "hug title shaped, w={}", title.w);
+        assert!(app.doc.to_svg().contains("x=\"248.0\""));
+    });
+}

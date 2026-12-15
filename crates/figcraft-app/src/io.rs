@@ -17,6 +17,7 @@ impl CraftApp {
             .join(SVG_FILE)
     }
     pub(crate) fn save(&mut self, cx: &mut Context<Self>) {
+        self.relayout(cx);
         let path = Self::doc_path();
         match self.doc.save(&path) {
             Ok(()) => self.status = format!("Saved to {}", path.display()),
@@ -29,6 +30,8 @@ impl CraftApp {
         match Document::load(&path) {
             Ok(doc) => {
                 self.doc = doc;
+                // First paint must show resolved geometry (RFC §8.4).
+                self.relayout(cx);
                 self.selection.clear();
                 self.history = History::new();
                 self.status = format!("Loaded {}", path.display());
@@ -43,6 +46,9 @@ impl CraftApp {
             .join(PNG_FILE)
     }
     pub(crate) fn export_svg(&mut self, cx: &mut Context<Self>) {
+        // Export reads materialized resolved rects, never re-layouts
+        // with a different measurer (RFC §7).
+        self.relayout(cx);
         let path = Self::svg_path();
         let (svg, scope) = if self.selection.is_empty() {
             (self.doc.to_svg(), "document")
@@ -61,6 +67,7 @@ impl CraftApp {
     /// PNG export at the toolbar scale (1x/2x/3x) and background
     /// (transparent/solid white); selection/frame if selected.
     pub(crate) fn export_png(&mut self, cx: &mut Context<Self>) {
+        self.relayout(cx);
         let path = Self::png_path();
         let options = figcraft_export::PngOptions::new(self.export_scale).with_background(
             if self.export_solid_bg {

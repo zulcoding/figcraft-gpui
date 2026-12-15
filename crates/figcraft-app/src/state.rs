@@ -185,6 +185,75 @@ pub(crate) struct CraftApp {
     pub(crate) guides: Vec<SnapGuide>,
     /// Last known canvas rect in window coords: (origin_x, origin_y, w, h).
     pub(crate) canvas_rect: Rc<Cell<(f32, f32, f32, f32)>>,
+    /// Shaped-text size cache for Hug measurement (text, font bits).
+    pub(crate) measure_cache: Rc<RefCell<HashMap<(String, u32), (f32, f32)>>>,
+
+/// GPUI-backed text measurer (RFC §7): shaped line width with the
+/// default font (same font canvas text renders with), line height
+/// 1.3x font size matching the editor overlay. Cached per
+/// (text, font_size) so per-frame relayout does not reshape.
+pub(crate) struct GpuiMeasurer {
+    text_system: Arc<TextSystem>,
+    cache: Rc<RefCell<HashMap<(String, u32), (f32, f32)>>>,
+}
+
+impl TextMeasurer for GpuiMeasurer {
+    fn measure(&self, text: &str, font_size: f32) -> (f32, f32) {
+        let fs = if font_size.is_finite() && font_size > 0.0 {
+            font_size
+        } else {
+            16.0
+        };
+        let key = (text.to_string(), fs.to_bits());
+        if let Some(v) = self.cache.borrow().get(&key) {
+            return *v;
+        }
+        let mut width = 0.0f32;
+        let lines: Vec<&str> = text.split('\n').collect();
+        for line in &lines {
+            if line.is_empty() {
+                continue;
+            }
+            let run = TextRun {
+                len: line.len(),
+                font: Font::default(),
+                color: Default::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped =
+                self.text_system
+                    .shape_line(line.to_string().into(), px(fs), &[run], None);
+            width = width.max(f32p(shaped.x_for_index(line.len())));
+        }
+        let size = (width, lines.len() as f32 * fs * 1.3);
+        self.cache.borrow_mut().insert(key, size);
+        size
+    }
+}
+
+impl CraftApp {
+    /// Recompute resolved geometry when the document carries layout
+    /// intent (RFC §4.2). Called before paint, hit-testing after a
+    /// commit, save and export — no path reads stale cache. Freeform
+    /// documents skip entirely. Debug builds assert idempotence.
+    pub(crate) fn relayout(&mut self, cx: &App) {
+        if !self.doc.has_layout() {
+            return;
+        }
+        let measurer = GpuiMeasurer {
+            text_system: cx.text_system(),
+            cache: self.measure_cache.clone(),
+        };
+        self.doc.relayout_with(&measurer);
+        #[cfg(debug_assertions)]
+        {
+            let once = self.doc.clone();
+            self.doc.relayout_with(&measurer);
+            debug_assert_eq!(self.doc, once, "relayout must be idempotent");
+        }
+    }
 }
 
 impl CraftApp {
@@ -223,6 +292,7 @@ impl CraftApp {
             export_solid_bg: false,
             guides: Vec::new(),
             canvas_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
+            measure_cache: Rc::new(RefCell::new(HashMap::new())),
         }
     }
 

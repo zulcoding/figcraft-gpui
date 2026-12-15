@@ -192,7 +192,12 @@ fn measure(node: &Node, measurer: &dyn TextMeasurer) -> Measured {
     } else {
         None
     };
-    let text = if node.kind == NodeKind::Text {
+    // Skip shaping when neither axis can consume intrinsic text size
+    // (Fixed/Fixed): PR21 Astra P3, avoids GPUI shaping cost in PR22.
+    let needs_text = node.kind == NodeKind::Text
+        && (node.sizing.width.mode != SizeMode::Fixed
+            || node.sizing.height.mode != SizeMode::Fixed);
+    let text = if needs_text {
         let (w, h) = measurer.measure(&node.text, node.font_size);
         Some((sanitize_measured(w), sanitize_measured(h)))
     } else {
@@ -238,20 +243,14 @@ fn effective_size(node: &Node, measured: &Measured) -> (f64, f64) {
 
 /// Phase B: write resolved cache for `node` at unrounded working
 /// `origin` with working `size`, then arrange/recurse children.
-fn arrange(
-    node: &mut Node,
-    measured: &Measured,
-    origin: (f64, f64),
-    size: (f64, f64),
-    measurer: &dyn TextMeasurer,
-) {
+fn arrange(node: &mut Node, measured: &Measured, origin: (f64, f64), size: (f64, f64)) {
     node.x = materialize_origin(origin.0);
     node.y = materialize_origin(origin.1);
     node.w = materialize_size(size.0);
     node.h = materialize_size(size.1);
 
     if is_auto_frame(node) {
-        arrange_auto(node, measured, origin, size, measurer);
+        arrange_auto(node, measured, origin, size);
     } else {
         // Freeform (or leaf with stray children): child origin is
         // parent working origin + offset intent (§5.4).
@@ -262,18 +261,12 @@ fn arrange(
                 origin.1 + finite_or_zero(offset.y),
             );
             let child_size = effective_size(child, cm);
-            arrange(child, cm, child_origin, child_size, measurer);
+            arrange(child, cm, child_origin, child_size);
         }
     }
 }
 
-fn arrange_auto(
-    node: &mut Node,
-    measured: &Measured,
-    origin: (f64, f64),
-    size: (f64, f64),
-    measurer: &dyn TextMeasurer,
-) {
+fn arrange_auto(node: &mut Node, measured: &Measured, origin: (f64, f64), size: (f64, f64)) {
     let layout = node.layout.expect("auto frame");
     let horizontal = layout.axis == Axis::Horizontal;
     let pad = layout.padding;
@@ -416,11 +409,21 @@ fn arrange_auto(
                 (cross_sizes[i], main_sizes[i]),
             )
         };
-        arrange(child, cm, child_origin, child_size, measurer);
+        arrange(child, cm, child_origin, child_size);
     }
 }
 
 impl Document {
+    /// True when any node carries layout/sizing intent, so the app
+    /// must relayout before paint/hit-test/export (RFC §4.2). Freeform
+    /// documents skip relayout entirely (zero behavior change).
+    pub fn has_layout(&self) -> bool {
+        fn walk(n: &Node) -> bool {
+            n.layout.is_some() || !n.sizing.is_default() || n.children.iter().any(walk)
+        }
+        self.nodes.iter().any(walk)
+    }
+
     /// Recompute resolved geometry from layout intent with the
     /// approximate default measurer (RFC §6/§7). Prefer
     /// [`Document::relayout_with`] with a real measurer in the app.
@@ -445,7 +448,7 @@ impl Document {
                 finite_or_zero(node.y).clamp(-MAX_ORIGIN, MAX_ORIGIN),
             );
             let size = effective_size(node, m);
-            arrange(node, m, origin, size, measurer);
+            arrange(node, m, origin, size);
         }
     }
 }
@@ -1017,5 +1020,47 @@ mod tests {
                 geom(&d, 1).2
             );
         }
+    }
+    #[test]
+    fn fixed_fixed_text_is_not_measured() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let counting = |t: &str, fs: f32| {
+            calls.set(calls.get() + 1);
+            FakeTextMeasurer.measure(t, fs)
+        };
+        let mut hug = text(3, "hug", 16.0);
+        set_sizing(&mut hug, AxisSizing::hug(), AxisSizing::fixed());
+        let frame = auto_frame(
+            1,
+            Axis::Horizontal,
+            300.0,
+            100.0,
+            vec![text(2, "fixed", 16.0), hug],
+        );
+        let mut d = doc(vec![frame]);
+        assert!(d.has_layout());
+        d.relayout_with(&counting);
+        assert_eq!(calls.get(), 1, "only Hug text shaped");
+        assert!(!doc(vec![rect(9, 10.0, 10.0)]).has_layout());
+    }
+
+    #[test]
+    fn nested_resolved_geometry_agrees_hit_test_and_svg() {
+        // Stale cache (all zero origins) -> relayout -> hit-test and
+        // SVG export read the same resolved rects (RFC §4/§7).
+        let inner = auto_frame(2, Axis::Vertical, 80.0, 60.0, vec![rect(4, 40.0, 20.0)]);
+        let mut outer = auto_frame(1, Axis::Horizontal, 300.0, 120.0, vec![rect(3, 50.0, 50.0), inner]);
+        outer.x = 100.0;
+        outer.y = 50.0;
+        outer.layout.as_mut().unwrap().gap = 10.0;
+        outer.layout.as_mut().unwrap().padding = Insets::uniform(10.0);
+        let mut d = doc(vec![outer]);
+        d.relayout_with(&FakeTextMeasurer);
+        assert_eq!(geom(&d, 2), (170.0, 60.0, 80.0, 60.0));
+        assert_eq!(geom(&d, 4), (170.0, 60.0, 40.0, 20.0));
+        assert_eq!(d.hit_test(175.0, 65.0), Some(4));
+        let svg = d.to_svg();
+        assert!(svg.contains("x=\"170.0\""), "svg uses resolved x: {svg}");
     }
 }

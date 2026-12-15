@@ -98,6 +98,8 @@ impl CraftApp {
         } else {
             self.status = "Text unchanged".to_string();
         }
+        // Hug container resizes once on commit (RFC §7), one undo.
+        self.relayout(cx);
         cx.notify();
     }
 
