@@ -583,9 +583,15 @@ impl EntityInputHandler for CraftApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let raw_empty = text.is_empty();
         let text = self.sanitize_incoming(text);
-        if let Some(input) = self.active_input_mut() {
-            input.replace_range_utf16(range_utf16, &text);
+        // A fully-rejected keystroke (e.g. "g" in a numeric field)
+        // must not wipe the select-all buffer; genuine empty commits
+        // (raw empty) still replace.
+        if raw_empty || !text.is_empty() {
+            if let Some(input) = self.active_input_mut() {
+                input.replace_range_utf16(range_utf16, &text);
+            }
         }
         self.clear_field_error();
         cx.notify();
@@ -602,8 +608,10 @@ impl EntityInputHandler for CraftApp {
         // Sanitising can shrink the marked text; the platform's
         // selected-range is then clamped inside replace_and_mark.
         let text = self.sanitize_incoming(new_text);
-        if let Some(input) = self.active_input_mut() {
-            input.replace_and_mark_utf16(range_utf16, &text, new_selected_range);
+        if new_text.is_empty() || !text.is_empty() {
+            if let Some(input) = self.active_input_mut() {
+                input.replace_and_mark_utf16(range_utf16, &text, new_selected_range);
+            }
         }
         self.clear_field_error();
         cx.notify();

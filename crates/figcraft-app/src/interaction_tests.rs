@@ -1111,6 +1111,9 @@ fn properties_numeric_and_hex_validation(cx: &mut TestAppContext) {
         app.selection = vec![rect];
         // Decimal comma + px suffix, sanitised junk dropped.
         app.activate_field(FieldId::X, window, cx);
+        // Fully-rejected keystroke must not wipe select-all buffer.
+        type_text(app, window, cx, "g");
+        assert_eq!(app.fields[FieldId::X.idx()].input.buffer, "140");
         type_text(app, window, cx, "12,5px!");
         assert_eq!(app.fields[FieldId::X.idx()].input.buffer, "12,5px");
         app.field_key_down(FieldId::X, &key("enter"), window, cx);

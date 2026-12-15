@@ -899,16 +899,19 @@ impl CraftApp {
                 if !cut.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(cut));
                 }
+                self.clear_field_error();
                 cx.stop_propagation();
                 cx.notify();
             }
             "v" if ctrl => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
                     let text = sanitize_field_text(id, &text);
-                    let input = &mut self.fields[id.idx()].input;
-                    input.push_undo();
-                    input.marked = None;
-                    input.insert(&text);
+                    if !text.is_empty() {
+                        let input = &mut self.fields[id.idx()].input;
+                        input.push_undo();
+                        input.marked = None;
+                        input.insert(&text);
+                    }
                 }
                 self.clear_field_error();
                 cx.stop_propagation();
