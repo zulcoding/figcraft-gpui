@@ -1406,3 +1406,184 @@ fn layout_interactions_reorder_resize_guards_cancel(cx: &mut TestAppContext) {
         assert!(!app.doc.is_managed(ellipse));
     });
 }
+
+// --- PR #26 synthetic IME matrix + auto-layout text hug ------------------
+// Synthetic = EntityInputHandler calls exactly as a platform IME would
+// make them. This does NOT prove a real IBus/Fcitx5 session works;
+// see docs/IME-VERIFICATION.md (status: unverified).
+
+#[gpui::test]
+fn ime_matrix_utf16_surrogate_ranges_and_selection(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.set_tool(Tool::Text, cx);
+        app.canvas_mouse_down(&down(800.0, 100.0), window, cx);
+        app.canvas_mouse_up(&up(800.0, 100.0), window, cx);
+        // A(1) + 日(1) + 😀(2 surrogate) + e+combining(2) = 6 UTF-16.
+        type_text(app, window, cx, "A日😀e\u{301}");
+        assert_eq!(app.text_length_utf16(window, cx), Some(6));
+        // text_for_range inside the surrogate pair adjusts to grapheme.
+        let mut adj = None;
+        let t = app.text_for_range(3..4, &mut adj, window, cx).unwrap();
+        assert_eq!(t, "😀");
+        assert_eq!(adj, Some(2..4));
+        // Reversed selection reports reversed=true, range normalised.
+        #[allow(clippy::reversed_empty_ranges)]
+        app.set_selected_text_range(6..0, window, cx);
+        let sel = app.selected_text_range(false, window, cx).unwrap();
+        assert_eq!(sel.range, 0..6);
+        assert!(sel.reversed);
+        // Upper endpoint inside surrogate pair still covers emoji
+        // (Astra P2), reversed and partial ranges too.
+        #[allow(clippy::reversed_empty_ranges)]
+        for r in [2..3, 3..2, 1..3] {
+            let mut a2 = None;
+            let got = app.text_for_range(r.clone(), &mut a2, window, cx).unwrap();
+            assert!(got.contains('😀'), "range {r:?} got {got:?}");
+        }
+        // Replacement over 2..3 replaces emoji, not inserts before.
+        app.replace_text_in_range(Some(2..3), "X", window, cx);
+        assert_eq!(app.text_edit.as_ref().unwrap().buffer, "A日Xe\u{301}");
+        app.on_key_down(&ctrl_key("z"), window, cx);
+        // Zero-width insertion inside combining grapheme deletes
+        // nothing (Astra P2): e+acute survives, X lands before it.
+        app.replace_text_in_range(Some(5..5), "X", window, cx);
+        assert_eq!(app.text_edit.as_ref().unwrap().buffer, "A日😀Xe\u{301}");
+        app.on_key_down(&ctrl_key("z"), window, cx);
+        // Out-of-range selection clamps, never panics.
+        app.set_selected_text_range(0..999, window, cx);
+        assert_eq!(
+            app.selected_text_range(false, window, cx).unwrap().range,
+            0..6
+        );
+        app.on_key_down(&key("escape"), window, cx);
+    });
+}
+
+#[gpui::test]
+fn ime_matrix_mark_selected_range_unmark_empty_mark(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let text = id_of_kind(app, NodeKind::Text);
+        let snap = app.doc.clone();
+        app.begin_text_edit(text, false, snap, cx);
+        app.on_key_down(&key("end"), window, cx);
+        // Composition with inner selection (candidate segment focus).
+        app.replace_and_mark_text_in_range(None, "にほんご", Some(0..2), window, cx);
+        let s = app.text_edit.as_ref().unwrap();
+        assert_eq!(s.selected_text(), "にほ");
+        assert!(s.marked.is_some());
+        // Empty mark clears composition text, session survives.
+        app.replace_and_mark_text_in_range(None, "", None, window, cx);
+        let s = app.text_edit.as_ref().unwrap();
+        assert_eq!(s.buffer, "Hello, Figcraft GPUI");
+        assert!(s.marked.is_none());
+        // Unmark keeps preedit as final buffer text.
+        app.replace_and_mark_text_in_range(None, "日本", None, window, cx);
+        app.unmark_text(window, cx);
+        let s = app.text_edit.as_ref().unwrap();
+        assert_eq!(s.buffer, "Hello, Figcraft GPUI日本");
+        assert!(s.marked.is_none());
+        assert_eq!(app.marked_text_range(window, cx), None);
+        // Session undo coalesces: one undo drops whole composition.
+        app.on_key_down(&ctrl_key("z"), window, cx);
+        assert_eq!(
+            app.text_edit.as_ref().unwrap().buffer,
+            "Hello, Figcraft GPUI"
+        );
+        assert_eq!(app.history.undo_depth(), 0, "doc history untouched");
+        app.on_key_down(&key("escape"), window, cx);
+        assert_eq!(app.history.undo_depth(), 0);
+    });
+}
+
+#[gpui::test]
+fn ime_matrix_numeric_field_sanitises_composition(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let rect = id_of_kind(app, NodeKind::Rectangle);
+        app.selection = vec![rect];
+        app.activate_field(FieldId::X, window, cx);
+        // Fully-rejected composition must not wipe select-all buffer.
+        app.replace_and_mark_text_in_range(None, "日本", None, window, cx);
+        assert_eq!(app.fields[FieldId::X.idx()].input.buffer, "140");
+        assert!(app.fields[FieldId::X.idx()].input.marked.is_none());
+        // Mixed composition keeps only valid numeric chars, marked.
+        app.replace_and_mark_text_in_range(None, "1a2", None, window, cx);
+        let f = &app.fields[FieldId::X.idx()].input;
+        assert_eq!(f.buffer, "12");
+        assert!(f.marked.is_some());
+        app.replace_text_in_range(None, "12", window, cx);
+        app.field_key_down(FieldId::X, &key("enter"), window, cx);
+        assert_eq!(app.doc.find(rect).unwrap().x, 12.0);
+        assert_eq!(app.history.undo_depth(), 1);
+    });
+}
+
+#[gpui::test]
+fn ime_commit_hug_text_resizes_once_one_undo(cx: &mut TestAppContext) {
+    let json = include_str!("../../../examples/auto-layout.craft.json");
+    let doc = Document::from_json(json).expect("example parses");
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.relayout(cx);
+        let before_w = app.doc.find(2).unwrap().w;
+        let snap = app.doc.clone();
+        app.begin_text_edit(2, false, snap, cx);
+        app.on_key_down(&ctrl_key("a"), window, cx);
+        // Marked preedit: buffer changes, document geometry must not.
+        app.replace_and_mark_text_in_range(None, "日本語のタイトルです", None, window, cx);
+        assert_eq!(
+            app.doc.find(2).unwrap().w,
+            before_w,
+            "no hug during preedit"
+        );
+        assert_eq!(app.doc.find(2).unwrap().text, "Auto-layout resolved");
+        app.replace_text_in_range(None, "日本語のタイトルです", window, cx);
+        app.on_key_down(&key("enter"), window, cx);
+        assert_eq!(app.doc.find(2).unwrap().text, "日本語のタイトルです");
+        let after_w = app.doc.find(2).unwrap().w;
+        assert!(
+            after_w > 0.0 && (after_w - before_w).abs() > 1.0,
+            "hug {before_w}->{after_w}"
+        );
+        assert_eq!(app.history.undo_depth(), 1, "IME commit = one undo");
+        app.undo(cx);
+        assert_eq!(app.doc.find(2).unwrap().text, "Auto-layout resolved");
+        app.relayout(cx);
+        assert!((app.doc.find(2).unwrap().w - before_w).abs() < 0.01);
+        app.redo(cx);
+        assert_eq!(app.doc.find(2).unwrap().text, "日本語のタイトルです");
+    });
+}
+
+#[gpui::test]
+fn ime_multiline_bounds_second_line(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.set_tool(Tool::Text, cx);
+        app.canvas_mouse_down(&down(800.0, 100.0), window, cx);
+        app.canvas_mouse_up(&up(800.0, 100.0), window, cx);
+        type_text(app, window, cx, "Satu\n");
+        app.replace_and_mark_text_in_range(None, "日本", None, window, cx);
+        // Candidate anchor on line 2 (below line 1), finite size.
+        let b = app
+            .bounds_for_range(5..7, Bounds::default(), window, cx)
+            .unwrap();
+        assert!(
+            f32p(b.origin.y) > 100.0,
+            "line2 anchor y={}",
+            f32p(b.origin.y)
+        );
+        assert!(f32p(b.size.width) > 0.0 && f32p(b.size.height) > 0.0);
+        app.on_key_down(&key("escape"), window, cx); // cancel composition
+        app.on_key_down(&key("escape"), window, cx); // cancel session
+        assert!(app.text_edit.is_none());
+        assert_eq!(app.history.undo_depth(), 0);
+    });
+}

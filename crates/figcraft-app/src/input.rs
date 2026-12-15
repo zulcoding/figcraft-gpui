@@ -198,10 +198,33 @@ impl TextInput {
     }
 
     // -- platform IME (UTF-16 ranges) --------------------------------
+    /// Byte range for a UTF-16 range (Astra PR26 P2s): endpoints
+    /// normalised in UTF-16 first, lower floored / upper ceiled to
+    /// char boundaries, then expanded outward to graphemes — a
+    /// range touching part of a surrogate pair/combining sequence
+    /// covers the whole grapheme. A collapsed range stays a pure
+    /// insertion point (snapped to a grapheme boundary), never
+    /// expands to delete the grapheme it sits inside.
+    fn expand_range_utf16(&self, range_utf16: Range<usize>) -> Range<usize> {
+        let (lo16, hi16) = (
+            range_utf16.start.min(range_utf16.end),
+            range_utf16.start.max(range_utf16.end),
+        );
+        if lo16 == hi16 {
+            let at = self.snap_boundary(utf16_to_byte(&self.buffer, lo16));
+            return at..at;
+        }
+        let start = self.snap_boundary(utf16_to_byte(&self.buffer, lo16));
+        let hi = utf16_to_byte_ceil(&self.buffer, hi16);
+        let mut end = self.snap_boundary(hi);
+        if end < hi {
+            end = self.next_boundary(end);
+        }
+        start..end
+    }
     pub(crate) fn text_for_range_utf16(&self, range_utf16: Range<usize>) -> (String, Range<usize>) {
-        let start = self.snap_boundary(utf16_to_byte(&self.buffer, range_utf16.start));
-        let end = self.snap_boundary(utf16_to_byte(&self.buffer, range_utf16.end));
-        let (start, end) = (start.min(end), start.max(end));
+        let r = self.expand_range_utf16(range_utf16);
+        let (start, end) = (r.start, r.end);
         (
             self.buffer[start..end].to_string(),
             range_to_utf16(&self.buffer, start..end),
@@ -228,11 +251,7 @@ impl TextInput {
     }
     fn target_range(&self, range_utf16: Option<Range<usize>>) -> Range<usize> {
         match range_utf16 {
-            Some(r) => {
-                let a = self.snap_boundary(utf16_to_byte(&self.buffer, r.start));
-                let b = self.snap_boundary(utf16_to_byte(&self.buffer, r.end));
-                a.min(b)..a.max(b)
-            }
+            Some(r) => self.expand_range_utf16(r),
             // No explicit range: replace composition if present,
             // else the selection (platform commit semantics).
             None => self.marked.clone().unwrap_or_else(|| {
@@ -289,10 +308,24 @@ impl TextInput {
 pub(crate) fn utf16_to_byte(text: &str, utf16: usize) -> usize {
     let mut units = 0usize;
     for (i, ch) in text.char_indices() {
-        if units >= utf16 {
+        // Offset inside a surrogate pair maps to that char's start,
+        // so range expansion can cover the whole grapheme.
+        if units + ch.len_utf16() > utf16 {
             return i;
         }
         units += ch.len_utf16();
+    }
+    text.len()
+}
+/// UTF-16 offset -> byte offset rounded up: an offset inside a
+/// surrogate pair maps to that char's end (range upper endpoint).
+pub(crate) fn utf16_to_byte_ceil(text: &str, utf16: usize) -> usize {
+    let mut units = 0usize;
+    for (i, ch) in text.char_indices() {
+        units += ch.len_utf16();
+        if units >= utf16 {
+            return i + ch.len_utf8();
+        }
     }
     text.len()
 }

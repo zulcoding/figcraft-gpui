@@ -75,21 +75,23 @@ archive `VERSION` file. It does not publish anything.
 
 ## Known limitations (alpha)
 
-- Auto-layout model/serialization (RFC 0001) is in the document format
-  (schema v2) but has no solver/UI yet. Forward compatibility is not
+- Auto-layout (RFC 0001, schema v2) has solver + Properties UI +
+  reorder/resize interactions. Forward compatibility is not
   promised: pre-PR20 binaries show v2 geometry from cache but drop
   layout intent if they re-save.
 - No components/variants, vector pen, prototyping,
   multiplayer, or `.fig` import.
-- PNG export is whole-document, fixed 2x transparent from the UI;
-  no font installed ⇒ blank text in PNG.
-- IME composition is implemented via the platform input handler but
-  not yet smoke-tested with a real CJK input method (fcitx5/ibus).
-- Properties fields have no IME. Click-to-position cursor,
-  Shift-click and drag selection use the shaped text layout.
+- PNG export supports 1x/2x/3x, alpha/solid background, and
+  selection/frame scope; no font installed ⇒ blank text in PNG.
+- IME composition (canvas + Properties fields) is implemented via
+  the platform input handler and synthetic-tested, but NOT yet
+  smoke-tested with a real CJK input method — see
+  `docs/IME-VERIFICATION.md` (status: unverified).
+- Click-to-position cursor, Shift-click and drag selection use the
+  shaped text layout.
 - Node copy/paste uses an internal clipboard (text uses the OS
   clipboard); documents are single-file `.craft.json` in the CWD.
 - Driver screenshot (`--features driver`) is not implemented on Linux
   by the platform; use compositor screenshots for visual evidence.
-- Performance is not benchmarked yet; no speed/RAM claims vs other
-  editors.
+- Performance baseline exists (`BENCHMARKS.md`, CI hardware);
+  no speed/RAM claims vs other editors.
