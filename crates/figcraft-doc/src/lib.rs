@@ -11,8 +11,10 @@ mod edit;
 mod geom;
 mod handles;
 mod history;
+mod layout;
 mod node;
 mod svg;
+mod validate;
 
 pub use align::{selection_bbox, snap_move, Align, Distribute, SnapGuide};
 pub use color::Color;
@@ -23,4 +25,7 @@ pub use geom::{
 };
 pub use handles::{handle_position, hit_handle, Handle};
 pub use history::History;
+pub use layout::{
+    AutoLayout, Axis, AxisSizing, CrossAlign, Insets, LayoutSizing, MainAlign, Point, SizeMode,
+};
 pub use node::{Node, NodeKind};

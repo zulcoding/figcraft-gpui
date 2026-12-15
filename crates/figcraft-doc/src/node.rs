@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::Color;
+use crate::{AutoLayout, Color, LayoutSizing, Point};
 
 /// What kind of node this is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -60,6 +60,14 @@ pub struct Node {
     /// Font size in points; only meaningful for `NodeKind::Text`.
     pub font_size: f32,
     pub children: Vec<Node>,
+    /// Auto-layout intent; `Some` only on frames (RFC 0001 §5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<AutoLayout>,
+    #[serde(default, skip_serializing_if = "LayoutSizing::is_default")]
+    pub sizing: LayoutSizing,
+    /// Position intent iff child of a freeform frame (RFC §5.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<Point>,
 }
 
 impl Node {
@@ -81,6 +89,9 @@ impl Node {
             text,
             font_size: 16.0,
             children: Vec::new(),
+            layout: None,
+            sizing: LayoutSizing::default(),
+            offset: None,
         }
     }
 
