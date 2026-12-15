@@ -21,7 +21,12 @@ pub struct History {
     max_bytes: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
+enum Preserve {
+    Undo,
+    Redo,
+}
+
 struct Entry {
     doc: Document,
     bytes: usize,
@@ -71,23 +76,34 @@ impl History {
             doc: snapshot,
             bytes,
         });
-        self.evict();
+        self.evict(Preserve::Undo);
     }
 
     /// Drop oldest undo entries until both caps hold. The newest
     /// entry is never evicted (single oversized snapshot case).
-    fn evict(&mut self) {
-        // Farthest redo future goes first, then oldest undo past;
-        // the newest entry overall is never evicted.
+    fn evict(&mut self, preserve: Preserve) {
+        // Farthest redo future / oldest undo past go first. When one
+        // entry remains on each stack and the pair is over budget
+        // (live doc grew between commit and undo/redo), evict the
+        // side opposite the immediate inverse operation so undo
+        // after undo (redo) and redo after redo (undo) still work.
+        // The sole remaining entry is never evicted.
         while self.undo_stack.len() + self.redo_stack.len() > 1
             && (self.undo_stack.len() > self.max_entries || self.retained_bytes() > self.max_bytes)
         {
-            if self.redo_stack.len() > 1
-                || (self.undo_stack.is_empty() && !self.redo_stack.is_empty())
-            {
+            if self.redo_stack.len() > 1 {
                 self.redo_stack.pop_front();
             } else if self.undo_stack.len() > 1 {
                 self.undo_stack.pop_front();
+            } else if self.undo_stack.len() == 1 && self.redo_stack.len() == 1 {
+                match preserve {
+                    Preserve::Redo => {
+                        self.undo_stack.pop_front();
+                    }
+                    Preserve::Undo => {
+                        self.redo_stack.pop_front();
+                    }
+                }
             } else {
                 break;
             }
@@ -112,7 +128,7 @@ impl History {
             doc: current,
             bytes,
         });
-        self.evict();
+        self.evict(Preserve::Redo);
         true
     }
 
@@ -126,10 +142,9 @@ impl History {
             doc: current,
             bytes,
         });
-        // Undo/redo only move entries between stacks, so the byte
-        // total cannot grow past what push_snapshot admitted; the
-        // entry cap is re-checked for symmetry.
-        self.evict();
+        // The swapped-in live document can be larger than the
+        // snapshot it replaced, so retention is re-checked.
+        self.evict(Preserve::Undo);
         true
     }
 
@@ -149,7 +164,7 @@ impl History {
             .iter()
             .chain(self.redo_stack.iter())
             .map(|e| e.bytes)
-            .sum()
+            .fold(0usize, usize::saturating_add)
     }
 }
 
@@ -275,6 +290,33 @@ mod tests {
         let mut doc = Document::new();
         assert!(hist.undo(&mut doc));
         assert_eq!(doc.node_count(), 1);
+    }
+
+    #[test]
+    fn byte_cap_holds_across_undo_redo_with_grown_live_doc() {
+        // Astra PR25 P2-1: A=60, B=10 admitted under a 70 budget;
+        // live doc grows to 80, undo swaps it into redo (140 total).
+        let a = doc_with_text(60 * 1024);
+        let b = doc_with_text(10 * 1024);
+        let budget = estimated_bytes(&a) + estimated_bytes(&b);
+        let mut hist = History::with_limits(100, budget);
+        hist.push_snapshot(a);
+        hist.push_snapshot(b.clone());
+        let mut live = doc_with_text(80 * 1024);
+        assert!(hist.undo(&mut live));
+        assert_eq!(live.node_count(), 1);
+        assert!(
+            hist.retained_bytes() <= budget || hist.undo_depth() + hist.redo_depth() == 1,
+            "retained {} > budget {budget}",
+            hist.retained_bytes()
+        );
+        // Immediate inverse (redo) still restores the grown doc.
+        assert!(hist.redo(&mut live));
+        assert!(estimated_bytes(&live) > budget);
+        assert!(hist.retained_bytes() <= budget || hist.undo_depth() + hist.redo_depth() == 1);
+        // And undo again restores b.
+        assert!(hist.undo(&mut live));
+        assert_eq!(estimated_bytes(&live), estimated_bytes(&b));
     }
 
     #[test]

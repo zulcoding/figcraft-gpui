@@ -11,8 +11,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use figcraft_doc::{
-    estimated_bytes, snap_move, Align, AutoLayout, Axis, AxisSizing, Document, History, Insets,
-    LayoutSizing, Node, NodeKind, Rect,
+    snap_move, Align, AutoLayout, Axis, AxisSizing, Document, History, Insets, LayoutSizing, Node,
+    NodeKind, Rect,
 };
 use figcraft_export::{export_png, PngOptions};
 
@@ -157,7 +157,8 @@ fn bench_relayout(label: &str, doc: &Document, note: &str) {
     let iters = if nodes >= 10_000 { 20 } else { 100 };
     let (p50, p95) = bench(15, iters, || {
         work.relayout();
-        black_box(work.nodes[0].x);
+        let last = work.nodes[0].children.last().unwrap();
+        black_box((last.x, last.y, last.w, last.h));
     });
     row(label, nodes, p50, p95, note);
 }
@@ -195,7 +196,16 @@ fn layout_benches() {
     for &target in &[1_000usize, 10_000] {
         let mut work = flat_layout_fixture(target);
         let nodes = work.node_count();
-        let mut gap = 8.0f32;
+        // Untimed witness: a wider gap must move child 1.
+        let before = work.nodes[0].children[1].x;
+        let wider = AutoLayout {
+            gap: 12.0,
+            ..work.nodes[0].layout.unwrap()
+        };
+        assert!(work.set_auto_layout(1, wider));
+        work.relayout();
+        assert!(work.nodes[0].children[1].x > before);
+        let mut gap = 12.0f32;
         let (p50, p95) = bench(15, 20, || {
             gap = if gap == 8.0 { 12.0 } else { 8.0 };
             let layout = AutoLayout {
@@ -210,6 +220,13 @@ fn layout_benches() {
 
     // Single-child resize in a 10k doc: full-relayout invalidation.
     let mut work = flat_layout_fixture(10_000);
+    // Untimed witness: resizing child 0 must move child 1.
+    let before = work.nodes[0].children[1].x;
+    work.nodes[0].children[0].w = 64.0;
+    work.relayout();
+    assert!(work.nodes[0].children[1].x > before);
+    work.nodes[0].children[0].w = 50.0;
+    work.relayout();
     let mut w = 50.0f32;
     let (p50, p95) = bench(15, 20, || {
         w = if w == 50.0 { 64.0 } else { 50.0 };
@@ -261,8 +278,11 @@ fn layout_benches() {
         black_box(h.retained_bytes());
     });
     // Retention after 100 commits under the PR25 byte cap.
+    // Single-snapshot size from the retained clone, not the source.
     let mut hist = History::new();
-    for _ in 0..100 {
+    hist.commit(&doc);
+    let one_snap = hist.retained_bytes();
+    for _ in 1..100 {
         hist.commit(&doc);
     }
     row(
@@ -272,7 +292,7 @@ fn layout_benches() {
         p95,
         &format!(
             "1 snap ~{:.2} MiB est; 100 commits retain {} entries / {:.1} MiB est (cap {} MiB)",
-            estimated_bytes(&doc) as f64 / 1048576.0,
+            one_snap as f64 / 1048576.0,
             hist.undo_depth(),
             hist.retained_bytes() as f64 / 1048576.0,
             History::MAX_RETAINED_BYTES / 1048576,

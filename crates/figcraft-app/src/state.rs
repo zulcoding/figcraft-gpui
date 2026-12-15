@@ -231,7 +231,8 @@ pub(crate) enum Drag {
 // ---------------------------------------------------------------------------
 
 /// Bounded FIFO shaped-text cache (PR25): at most
-/// `MAX_ENTRIES` entries and `MAX_KEY_BYTES` of retained key text,
+/// `MAX_ENTRIES` entries and `MAX_KEY_BYTES` of retained key text
+/// (counting both the map and FIFO copies of each key),
 /// evicting oldest-inserted first. Replaces the previous
 /// clear-everything-at-4096 cliff, which forced a full reshape
 /// storm after every overflow. FIFO (not LRU) keeps hit path O(1)
@@ -265,7 +266,9 @@ impl MeasureCacheInner {
             return;
         }
         if self.map.insert(key.clone(), size).is_none() {
-            self.key_bytes += key.0.len();
+            // Map and FIFO each own a String copy of the key text;
+            // charge both against the budget (Astra PR25 P2-2).
+            self.key_bytes += key.0.len() * 2;
             self.order.push_back(key);
         }
         while self.map.len() > Self::MAX_ENTRIES || self.key_bytes > Self::MAX_KEY_BYTES {
@@ -273,7 +276,7 @@ impl MeasureCacheInner {
                 break;
             };
             if self.map.remove(&oldest).is_some() {
-                self.key_bytes -= oldest.0.len();
+                self.key_bytes -= oldest.0.len() * 2;
             }
         }
     }
@@ -1481,6 +1484,18 @@ mod measure_cache_tests {
         assert!(cache
             .get(&key(&format!("t{}", MeasureCacheInner::MAX_ENTRIES + 9)))
             .is_some());
+    }
+
+    #[test]
+    fn byte_pressure_evicts_counting_both_key_copies() {
+        let mut cache = MeasureCacheInner::new();
+        // 256 KiB keys: each charges 512 KiB (map + FIFO copies),
+        // so the 4 MiB budget retains exactly 8.
+        for i in 0..16 {
+            let text = format!("{i:06}") + &"x".repeat(256 * 1024 - 6);
+            cache.insert(key(&text), (1.0, 1.0));
+        }
+        assert_eq!(cache.len(), 8);
     }
 
     #[test]
