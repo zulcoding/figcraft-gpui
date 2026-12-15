@@ -17,8 +17,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use figcraft_doc::{
-    clamp_point_to_rect, combine_clip, handle_position, hit_handle, normalize_rect, Clipboard,
-    Color, Document, Handle, History, Node, NodeKind, Rect, ZOrder,
+    clamp_point_to_rect, combine_clip, handle_position, hit_handle, normalize_rect, selection_bbox,
+    snap_move, Align, Clipboard, Color, Distribute, Document, Handle, History, Node, NodeKind,
+    Rect, SnapGuide, ZOrder,
 };
 use gpui::{
     application, assets, div, fill, init, open_window, point, prelude::*, px, quad, rgb, size, App,

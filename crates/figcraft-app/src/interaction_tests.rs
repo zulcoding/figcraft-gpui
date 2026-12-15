@@ -1006,3 +1006,62 @@ fn click_during_composition_commits_marked_once(cx: &mut TestAppContext) {
         assert_eq!(app.history.undo_depth(), 1);
     });
 }
+
+#[gpui::test]
+fn align_and_distribute_one_undo_each(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, _window, cx| {
+        reset_viewport(app);
+        // Starter: frame 100,80 640x480; rect 140,120; ellipse 400,140; text 140,320.
+        let rect = id_of_kind(app, NodeKind::Rectangle);
+        let ellipse = id_of_kind(app, NodeKind::Ellipse);
+        let text = id_of_kind(app, NodeKind::Text);
+        app.selection = vec![rect, ellipse];
+        app.align_selection(Align::Left, cx);
+        assert_eq!(app.doc.find(ellipse).unwrap().x, 140.0);
+        assert_eq!(app.history.undo_depth(), 1);
+        app.undo(cx);
+        assert_eq!(app.doc.find(ellipse).unwrap().x, 400.0);
+        app.redo(cx);
+        assert_eq!(app.doc.find(ellipse).unwrap().x, 140.0);
+        // Distribute 3 vertically: outer edges fixed, equal gaps.
+        app.selection = vec![rect, ellipse, text];
+        app.distribute_selection(Distribute::Vertical, cx);
+        let tops: Vec<f32> = [rect, ellipse, text]
+            .iter()
+            .map(|id| app.doc.find(*id).unwrap().y)
+            .collect();
+        assert_eq!(tops[0], 120.0);
+        assert_eq!(app.doc.find(text).unwrap().bottom(), 360.0);
+        assert_eq!(app.history.undo_depth(), 2);
+    });
+}
+
+#[gpui::test]
+fn move_drag_snaps_to_edge_with_guide_and_one_undo(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let rect = id_of_kind(app, NodeKind::Rectangle); // 140,120 200x140
+                                                         // Grab rect, drag so its left edge lands 4px right of frame
+                                                         // left edge (100): proposed x=104, snap correction -4 -> 100.
+        app.canvas_mouse_down(&down(200.0, 180.0), window, cx);
+        app.canvas_mouse_move(&moved(164.0, 180.0), window, cx);
+        assert_eq!(app.doc.find(rect).unwrap().x, 100.0);
+        assert_eq!(app.guides.len(), 1);
+        assert!(app.guides[0].vertical && app.guides[0].pos == 100.0);
+        app.canvas_mouse_up(&up(164.0, 180.0), window, cx);
+        assert!(app.guides.is_empty(), "guides clear after drag");
+        assert_eq!(app.history.undo_depth(), 1);
+        app.undo(cx);
+        assert_eq!(app.doc.find(rect).unwrap().x, 140.0);
+        // Alt bypass: same drag with Alt held does not snap.
+        app.canvas_mouse_down(&down(200.0, 180.0), window, cx);
+        let mut alt_move = moved(164.0, 180.0);
+        alt_move.modifiers.alt = true;
+        app.canvas_mouse_move(&alt_move, window, cx);
+        assert_eq!(app.doc.find(rect).unwrap().x, 104.0);
+        assert!(app.guides.is_empty());
+        app.canvas_mouse_up(&up(164.0, 180.0), window, cx);
+    });
+}

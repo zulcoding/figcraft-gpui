@@ -95,7 +95,8 @@ pub(crate) enum Drag {
         snapshot: Document,
     },
     Move {
-        last_world: (f32, f32),
+        start_world: (f32, f32),
+        orig_bbox: Rect,
         snapshot: Document,
     },
     Resize {
@@ -134,6 +135,8 @@ pub(crate) struct CraftApp {
     pub(crate) fields: [TextField; 7],
     pub(crate) active_field: Option<FieldId>,
     pub(crate) text_edit: Option<TextEditSession>,
+    pub(crate) snap_enabled: bool,
+    pub(crate) guides: Vec<SnapGuide>,
     /// Last known canvas rect in window coords: (origin_x, origin_y, w, h).
     pub(crate) canvas_rect: Rc<Cell<(f32, f32, f32, f32)>>,
 }
@@ -169,6 +172,8 @@ impl CraftApp {
             fields: std::array::from_fn(|_| TextField::new(cx)),
             active_field: None,
             text_edit: None,
+            snap_enabled: true,
+            guides: Vec::new(),
             canvas_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
         }
     }
@@ -392,6 +397,47 @@ impl CraftApp {
         }
         cx.notify();
     }
+    pub(crate) fn align_selection(&mut self, align: Align, cx: &mut Context<Self>) {
+        let snapshot = self.doc.clone();
+        if self.doc.align(&self.selection, align) {
+            self.history.push_snapshot(snapshot);
+            self.status = format!("Aligned {align:?}");
+        } else {
+            self.status = "Align needs 2+ nodes or a node in a frame".to_string();
+        }
+        cx.notify();
+    }
+    pub(crate) fn distribute_selection(&mut self, dir: Distribute, cx: &mut Context<Self>) {
+        let snapshot = self.doc.clone();
+        if self.doc.distribute(&self.selection, dir) {
+            self.history.push_snapshot(snapshot);
+            self.status = format!("Distributed {dir:?}");
+        } else {
+            self.status = "Distribute needs 3+ nodes".to_string();
+        }
+        cx.notify();
+    }
+    /// Snap targets: every node except the selection and its
+    /// descendants (selected objects never snap to themselves).
+    pub(crate) fn snap_targets(&self) -> Vec<Rect> {
+        let roots = self.top_level_selection();
+        self.doc
+            .flatten()
+            .iter()
+            .filter(|n| {
+                !roots.contains(&n.id) && !roots.iter().any(|&r| self.doc.is_descendant(r, n.id))
+            })
+            .map(|n| (n.x, n.y, n.w, n.h))
+            .collect()
+    }
+    pub(crate) fn selection_bbox(&self) -> Option<Rect> {
+        let rects: Vec<Rect> = self
+            .top_level_selection()
+            .iter()
+            .filter_map(|id| self.doc.find(*id).map(|n| (n.x, n.y, n.w, n.h)))
+            .collect();
+        selection_bbox(&rects)
+    }
     pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
         // Mid-edit undo is session-local; document history is only
         // touched by the single commit entry.
@@ -594,6 +640,29 @@ impl CraftApp {
         let m = &ev.keystroke.modifiers;
         let ctrl = m.control || m.platform;
         let key = ev.keystroke.key.as_str();
+        if m.alt && !ctrl {
+            // Figma-style align shortcuts; Alt+G toggles snapping,
+            // Alt+Shift+H/V distributes.
+            match key {
+                "a" => self.align_selection(Align::Left, cx),
+                "d" => self.align_selection(Align::Right, cx),
+                "w" => self.align_selection(Align::Top, cx),
+                "s" => self.align_selection(Align::Bottom, cx),
+                "h" if m.shift => self.distribute_selection(Distribute::Horizontal, cx),
+                "v" if m.shift => self.distribute_selection(Distribute::Vertical, cx),
+                "h" => self.align_selection(Align::CenterX, cx),
+                "v" => self.align_selection(Align::CenterY, cx),
+                "g" => {
+                    self.snap_enabled = !self.snap_enabled;
+                    self.guides.clear();
+                    self.status =
+                        format!("Snapping {}", if self.snap_enabled { "on" } else { "off" });
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
         if ctrl {
             match key {
                 "z" => {
