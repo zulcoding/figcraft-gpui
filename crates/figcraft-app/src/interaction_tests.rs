@@ -1471,7 +1471,10 @@ fn ime_matrix_mark_selected_range_unmark_empty_mark(cx: &mut TestAppContext) {
         assert_eq!(app.marked_text_range(window, cx), None);
         // Session undo coalesces: one undo drops whole composition.
         app.on_key_down(&ctrl_key("z"), window, cx);
-        assert_eq!(app.text_edit.as_ref().unwrap().buffer, "Hello, Figcraft GPUI");
+        assert_eq!(
+            app.text_edit.as_ref().unwrap().buffer,
+            "Hello, Figcraft GPUI"
+        );
         assert_eq!(app.history.undo_depth(), 0, "doc history untouched");
         app.on_key_down(&key("escape"), window, cx);
         assert_eq!(app.history.undo_depth(), 0);
@@ -1516,13 +1519,20 @@ fn ime_commit_hug_text_resizes_once_one_undo(cx: &mut TestAppContext) {
         app.on_key_down(&ctrl_key("a"), window, cx);
         // Marked preedit: buffer changes, document geometry must not.
         app.replace_and_mark_text_in_range(None, "日本語のタイトルです", None, window, cx);
-        assert_eq!(app.doc.find(2).unwrap().w, before_w, "no hug during preedit");
+        assert_eq!(
+            app.doc.find(2).unwrap().w,
+            before_w,
+            "no hug during preedit"
+        );
         assert_eq!(app.doc.find(2).unwrap().text, "Auto-layout resolved");
         app.replace_text_in_range(None, "日本語のタイトルです", window, cx);
         app.on_key_down(&key("enter"), window, cx);
         assert_eq!(app.doc.find(2).unwrap().text, "日本語のタイトルです");
         let after_w = app.doc.find(2).unwrap().w;
-        assert!(after_w > 0.0 && (after_w - before_w).abs() > 1.0, "hug {before_w}->{after_w}");
+        assert!(
+            after_w > 0.0 && (after_w - before_w).abs() > 1.0,
+            "hug {before_w}->{after_w}"
+        );
         assert_eq!(app.history.undo_depth(), 1, "IME commit = one undo");
         app.undo(cx);
         assert_eq!(app.doc.find(2).unwrap().text, "Auto-layout resolved");
@@ -1544,8 +1554,14 @@ fn ime_multiline_bounds_second_line(cx: &mut TestAppContext) {
         type_text(app, window, cx, "Satu\n");
         app.replace_and_mark_text_in_range(None, "日本", None, window, cx);
         // Candidate anchor on line 2 (below line 1), finite size.
-        let b = app.bounds_for_range(5..7, Bounds::default(), window, cx).unwrap();
-        assert!(f32p(b.origin.y) > 100.0, "line2 anchor y={}", f32p(b.origin.y));
+        let b = app
+            .bounds_for_range(5..7, Bounds::default(), window, cx)
+            .unwrap();
+        assert!(
+            f32p(b.origin.y) > 100.0,
+            "line2 anchor y={}",
+            f32p(b.origin.y)
+        );
         assert!(f32p(b.size.width) > 0.0 && f32p(b.size.height) > 0.0);
         app.on_key_down(&key("escape"), window, cx); // cancel composition
         app.on_key_down(&key("escape"), window, cx); // cancel session
