@@ -320,6 +320,9 @@ pub(crate) fn utf16_to_byte(text: &str, utf16: usize) -> usize {
 /// UTF-16 offset -> byte offset rounded up: an offset inside a
 /// surrogate pair maps to that char's end (range upper endpoint).
 pub(crate) fn utf16_to_byte_ceil(text: &str, utf16: usize) -> usize {
+    if utf16 == 0 {
+        return 0;
+    }
     let mut units = 0usize;
     for (i, ch) in text.char_indices() {
         units += ch.len_utf16();
@@ -337,4 +340,17 @@ pub(crate) fn byte_to_utf16(text: &str, byte: usize) -> usize {
 }
 pub(crate) fn range_to_utf16(text: &str, range: Range<usize>) -> Range<usize> {
     byte_to_utf16(text, range.start)..byte_to_utf16(text, range.end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::utf16_to_byte_ceil;
+
+    #[test]
+    fn utf16_ceil_zero_is_zero() {
+        assert_eq!(utf16_to_byte_ceil("a😀b", 0), 0);
+        assert_eq!(utf16_to_byte_ceil("", 0), 0);
+        // Inside the surrogate pair (units 1..3) rounds to its end.
+        assert_eq!(utf16_to_byte_ceil("a😀b", 2), 5);
+    }
 }

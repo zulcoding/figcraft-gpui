@@ -1,4 +1,4 @@
-# Figcraft GPUI — MVP
+# Figcraft GPUI
 
 A Figma-like design canvas, built in **Rust-only GPUI** — no Electron, no
 webview, no JavaScript/TypeScript anywhere in the app. The UI is drawn by
@@ -168,14 +168,26 @@ packages are wiped — re-install them with `./restore-deps.sh`
 - Prototyping / interactions
 - Multiplayer / collaboration / CRDT sync
 - `.fig` import (or any Figma file import)
-- Rich text / mixed styles in the inline editor (plain text only;
-  click-inside does not yet reposition the cursor per character)
+- Rich text / mixed styles in the inline editor (plain text only)
 
 ## Performance
 
-No performance claims are made for this MVP. Nothing here has been
-benchmarked on this machine, so there are no MB / ms / fps numbers to
-report. (Do not quote Discord/GPUI marketing numbers for this app.)
+Measured baselines (document ops, layout relayout, history retention,
+PNG export at 100/1k/10k nodes) live in [BENCHMARKS.md](BENCHMARKS.md),
+recorded on CI hardware with method and p50/p95. They are not FPS or
+startup claims; do not quote Discord/GPUI marketing numbers for this app.
+
+## Roadmap / status
+
+- Milestone A (PR #9–11): inline text, IME/clipboard, Linux alpha packaging — done.
+- Milestone B (PR #12–18): distribution hardening, cursor hit-test,
+  alignment/snapping, perf baseline, export options, properties inputs,
+  dependency audit — done. Alpha release publication is pending owner go.
+- Milestone C (PR #19–27): auto-layout RFC, model, solver, resolved
+  geometry, properties UI, resize/reorder, perf/history hardening, IME
+  regression evidence, stabilization — done.
+- Next candidates: components/instances, incremental GPUI Kit chrome,
+  real CJK IME smoke (IBus/Fcitx5 manual checklist), publish alpha.
 
 ## Layout
 
@@ -192,10 +204,12 @@ figcraft-gpui/
 ├── upstream-figcraft/          # REFERENCE ONLY — upstream repo, untouched
 ├── crates/
 │   ├── figcraft-doc/           # pure-Rust document model + tests
-│   │   └── src/{lib,color,node,document,geom,handles,history,svg,edit}.rs
+│   │   └── src/{lib,color,node,document,geom,handles,history,svg,edit,
+│   │              align,layout,solver,validate}.rs
 │   ├── figcraft-export/        # PNG export (resvg + tiny-skia, isolated)
 │   └── figcraft-app/           # GPUI binary (figcraft-gpui)
-│       └── src/{main,state,canvas,io}.rs + panels/{toolbar,layers,properties}.rs
+│       └── src/{main,state,canvas,io,text_edit,input}.rs
+│           + panels/{toolbar,layers,properties}.rs
 └── target/                     # cargo build output (not committed)
 ```
 
