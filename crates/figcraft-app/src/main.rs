@@ -26,11 +26,10 @@ use figcraft_doc::{
 };
 use gpui::{
     application, assets, div, fill, init, open_window, point, prelude::*, px, quad, rgb, size, App,
-    Bounds, ClickEvent, ClipboardItem, ContentMask, Context, Div, FocusHandle, Focusable,
+    Bounds, ClickEvent, ClipboardItem, ContentMask, Context, Div, FocusHandle, Focusable, Font,
     KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Font, PathBuilder, Pixels, Point, Render, Rgba, ScrollDelta, ScrollEvent, Stateful,
-    TextRun, TextSystem, Window,
-    WindowBounds, WindowOptions,
+    PathBuilder, Pixels, Point, Render, Rgba, ScrollDelta, ScrollEvent, Stateful, TextRun,
+    TextSystem, Window, WindowBounds, WindowOptions,
 };
 
 #[allow(unused_imports)]

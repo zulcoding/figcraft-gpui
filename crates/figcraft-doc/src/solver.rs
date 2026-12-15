@@ -1050,7 +1050,13 @@ mod tests {
         // Stale cache (all zero origins) -> relayout -> hit-test and
         // SVG export read the same resolved rects (RFC §4/§7).
         let inner = auto_frame(2, Axis::Vertical, 80.0, 60.0, vec![rect(4, 40.0, 20.0)]);
-        let mut outer = auto_frame(1, Axis::Horizontal, 300.0, 120.0, vec![rect(3, 50.0, 50.0), inner]);
+        let mut outer = auto_frame(
+            1,
+            Axis::Horizontal,
+            300.0,
+            120.0,
+            vec![rect(3, 50.0, 50.0), inner],
+        );
         outer.x = 100.0;
         outer.y = 50.0;
         outer.layout.as_mut().unwrap().gap = 10.0;

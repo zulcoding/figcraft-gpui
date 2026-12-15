@@ -223,9 +223,9 @@ impl TextMeasurer for GpuiMeasurer {
                 underline: None,
                 strikethrough: None,
             };
-            let shaped =
-                self.text_system
-                    .shape_line(line.to_string().into(), px(fs), &[run], None);
+            let shaped = self
+                .text_system
+                .shape_line(line.to_string().into(), px(fs), &[run], None);
             width = width.max(f32p(shaped.x_for_index(line.len())));
         }
         let size = (width, lines.len() as f32 * fs * 1.3);
