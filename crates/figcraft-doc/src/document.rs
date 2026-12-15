@@ -2,8 +2,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Color, Node, NodeKind, Point, SizeMode};
 
-/// The document: a tree of nodes. Top-level nodes are in `nodes`;
-/// frames hold their own `children`.
 fn legacy_schema_version() -> u32 {
     1
 }
@@ -12,6 +10,8 @@ fn is_legacy_schema_version(v: &u32) -> bool {
 }
 pub const MAX_SCHEMA_VERSION: u32 = 2;
 
+/// The document: a tree of nodes. Top-level nodes are in `nodes`;
+/// frames hold their own `children`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     pub nodes: Vec<Node>,
@@ -296,10 +296,12 @@ impl Document {
     /// Serialize to pretty JSON. Canonicalizes a clone first (offset
     /// sync from current geometry, basis cleanup, derived schema
     /// version) so stale offsets can never be written (RFC §8.1).
-    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+    pub fn to_json(&self) -> Result<String, String> {
         let mut doc = self.clone();
         doc.canonicalize();
-        serde_json::to_string_pretty(&doc)
+        // Never write a document that cannot reopen (Astra B1).
+        crate::validate::validate_and_migrate(&mut doc)?;
+        serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
     }
 
     pub fn from_json(s: &str) -> Result<Self, String> {
@@ -314,15 +316,24 @@ impl Document {
     /// offsets from x/y, clear offsets elsewhere, clear non-Fill basis,
     /// derive schema_version from content.
     pub fn canonicalize(&mut self) {
-        fn walk(nodes: &mut [Node], parent: Option<(bool, f32, f32)>) {
+        fn walk(nodes: &mut [Node], parent: Option<(bool, f64, f64)>) {
             for n in nodes {
                 match parent {
                     None => n.offset = None,
                     Some((true, px, py)) => {
-                        n.offset = Some(Point {
-                            x: (f64::from(n.x) - f64::from(px)) as f32,
-                            y: (f64::from(n.y) - f64::from(py)) as f32,
-                        })
+                        // Preserve offset intent when cache is consistent
+                        // with reconstructed origin (Astra B2: f32 cache
+                        // cannot represent small offsets at large origin).
+                        let consistent = n.offset.is_some_and(|o| {
+                            (px + f64::from(o.x)) as f32 == n.x
+                                && (py + f64::from(o.y)) as f32 == n.y
+                        });
+                        if !consistent {
+                            n.offset = Some(Point {
+                                x: (f64::from(n.x) - px) as f32,
+                                y: (f64::from(n.y) - py) as f32,
+                            });
+                        }
                     }
                     Some((false, _, _)) => n.offset = None,
                 }
@@ -332,8 +343,11 @@ impl Document {
                     }
                 }
                 let freeform = n.layout.is_none();
-                let (x, y) = (n.x, n.y);
-                walk(&mut n.children, Some((freeform, x, y)));
+                let (wx, wy) = match (parent, n.offset) {
+                    (Some((true, px, py)), Some(o)) => (px + f64::from(o.x), py + f64::from(o.y)),
+                    _ => (f64::from(n.x), f64::from(n.y)),
+                };
+                walk(&mut n.children, Some((freeform, wx, wy)));
             }
         }
         walk(&mut self.nodes, None);

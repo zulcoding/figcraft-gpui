@@ -36,6 +36,9 @@ pub fn validate_and_migrate(doc: &mut Document) -> Result<(), String> {
         version: u32,
     ) -> Result<(), String> {
         for n in nodes {
+            if !n.children.is_empty() && n.kind != NodeKind::Frame {
+                return Err(format!("node {}: children only valid on Frame", n.id));
+            }
             if n.layout.is_some() && n.kind != NodeKind::Frame {
                 return Err(format!("node {}: layout only valid on Frame", n.id));
             }
@@ -205,5 +208,24 @@ mod tests {
             .unwrap()
             .remove("offset");
         assert!(Document::from_json(&v.to_string()).is_err());
+    }
+    #[test]
+    fn save_rejects_out_of_domain_offset() {
+        let mut doc = Document::from_json(legacy()).unwrap();
+        doc.find_mut(1).unwrap().x = 1_000_000.0;
+        doc.find_mut(2).unwrap().x = -1_000_001.0;
+        assert!(doc.to_json().is_err());
+    }
+
+    #[test]
+    fn unchanged_save_preserves_small_offset_at_large_origin() {
+        let mut doc = Document::new();
+        let f = doc.create(NodeKind::Frame, 1_000_000.0, 0.0, 400.0, 300.0);
+        let c = doc
+            .create_child(f, NodeKind::Rectangle, 1_000_000.0, 10.0, 50.0, 50.0)
+            .unwrap();
+        doc.find_mut(c).unwrap().offset = Some(crate::Point { x: 0.01, y: 10.0 });
+        let back = Document::from_json(&doc.to_json().unwrap()).unwrap();
+        assert_eq!(back.find(c).unwrap().offset.unwrap().x, 0.01);
     }
 }
