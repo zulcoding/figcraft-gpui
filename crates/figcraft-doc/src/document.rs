@@ -324,10 +324,14 @@ impl Document {
         };
         if w != orig.2 {
             n.sizing.width = AxisSizing::fixed();
+        }
+        if n.sizing.width.mode == SizeMode::Fixed {
             n.w = w;
         }
         if h != orig.3 {
             n.sizing.height = AxisSizing::fixed();
+        }
+        if n.sizing.height.mode == SizeMode::Fixed {
             n.h = h;
         }
         if !managed {

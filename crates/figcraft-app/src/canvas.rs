@@ -507,28 +507,8 @@ impl CraftApp {
                 snapshot,
             } => {
                 let (px, py) = cur;
-                let parent_rect = self
-                    .doc
-                    .find(parent)
-                    .map(|n| (n.x, n.y, n.w, n.h))
-                    .unwrap_or((0.0, 0.0, 0.0, 0.0));
-                let inside_parent = px >= parent_rect.0
-                    && px <= parent_rect.0 + parent_rect.2
-                    && py >= parent_rect.1
-                    && py <= parent_rect.1 + parent_rect.3;
                 let mut rejected = false;
-                if inside_parent {
-                    let index = self.doc.flow_insertion_index(parent, id, px, py);
-                    // flow index excludes dragged; reparent same-list
-                    // adjustment expects pre-removal index.
-                    let old_index = self
-                        .doc
-                        .find(parent)
-                        .and_then(|p| p.children.iter().position(|c| c.id == id))
-                        .unwrap_or(0);
-                    let target = if index > old_index { index + 1 } else { index };
-                    self.doc.reparent_node(id, Some(parent), Some(target));
-                } else {
+                {
                     match self.doc.drop_destination(id, px, py) {
                         DropDestination::Reject => rejected = true,
                         DropDestination::Frame(fid) if fid == parent => {
@@ -778,46 +758,71 @@ impl CraftApp {
                     orig.2,
                     orig.3,
                 ));
-                let insertion = self.doc.find(*parent).and_then(|frame| {
-                    let layout = frame.layout?;
-                    let horizontal = layout.axis == Axis::Horizontal;
-                    let index = self.doc.flow_insertion_index(*parent, *id, cur.0, cur.1);
-                    let siblings: Vec<&Node> =
-                        frame.children.iter().filter(|c| c.id != *id).collect();
-                    let pos = if siblings.is_empty() {
-                        if horizontal {
-                            frame.x
-                        } else {
-                            frame.y
-                        }
-                    } else if index == 0 {
-                        let c = siblings[0];
-                        if horizontal {
-                            c.x
-                        } else {
-                            c.y
-                        }
-                    } else if index >= siblings.len() {
-                        let c = siblings[siblings.len() - 1];
-                        if horizontal {
-                            c.x + c.w
-                        } else {
-                            c.y + c.h
-                        }
-                    } else {
-                        let (a, b) = (siblings[index - 1], siblings[index]);
-                        if horizontal {
-                            (a.x + a.w + b.x) / 2.0
-                        } else {
-                            (a.y + a.h + b.y) / 2.0
-                        }
-                    };
-                    Some(if horizontal {
-                        (true, pos, frame.y, frame.y + frame.h)
-                    } else {
-                        (false, pos, frame.x, frame.x + frame.w)
+                let dest_parent = match self.doc.drop_destination(*id, cur.0, cur.1) {
+                    DropDestination::Frame(fid)
+                        if self
+                            .doc
+                            .find(fid)
+                            .map(|n| n.layout.is_some())
+                            .unwrap_or(false) =>
+                    {
+                        fid
+                    }
+                    _ => *parent,
+                };
+                let pointer_in_dest = self
+                    .doc
+                    .find(dest_parent)
+                    .map(|f| {
+                        cur.0 >= f.x && cur.0 <= f.x + f.w && cur.1 >= f.y && cur.1 <= f.y + f.h
                     })
-                });
+                    .unwrap_or(false);
+                let insertion = if !pointer_in_dest {
+                    None
+                } else {
+                    self.doc.find(dest_parent).and_then(|frame| {
+                        let layout = frame.layout?;
+                        let horizontal = layout.axis == Axis::Horizontal;
+                        let index = self
+                            .doc
+                            .flow_insertion_index(dest_parent, *id, cur.0, cur.1);
+                        let siblings: Vec<&Node> =
+                            frame.children.iter().filter(|c| c.id != *id).collect();
+                        let pos = if siblings.is_empty() {
+                            if horizontal {
+                                frame.x
+                            } else {
+                                frame.y
+                            }
+                        } else if index == 0 {
+                            let c = siblings[0];
+                            if horizontal {
+                                c.x
+                            } else {
+                                c.y
+                            }
+                        } else if index >= siblings.len() {
+                            let c = siblings[siblings.len() - 1];
+                            if horizontal {
+                                c.x + c.w
+                            } else {
+                                c.y + c.h
+                            }
+                        } else {
+                            let (a, b) = (siblings[index - 1], siblings[index]);
+                            if horizontal {
+                                (a.x + a.w + b.x) / 2.0
+                            } else {
+                                (a.y + a.h + b.y) / 2.0
+                            }
+                        };
+                        Some(if horizontal {
+                            (true, pos, frame.y, frame.y + frame.h)
+                        } else {
+                            (false, pos, frame.x, frame.x + frame.w)
+                        })
+                    })
+                };
                 (ghost, insertion)
             }
             _ => (None, None),

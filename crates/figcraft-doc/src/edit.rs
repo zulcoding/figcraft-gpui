@@ -240,6 +240,10 @@ impl Document {
                 }),
                 None => None,
             };
+            if !matches!(parent_info, Some((true, _, _))) {
+                let (kind, has_layout) = (clone.kind, clone.layout.is_some());
+                convert_sizing_for_freeform(clone, kind, has_layout);
+            }
         }
         let new_ids: Vec<u64> = clones.iter().map(|n| n.id).collect();
         if let Some(siblings) = self.siblings_mut(parent) {
@@ -441,19 +445,14 @@ impl Document {
     /// containing the point, or root.
     pub fn drop_destination(&self, dragged: u64, px: f32, py: f32) -> DropDestination {
         if let Some(node) = self.find(dragged) {
-            if node.contains(px, py) {
-                // Inside own rect: only a reject when it would mean
-                // dropping into itself/descendant; the caller treats
-                // same-parent reorder before consulting this.
-                fn descendant_frame_contains(node: &Node, px: f32, py: f32) -> bool {
-                    node.children.iter().any(|c| {
-                        (c.kind == NodeKind::Frame && c.contains(px, py))
-                            || descendant_frame_contains(c, px, py)
-                    })
-                }
-                if descendant_frame_contains(node, px, py) {
-                    return DropDestination::Reject;
-                }
+            fn descendant_frame_contains(node: &Node, px: f32, py: f32) -> bool {
+                node.children.iter().any(|c| {
+                    (c.kind == NodeKind::Frame && c.contains(px, py))
+                        || descendant_frame_contains(c, px, py)
+                })
+            }
+            if descendant_frame_contains(node, px, py) {
+                return DropDestination::Reject;
             }
         }
         // Deepest then topmost eligible frame containing the point.
@@ -869,6 +868,25 @@ mod tests {
         assert_eq!(f.sizing.height.mode, SizeMode::Hug);
         doc.relayout();
         assert_eq!(doc.find(frame).unwrap().w, 500.0);
+        // Resize back to exact original size unsticks (Gemini P2).
+        let orig2 = {
+            let n = doc.find(b).unwrap();
+            (n.x, n.y, n.w, n.h)
+        };
+        assert!(doc.resize_node(b, orig2, (orig2.0, orig2.1, 90.0, orig2.3), None));
+        assert_eq!(doc.find(b).unwrap().w, 90.0);
+        assert!(doc.resize_node(b, orig2, orig2, None));
+        assert_eq!(doc.find(b).unwrap().w, orig2.2);
+        // Paste managed Fill child to root converts to Fixed (P2).
+        assert!(doc.set_sizing_mode(b, true, SizeMode::Fill));
+        doc.relayout();
+        let clip = doc.copy(&[b]);
+        let pasted = doc.paste(&clip, None);
+        assert_eq!(
+            doc.find(pasted[0]).unwrap().sizing.width.mode,
+            SizeMode::Fixed
+        );
+        assert_eq!(doc.parent_id(pasted[0]), None);
         // Nested auto container managed drag reorder keeps subtree.
         let outer = doc.create(NodeKind::Frame, 0.0, 400.0, 600.0, 300.0);
         assert!(doc.reparent_node(frame, Some(outer), None));
