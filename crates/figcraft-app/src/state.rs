@@ -109,6 +109,9 @@ pub(crate) enum Drag {
         start: (f32, f32),
         cur: (f32, f32),
     },
+    /// Drag-selecting inside the inline text editor (PR #13): anchor
+    /// stays in the session, cursor follows the pointer.
+    TextSelect,
 }
 
 // ---------------------------------------------------------------------------

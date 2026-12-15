@@ -587,6 +587,7 @@ fn double_click_existing_text_edits_without_duplicating(cx: &mut TestAppContext)
         app.canvas_mouse_down(&dbl, window, cx);
         assert!(app.text_edit.is_some());
         assert_eq!(app.doc.node_count(), 4, "no duplicate node");
+        app.on_key_down(&key("end"), window, cx);
         type_text(app, window, cx, "!");
         app.on_key_down(&key("enter"), window, cx);
         assert!(app.text_edit.is_none());
@@ -681,6 +682,7 @@ fn ime_composition_marked_cancel_and_commit_no_double(cx: &mut TestAppContext) {
         let mut dbl = down(200.0, 335.0);
         dbl.click_count = 2;
         app.canvas_mouse_down(&dbl, window, cx);
+        app.on_key_down(&key("end"), window, cx);
         // Composition: preedit marked, doc untouched, not final.
         app.replace_and_mark_text_in_range(None, "にほ", None, window, cx);
         let s = app.text_edit.as_ref().unwrap();
@@ -778,6 +780,7 @@ fn session_undo_redo_and_chrome_delete_mid_edit(cx: &mut TestAppContext) {
         let mut dbl = down(200.0, 335.0);
         dbl.click_count = 2;
         app.canvas_mouse_down(&dbl, window, cx);
+        app.on_key_down(&key("end"), window, cx);
         type_text(app, window, cx, "ABC");
         // Ctrl+Z mid-edit: session undo only, doc history untouched.
         app.on_key_down(&ctrl_key("z"), window, cx);
@@ -842,5 +845,164 @@ fn paste_crlf_normalised_and_chrome_flushes_marked(cx: &mut TestAppContext) {
         app.do_action(ActionKind::ExportSvg, cx);
         assert!(app.text_edit.is_none());
         assert_eq!(app.doc.find(text).unwrap().text, "Satu\nDua\nTiga日本");
+    });
+}
+
+// --- PR #13 cursor hit-testing -------------------------------------------
+
+#[gpui::test]
+fn click_positions_cursor_start_middle_end_and_clamps(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let text = id_of_kind(app, NodeKind::Text); // (140,320,320,40)
+        let mut dbl = down(141.0, 330.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        app.canvas_mouse_up(&up(141.0, 330.0), window, cx);
+        assert_eq!(app.text_edit.as_ref().unwrap().cursor, 0, "click at start");
+        // Far right inside node, beyond text end: clamps to end.
+        app.canvas_mouse_down(&down(455.0, 330.0), window, cx);
+        app.canvas_mouse_up(&up(455.0, 330.0), window, cx);
+        assert_eq!(app.text_edit.as_ref().unwrap().cursor, 20, "clamp to end");
+        // Middle click lands strictly inside, selection collapsed.
+        app.canvas_mouse_down(&down(200.0, 330.0), window, cx);
+        app.canvas_mouse_up(&up(200.0, 330.0), window, cx);
+        let s = app.text_edit.as_ref().unwrap();
+        assert!(s.cursor > 0 && s.cursor < 20, "middle cursor {}", s.cursor);
+        assert_eq!(s.anchor, s.cursor);
+        assert_eq!(app.doc.find(text).unwrap().text, "Hello, Figcraft GPUI");
+        app.on_key_down(&key("escape"), window, cx);
+        assert_eq!(app.history.undo_depth(), 0, "cursor moves record no undo");
+    });
+}
+
+#[gpui::test]
+fn shift_click_and_drag_select_text(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let mut dbl = down(141.0, 330.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        app.canvas_mouse_up(&up(141.0, 330.0), window, cx);
+        // Shift-click extends from anchor 0.
+        app.canvas_mouse_down(&down_shift(455.0, 330.0), window, cx);
+        app.canvas_mouse_up(&up(455.0, 330.0), window, cx);
+        let s = app.text_edit.as_ref().unwrap();
+        assert_eq!((s.anchor, s.cursor), (0, 20), "shift-click select all");
+        // Drag from start to end selects; typing replaces, one undo.
+        app.canvas_mouse_down(&down(141.0, 330.0), window, cx);
+        app.canvas_mouse_move(&moved(455.0, 330.0), window, cx);
+        app.canvas_mouse_up(&up(455.0, 330.0), window, cx);
+        let s = app.text_edit.as_ref().unwrap();
+        assert_eq!(s.selection_range(), (0, 20), "drag select all");
+        type_text(app, window, cx, "Baru");
+        app.on_key_down(&key("enter"), window, cx);
+        assert_eq!(app.history.undo_depth(), 1);
+    });
+}
+
+#[gpui::test]
+fn cursor_hit_test_consistent_across_zoom_and_pan(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let mut dbl = down(200.0, 330.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        app.canvas_mouse_up(&up(200.0, 330.0), window, cx);
+        // Same world point (200,330) at every zoom/pan => same offset.
+        let mut offsets = Vec::new();
+        for (zoom, pan) in [
+            (0.5, (0.0, 0.0)),
+            (1.0, (0.0, 0.0)),
+            (2.0, (0.0, 0.0)),
+            (4.0, (0.0, 0.0)),
+            (1.0, (37.0, -21.0)),
+            (2.0, (-80.0, 45.0)),
+        ] {
+            app.zoom = zoom;
+            app.pan = pan;
+            let (sx, sy) = (200.0 * zoom + pan.0, 330.0 * zoom + pan.1);
+            app.canvas_mouse_down(&down(sx, sy), window, cx);
+            app.canvas_mouse_up(&up(sx, sy), window, cx);
+            offsets.push(app.text_edit.as_ref().unwrap().cursor);
+        }
+        assert!(
+            offsets.iter().all(|&o| o == offsets[0]),
+            "zoom/pan offsets {offsets:?}"
+        );
+        assert!(offsets[0] > 0 && offsets[0] < 20);
+    });
+}
+
+#[gpui::test]
+fn click_in_emoji_cjk_buffer_lands_on_grapheme_boundary(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.set_tool(Tool::Text, cx);
+        app.canvas_mouse_down(&down(800.0, 100.0), window, cx);
+        app.canvas_mouse_up(&up(800.0, 100.0), window, cx);
+        // Mixed Latin/CJK/emoji/combining.
+        type_text(app, window, cx, "A日👨‍👩‍👧e\u{301}Z");
+        let buffer = app.text_edit.as_ref().unwrap().buffer.clone();
+        let boundaries: Vec<usize> = buffer
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain([buffer.len()])
+            .collect();
+        for x in [801.0, 815.0, 830.0, 850.0, 880.0, 1000.0] {
+            app.canvas_mouse_down(&down(x, 110.0), window, cx);
+            app.canvas_mouse_up(&up(x, 110.0), window, cx);
+            let cursor = app.text_edit.as_ref().unwrap().cursor;
+            assert!(
+                boundaries.contains(&cursor),
+                "cursor {cursor} not char boundary"
+            );
+            // Never inside the ZWJ family grapheme.
+            let fam_start = buffer.find('👨').unwrap();
+            let fam_end = fam_start + "👨‍👩‍👧".len();
+            assert!(
+                cursor <= fam_start || cursor >= fam_end,
+                "cursor {cursor} inside family grapheme"
+            );
+            let comb = buffer.find('e').unwrap();
+            assert_ne!(cursor, comb + 1, "cursor between e and combining mark");
+        }
+        app.on_key_down(&key("escape"), window, cx);
+    });
+}
+
+#[gpui::test]
+fn click_during_composition_commits_marked_once(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let text = id_of_kind(app, NodeKind::Text);
+        let mut dbl = down(455.0, 330.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        app.canvas_mouse_up(&up(455.0, 330.0), window, cx);
+        app.replace_and_mark_text_in_range(None, "日本", None, window, cx);
+        assert!(app.text_edit.as_ref().unwrap().marked.is_some());
+        // Click at start: preedit kept exactly once, cursor moves.
+        app.canvas_mouse_down(&down(141.0, 330.0), window, cx);
+        app.canvas_mouse_up(&up(141.0, 330.0), window, cx);
+        let s = app.text_edit.as_ref().unwrap();
+        assert_eq!(s.buffer, "Hello, Figcraft GPUI日本");
+        assert!(s.marked.is_none());
+        assert_eq!(s.cursor, 0);
+        // Platform bounds/character index use shaped layout, no panic.
+        let bounds = app.bounds_for_range(20..22, Bounds::default(), window, cx);
+        assert!(bounds.is_some());
+        assert_eq!(
+            app.character_index_for_point(point(px(141.0), px(330.0)), window, cx),
+            Some(0)
+        );
+        app.on_key_down(&key("enter"), window, cx);
+        assert_eq!(app.doc.find(text).unwrap().text, "Hello, Figcraft GPUI日本");
+        assert_eq!(app.history.undo_depth(), 1);
     });
 }

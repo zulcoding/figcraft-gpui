@@ -81,8 +81,8 @@ archive `VERSION` file. It does not publish anything.
   no font installed ⇒ blank text in PNG.
 - IME composition is implemented via the platform input handler but
   not yet smoke-tested with a real CJK input method (fcitx5/ibus).
-- Clicking inside the text editor does not yet reposition the cursor
-  per character; properties fields have no IME.
+- Properties fields have no IME. Click-to-position cursor,
+  Shift-click and drag selection use the shaped text layout.
 - Node copy/paste uses an internal clipboard (text uses the OS
   clipboard); documents are single-file `.craft.json` in the CWD.
 - Driver screenshot (`--features driver`) is not implemented on Linux
