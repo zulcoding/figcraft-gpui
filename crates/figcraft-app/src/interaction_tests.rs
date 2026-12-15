@@ -1429,6 +1429,7 @@ fn ime_matrix_utf16_surrogate_ranges_and_selection(cx: &mut TestAppContext) {
         assert_eq!(t, "😀");
         assert_eq!(adj, Some(2..4));
         // Reversed selection reports reversed=true, range normalised.
+        #[allow(clippy::reversed_empty_ranges)]
         app.set_selected_text_range(6..0, window, cx);
         let sel = app.selected_text_range(false, window, cx).unwrap();
         assert_eq!(sel.range, 0..6);
