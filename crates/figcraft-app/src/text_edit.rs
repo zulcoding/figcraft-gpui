@@ -5,11 +5,14 @@
 //! its own focus/blur/commit lifecycle and fixed field chrome, which
 //! fights the canvas overlay (zoom-scaled font, click-outside commit,
 //! Escape cancel, single undo transaction spanning node creation).
-//! So the canvas editor is a small buffer here, fed exclusively by
-//! platform-provided `keystroke.key_char` text — never a manual
-//! keycode->char map — leaving PR #10 a clean seam to swap in the
-//! native `EntityInputHandler`/IME path without changing the
-//! commit/cancel/transaction lifecycle below.
+//! So the canvas editor is a small buffer here. PR #10 feeds it
+//! through the native `EntityInputHandler` path (registered during
+//! canvas paint while editing): platform IME composition arrives as
+//! marked text, committed text via `replace_text_in_range`, and
+//! plain keystrokes are inserted by the platform through the same
+//! handler — the key handler below must therefore NOT insert
+//! `key_char` itself and must let plain characters propagate, or
+//! every character would land twice. Control keys stop propagation.
 //!
 //! The document is not mutated while editing: the overlay renders
 //! `buffer`, commit applies it once, cancel drops it. That is what
@@ -17,7 +20,9 @@
 
 #[allow(unused_imports)]
 use crate::*;
-use gpui::TestSupportExt;
+use gpui::{ClipboardItem, EntityInputHandler, TestSupportExt, UTF16Selection};
+use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) struct TextEditSession {
     pub(crate) id: u64,
@@ -31,6 +36,23 @@ pub(crate) struct TextEditSession {
     pub(crate) is_new: bool,
     /// Document before the session (before creation when `is_new`).
     pub(crate) snapshot: Document,
+    /// IME composition (preedit) range in buffer bytes, if composing.
+    /// Marked text lives in the buffer (rendered underlined) but is
+    /// not final: cancel removes it, commit/unmark keeps it.
+    pub(crate) marked: Option<Range<usize>>,
+    /// Session-local undo/redo of buffer edits (Ctrl+Z mid-edit must
+    /// not touch document history). One entry per edit operation;
+    /// composition updates coalesce into the entry that started it.
+    pub(crate) undo_stack: Vec<BufferSnapshot>,
+    pub(crate) redo_stack: Vec<BufferSnapshot>,
+}
+
+#[derive(Clone)]
+pub(crate) struct BufferSnapshot {
+    buffer: String,
+    cursor: usize,
+    anchor: usize,
+    marked: Option<Range<usize>>,
 }
 
 impl TextEditSession {
@@ -63,20 +85,102 @@ impl TextEditSession {
             self.anchor = self.cursor;
         }
     }
+    /// Grapheme-cluster boundaries: emoji ZWJ sequences, flags,
+    /// skin tones and combining marks move/delete as one unit.
     fn prev_boundary(&self, from: usize) -> usize {
         self.buffer[..from]
-            .char_indices()
-            .last()
+            .grapheme_indices(true)
+            .next_back()
             .map(|(i, _)| i)
             .unwrap_or(0)
     }
     fn next_boundary(&self, from: usize) -> usize {
         self.buffer[from..]
-            .char_indices()
+            .grapheme_indices(true)
             .nth(1)
             .map(|(i, _)| from + i)
             .unwrap_or(self.buffer.len())
     }
+    fn snap_boundary(&self, at: usize) -> usize {
+        let at = at.min(self.buffer.len());
+        if at == 0 || at == self.buffer.len() {
+            return at;
+        }
+        let mut prev = 0;
+        for (i, _) in self.buffer.grapheme_indices(true) {
+            if i > at {
+                break;
+            }
+            prev = i;
+        }
+        prev
+    }
+    fn snapshot_buffer(&self) -> BufferSnapshot {
+        BufferSnapshot {
+            buffer: self.buffer.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+            marked: self.marked.clone(),
+        }
+    }
+    fn restore_buffer(&mut self, snap: BufferSnapshot) {
+        self.buffer = snap.buffer;
+        self.cursor = snap.cursor;
+        self.anchor = snap.anchor;
+        self.marked = snap.marked;
+    }
+    /// Record pre-edit state for session undo. Call before mutating.
+    fn push_undo(&mut self) {
+        self.undo_stack.push(self.snapshot_buffer());
+        if self.undo_stack.len() > 100 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+    pub(crate) fn session_undo(&mut self) -> bool {
+        let Some(snap) = self.undo_stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot_buffer();
+        self.redo_stack.push(current);
+        self.restore_buffer(snap);
+        true
+    }
+    pub(crate) fn session_redo(&mut self) -> bool {
+        let Some(snap) = self.redo_stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot_buffer();
+        self.undo_stack.push(current);
+        self.restore_buffer(snap);
+        true
+    }
+    fn selected_text(&self) -> String {
+        let (a, b) = self.selection_range();
+        self.buffer[a..b].to_string()
+    }
+}
+
+/// UTF-16 offset (platform IME/clipboard convention) -> byte offset,
+/// snapped to a grapheme boundary.
+fn utf16_to_byte(text: &str, utf16: usize) -> usize {
+    let mut units = 0usize;
+    for (i, ch) in text.char_indices() {
+        if units >= utf16 {
+            return i;
+        }
+        units += ch.len_utf16();
+    }
+    text.len()
+}
+fn byte_to_utf16(text: &str, byte: usize) -> usize {
+    text[..byte.min(text.len())]
+        .chars()
+        .map(|c| c.len_utf16())
+        .sum()
+}
+fn range_to_utf16(text: &str, range: Range<usize>) -> Range<usize> {
+    byte_to_utf16(text, range.start)..byte_to_utf16(text, range.end)
 }
 
 impl CraftApp {
@@ -104,6 +208,9 @@ impl CraftApp {
             anchor: end,
             is_new,
             snapshot,
+            marked: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         });
         self.status = "Editing text — Enter/click outside to commit, Esc to cancel".to_string();
         cx.notify();
@@ -155,6 +262,9 @@ impl CraftApp {
 
     /// Returns true when the key was consumed by the editor (so tool
     /// shortcuts like V/F/R/O/T type instead of switching tools).
+    /// Plain characters are NOT inserted here and NOT stopped: the
+    /// platform inserts them via `replace_text_in_range` (IME path),
+    /// so inserting `key_char` too would double every character.
     pub(crate) fn text_edit_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         if self.text_edit.is_none() {
             return false;
@@ -162,33 +272,70 @@ impl CraftApp {
         let m = &ev.keystroke.modifiers;
         let ctrl = m.control || m.platform;
         let key = ev.keystroke.key.as_str();
+        let composing = self.text_edit.as_ref().is_some_and(|s| s.marked.is_some());
         match key {
-            "escape" => self.cancel_text_edit(cx),
-            "enter" if !m.shift => self.commit_text_edit(cx),
+            // Escape cancels composition first, session second.
+            "escape" if composing => {
+                if let Some(s) = &mut self.text_edit {
+                    if let Some(marked) = s.marked.take() {
+                        s.buffer.replace_range(marked.clone(), "");
+                        s.cursor = marked.start;
+                        s.anchor = marked.start;
+                    }
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "escape" => {
+                cx.stop_propagation();
+                self.cancel_text_edit(cx);
+            }
+            // Enter commits composition first, session second.
+            "enter" if composing && !m.shift => {
+                if let Some(s) = &mut self.text_edit {
+                    s.marked = None;
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "enter" if !m.shift => {
+                cx.stop_propagation();
+                self.commit_text_edit(cx);
+            }
             "enter" => {
                 if let Some(s) = &mut self.text_edit {
+                    s.push_undo();
+                    s.marked = None;
                     s.insert("\n");
                 }
+                cx.stop_propagation();
                 cx.notify();
             }
             "backspace" => {
                 if let Some(s) = &mut self.text_edit {
+                    s.push_undo();
                     if !s.delete_selection() && s.cursor > 0 {
                         let prev = s.prev_boundary(s.cursor);
                         s.buffer.replace_range(prev..s.cursor, "");
                         s.cursor = prev;
                         s.anchor = prev;
                     }
+                    s.marked = None;
                 }
+                cx.stop_propagation();
                 cx.notify();
             }
+            // Delete edits text, never deletes the node mid-edit.
             "delete" => {
                 if let Some(s) = &mut self.text_edit {
+                    s.push_undo();
                     if !s.delete_selection() && s.cursor < s.buffer.len() {
                         let next = s.next_boundary(s.cursor);
                         s.buffer.replace_range(s.cursor..next, "");
                     }
+                    s.marked = None;
                 }
+                cx.stop_propagation();
                 cx.notify();
             }
             "left" | "arrowleft" => {
@@ -201,6 +348,7 @@ impl CraftApp {
                     };
                     s.move_cursor(to, m.shift);
                 }
+                cx.stop_propagation();
                 cx.notify();
             }
             "right" | "arrowright" => {
@@ -213,12 +361,14 @@ impl CraftApp {
                     };
                     s.move_cursor(to, m.shift);
                 }
+                cx.stop_propagation();
                 cx.notify();
             }
             "home" => {
                 if let Some(s) = &mut self.text_edit {
                     s.move_cursor(0, m.shift);
                 }
+                cx.stop_propagation();
                 cx.notify();
             }
             "end" => {
@@ -226,6 +376,7 @@ impl CraftApp {
                     let end = s.buffer.len();
                     s.move_cursor(end, m.shift);
                 }
+                cx.stop_propagation();
                 cx.notify();
             }
             "a" if ctrl => {
@@ -233,29 +384,81 @@ impl CraftApp {
                     s.anchor = 0;
                     s.cursor = s.buffer.len();
                 }
+                cx.stop_propagation();
                 cx.notify();
             }
-            // Ctrl combos (undo/save/...) stay with the editor session:
-            // swallow them so they cannot mutate the doc mid-edit.
-            // OS clipboard is PR #10.
-            _ if ctrl => {}
-            "space" | " " => {
-                if let Some(s) = &mut self.text_edit {
-                    s.insert(" ");
-                }
-                cx.notify();
-            }
-            _ => {
-                // Platform-provided character text only (IME seam).
-                if let Some(text) = &ev.keystroke.key_char {
-                    if !text.is_empty() && !text.chars().any(|c| c.is_control()) {
-                        if let Some(s) = &mut self.text_edit {
-                            s.insert(text);
-                        }
-                        cx.notify();
+            // OS clipboard plain text (node clipboard stays outside).
+            "c" if ctrl => {
+                if let Some(s) = &self.text_edit {
+                    let text = s.selected_text();
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
                     }
                 }
+                cx.stop_propagation();
             }
+            "x" if ctrl => {
+                let mut cut = String::new();
+                if let Some(s) = &mut self.text_edit {
+                    cut = s.selected_text();
+                    if !cut.is_empty() {
+                        s.push_undo();
+                        s.delete_selection();
+                        s.marked = None;
+                    }
+                }
+                if !cut.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "v" if ctrl => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    let text: String = text
+                        .chars()
+                        .filter(|c| !c.is_control() || *c == '\n')
+                        .collect();
+                    if let Some(s) = &mut self.text_edit {
+                        s.push_undo();
+                        s.marked = None;
+                        s.insert(&text);
+                    }
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            // Session undo/redo: document history untouched mid-edit.
+            "z" if ctrl && m.shift => {
+                if let Some(s) = &mut self.text_edit {
+                    s.session_redo();
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "z" if ctrl => {
+                if let Some(s) = &mut self.text_edit {
+                    s.session_undo();
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "y" if ctrl => {
+                if let Some(s) = &mut self.text_edit {
+                    s.session_redo();
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            // Other Ctrl/Alt combos stay with the session: swallow so
+            // they cannot mutate the doc or switch tools mid-edit.
+            _ if ctrl || m.alt => {
+                cx.stop_propagation();
+            }
+            // Plain character: let it propagate; platform inserts via
+            // replace_text_in_range. Returning true still blocks the
+            // canvas tool shortcuts in on_key_down.
+            _ => {}
         }
         true
     }
@@ -280,19 +483,25 @@ impl CraftApp {
             offset = line_end + 1;
             let mut row = div().flex().flex_row().items_center().h(px(font * 1.3));
             let mut pos = line_start;
-            let push_span = |row: Div, from: usize, to: usize, selected: bool| -> Div {
-                if from >= to {
-                    return row;
-                }
-                let mut span = div().child(session.buffer[from..to].to_string());
-                if selected {
-                    span = span.bg(rgb(0x0d99ff)).text_color(rgb(0xffffff));
-                }
-                row.child(span)
-            };
+            let push_span =
+                |row: Div, from: usize, to: usize, selected: bool, marked: bool| -> Div {
+                    if from >= to {
+                        return row;
+                    }
+                    let mut span = div().child(session.buffer[from..to].to_string());
+                    if selected {
+                        span = span.bg(rgb(0x0d99ff)).text_color(rgb(0xffffff));
+                    }
+                    if marked {
+                        // IME preedit: underlined, not yet final text.
+                        span = span.underline();
+                    }
+                    row.child(span)
+                };
             // Segments split at selection bounds and cursor.
             let mut cuts = vec![line_start, line_end];
-            for cut in [sel_a, sel_b, session.cursor] {
+            let marked = session.marked.clone().unwrap_or(0..0);
+            for cut in [sel_a, sel_b, session.cursor, marked.start, marked.end] {
                 if cut > line_start && cut < line_end {
                     cuts.push(cut);
                 }
@@ -305,7 +514,8 @@ impl CraftApp {
                     row = row.child(div().w(px(1.5)).h(px(font)).bg(rgb(ACCENT)).flex_shrink_0());
                 }
                 let selected = from >= sel_a && to <= sel_b && sel_a != sel_b;
-                row = push_span(row, from, to, selected);
+                let is_marked = from >= marked.start && to <= marked.end && !marked.is_empty();
+                row = push_span(row, from, to, selected, is_marked);
                 pos = to;
             }
             if session.cursor == line_end && sel_a == sel_b {
@@ -332,5 +542,217 @@ impl CraftApp {
                 .children(rows)
                 .test_support(),
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native text input / IME (PR #10). Registered during canvas paint
+// while editing; inactive (accepts_text_input=false) otherwise, so
+// canvas shortcuts and the internal node clipboard keep working.
+// All platform ranges are UTF-16; buffer ranges are bytes snapped
+// to grapheme boundaries.
+// ---------------------------------------------------------------------------
+
+impl EntityInputHandler for CraftApp {
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        self.text_edit.is_some()
+    }
+
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let s = self.text_edit.as_ref()?;
+        let start = s.snap_boundary(utf16_to_byte(&s.buffer, range_utf16.start));
+        let end = s.snap_boundary(utf16_to_byte(&s.buffer, range_utf16.end));
+        let (start, end) = (start.min(end), start.max(end));
+        *adjusted_range = Some(range_to_utf16(&s.buffer, start..end));
+        Some(s.buffer[start..end].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let s = self.text_edit.as_ref()?;
+        let (a, b) = s.selection_range();
+        Some(UTF16Selection {
+            range: range_to_utf16(&s.buffer, a..b),
+            reversed: s.cursor < s.anchor,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let s = self.text_edit.as_ref()?;
+        s.marked.clone().map(|r| range_to_utf16(&s.buffer, r))
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = &mut self.text_edit {
+            s.marked = None;
+        }
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = &mut self.text_edit else {
+            return;
+        };
+        let target = match range_utf16 {
+            Some(r) => {
+                let a = s.snap_boundary(utf16_to_byte(&s.buffer, r.start));
+                let b = s.snap_boundary(utf16_to_byte(&s.buffer, r.end));
+                a.min(b)..a.max(b)
+            }
+            // No explicit range: replace composition if present,
+            // else the selection (platform commit semantics).
+            None => s.marked.clone().unwrap_or_else(|| {
+                let (a, b) = s.selection_range();
+                a..b
+            }),
+        };
+        s.push_undo();
+        s.buffer.replace_range(target.clone(), text);
+        s.cursor = target.start + text.len();
+        s.anchor = s.cursor;
+        s.marked = None;
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = &mut self.text_edit else {
+            return;
+        };
+        let was_composing = s.marked.is_some();
+        let target = match range_utf16 {
+            Some(r) => {
+                let a = s.snap_boundary(utf16_to_byte(&s.buffer, r.start));
+                let b = s.snap_boundary(utf16_to_byte(&s.buffer, r.end));
+                a.min(b)..a.max(b)
+            }
+            None => s.marked.clone().unwrap_or_else(|| {
+                let (a, b) = s.selection_range();
+                a..b
+            }),
+        };
+        // Composition updates coalesce: only the first preedit of a
+        // composition records a session-undo entry.
+        if !was_composing {
+            s.push_undo();
+        }
+        s.buffer.replace_range(target.clone(), new_text);
+        let marked_end = target.start + new_text.len();
+        s.marked = if new_text.is_empty() {
+            None
+        } else {
+            Some(target.start..marked_end)
+        };
+        match new_selected_range {
+            // Relative to the marked text start, in UTF-16 units.
+            Some(sel) => {
+                let a = utf16_to_byte(new_text, sel.start) + target.start;
+                let b = utf16_to_byte(new_text, sel.end) + target.start;
+                s.anchor = s.snap_boundary(a.min(marked_end));
+                s.cursor = s.snap_boundary(b.min(marked_end));
+            }
+            None => {
+                s.cursor = marked_end;
+                s.anchor = marked_end;
+            }
+        }
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // Candidate-window anchor: editor rect in window coords with
+        // a monospace-ish x estimate for the range start on its line.
+        let (sx, sy, w, h) = self.text_editor_rect()?;
+        let (ox, oy, _, _) = self.canvas_rect.get();
+        let s = self.text_edit.as_ref()?;
+        let node = self.doc.find(s.id)?;
+        let byte = utf16_to_byte(&s.buffer, range_utf16.start);
+        let line_start = s.buffer[..byte].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let cols = s.buffer[line_start..byte].graphemes(true).count() as f32;
+        let font = node.font_size * self.zoom;
+        let x = ox + sx + cols * font * 0.55;
+        Some(Bounds::new(
+            point(px(x.min(ox + sx + w)), px(oy + sy)),
+            size(px(font * 0.55), px(h.max(font * 1.3))),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let (sx, _sy, _w, _h) = self.text_editor_rect()?;
+        let (ox, _oy, _, _) = self.canvas_rect.get();
+        let s = self.text_edit.as_ref()?;
+        let node = self.doc.find(s.id)?;
+        let font = (node.font_size * self.zoom).max(1.0);
+        let cols = (((f32p(point.x) - ox - sx) / (font * 0.55)).round() as i32).max(0) as usize;
+        let mut byte = s.buffer.len();
+        for (i, (idx, _)) in s.buffer.grapheme_indices(true).enumerate() {
+            if i == cols {
+                byte = idx;
+                break;
+            }
+        }
+        Some(byte_to_utf16(&s.buffer, byte))
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(s) = &mut self.text_edit {
+            let a = s.snap_boundary(utf16_to_byte(&s.buffer, range_utf16.start));
+            let b = s.snap_boundary(utf16_to_byte(&s.buffer, range_utf16.end));
+            s.anchor = a;
+            s.cursor = b;
+        }
+        cx.notify();
+    }
+
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.text_edit
+            .as_ref()
+            .map(|s| byte_to_utf16(&s.buffer, s.buffer.len()))
     }
 }

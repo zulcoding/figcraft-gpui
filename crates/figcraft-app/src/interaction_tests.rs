@@ -19,7 +19,10 @@
 //! clamp-on-release logic it feeds is covered below).
 
 use crate::*;
-use gpui::{Entity, Keystroke, Modifiers, TestAppContext, VisualTestContext};
+use gpui::{
+    ClipboardItem, Entity, EntityInputHandler, Keystroke, Modifiers, TestAppContext,
+    VisualTestContext,
+};
 
 /// Canvas rect used by every test: origin (0,0), 1000x800, pan (0,0),
 /// zoom 1.0 — so screen coords == world coords unless a test says so.
@@ -519,9 +522,18 @@ fn char_key(text: &str) -> KeyDownEvent {
 }
 
 fn type_text(app: &mut CraftApp, window: &mut Window, cx: &mut Context<CraftApp>, text: &str) {
+    // Real platform path (PR #10): key handler lets plain chars
+    // propagate, platform inserts via replace_text_in_range.
     for ch in text.chars() {
         app.on_key_down(&char_key(&ch.to_string()), window, cx);
+        app.replace_text_in_range(None, &ch.to_string(), window, cx);
     }
+}
+
+fn ctrl_shift_key(name: &str) -> KeyDownEvent {
+    let mut ev = ctrl_key(name);
+    ev.keystroke.modifiers.shift = true;
+    ev
 }
 
 #[gpui::test]
@@ -655,5 +667,157 @@ fn text_editor_cursor_selection_and_zoom_rect(cx: &mut TestAppContext) {
         app.on_key_down(&key("enter"), window, cx);
         assert_eq!(app.doc.find(text).unwrap().text, "ello!");
         assert_eq!(app.history.undo_depth(), 1);
+    });
+}
+
+// --- PR #10 IME + clipboard ----------------------------------------------
+
+#[gpui::test]
+fn ime_composition_marked_cancel_and_commit_no_double(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let text = id_of_kind(app, NodeKind::Text);
+        let mut dbl = down(200.0, 335.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        // Composition: preedit marked, doc untouched, not final.
+        app.replace_and_mark_text_in_range(None, "にほ", None, window, cx);
+        let s = app.text_edit.as_ref().unwrap();
+        assert!(s.marked.is_some());
+        assert!(s.buffer.ends_with("にほ"));
+        assert_eq!(app.doc.find(text).unwrap().text, "Hello, Figcraft GPUI");
+        assert_eq!(app.marked_text_range(window, cx), Some(20..22));
+        // Update composition, then Escape cancels composition only.
+        app.replace_and_mark_text_in_range(None, "にほん", None, window, cx);
+        app.on_key_down(&key("escape"), window, cx);
+        assert!(app.text_edit.is_some(), "escape cancels composition first");
+        let s = app.text_edit.as_ref().unwrap();
+        assert_eq!(s.buffer, "Hello, Figcraft GPUI");
+        assert!(s.marked.is_none());
+        // Compose again and commit via replace_text: exactly once.
+        app.replace_and_mark_text_in_range(None, "日本", None, window, cx);
+        app.replace_text_in_range(None, "日本", window, cx);
+        let s = app.text_edit.as_ref().unwrap();
+        assert_eq!(s.buffer, "Hello, Figcraft GPUI日本");
+        assert!(s.marked.is_none());
+        app.on_key_down(&key("enter"), window, cx);
+        assert_eq!(app.doc.find(text).unwrap().text, "Hello, Figcraft GPUI日本");
+        assert_eq!(app.history.undo_depth(), 1);
+    });
+}
+
+#[gpui::test]
+fn grapheme_emoji_combining_cursor_delete(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.set_tool(Tool::Text, cx);
+        app.canvas_mouse_down(&down(800.0, 100.0), window, cx);
+        app.canvas_mouse_up(&up(800.0, 100.0), window, cx);
+        // Family ZWJ emoji + flag + e+combining acute: 3 graphemes.
+        type_text(app, window, cx, "👨‍👩‍👧🇮🇩e\u{301}");
+        let s = app.text_edit.as_ref().unwrap();
+        assert_eq!(s.buffer, "👨‍👩‍👧🇮🇩e\u{301}");
+        // Backspace removes whole graphemes, never partial UTF-8.
+        app.on_key_down(&key("backspace"), window, cx);
+        assert_eq!(app.text_edit.as_ref().unwrap().buffer, "👨‍👩‍👧🇮🇩");
+        app.on_key_down(&key("backspace"), window, cx);
+        assert_eq!(app.text_edit.as_ref().unwrap().buffer, "👨‍👩‍👧");
+        // Left moves one grapheme; Delete removes it whole.
+        app.on_key_down(&key("left"), window, cx);
+        assert_eq!(app.text_edit.as_ref().unwrap().cursor, 0);
+        app.on_key_down(&key("delete"), window, cx);
+        assert_eq!(app.text_edit.as_ref().unwrap().buffer, "");
+        assert!(app.doc.node_count() == 5, "delete mid-edit keeps node");
+        app.on_key_down(&key("escape"), window, cx);
+        assert_eq!(app.doc.node_count(), 4);
+    });
+}
+
+#[gpui::test]
+fn os_clipboard_copy_cut_paste_and_node_clipboard_outside(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let text = id_of_kind(app, NodeKind::Text);
+        let mut dbl = down(200.0, 335.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        app.on_key_down(&ctrl_key("a"), window, cx);
+        app.on_key_down(&ctrl_key("c"), window, cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+            Some("Hello, Figcraft GPUI")
+        );
+        app.on_key_down(&ctrl_key("x"), window, cx);
+        assert_eq!(app.text_edit.as_ref().unwrap().buffer, "");
+        // Paste multiline from OS clipboard.
+        cx.write_to_clipboard(ClipboardItem::new_string("Baris satu\nBaris dua".into()));
+        app.on_key_down(&ctrl_key("v"), window, cx);
+        assert_eq!(
+            app.text_edit.as_ref().unwrap().buffer,
+            "Baris satu\nBaris dua"
+        );
+        app.on_key_down(&key("enter"), window, cx);
+        assert_eq!(app.doc.find(text).unwrap().text, "Baris satu\nBaris dua");
+        // Outside editing Ctrl+C/V is the internal node clipboard.
+        app.selection = vec![text];
+        app.on_key_down(&ctrl_key("c"), window, cx);
+        app.on_key_down(&ctrl_key("v"), window, cx);
+        assert_eq!(app.doc.node_count(), 5, "node paste still works");
+    });
+}
+
+#[gpui::test]
+fn session_undo_redo_and_chrome_delete_mid_edit(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let text = id_of_kind(app, NodeKind::Text);
+        let mut dbl = down(200.0, 335.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        type_text(app, window, cx, "ABC");
+        // Ctrl+Z mid-edit: session undo only, doc history untouched.
+        app.on_key_down(&ctrl_key("z"), window, cx);
+        assert_eq!(
+            app.text_edit.as_ref().unwrap().buffer,
+            "Hello, Figcraft GPUIAB"
+        );
+        assert_eq!(app.history.undo_depth(), 0);
+        app.on_key_down(&ctrl_shift_key("z"), window, cx);
+        assert_eq!(
+            app.text_edit.as_ref().unwrap().buffer,
+            "Hello, Figcraft GPUIABC"
+        );
+        // Chrome Delete mid-edit commits first, then deletes node.
+        app.do_action(ActionKind::Delete, cx);
+        assert!(app.text_edit.is_none());
+        assert!(app.doc.find(text).is_none());
+        // Undo restores deleted node with committed text, then edit.
+        app.undo(cx);
+        assert_eq!(app.doc.find(text).unwrap().text, "Hello, Figcraft GPUIABC");
+        app.undo(cx);
+        assert_eq!(app.doc.find(text).unwrap().text, "Hello, Figcraft GPUI");
+    });
+}
+
+#[gpui::test]
+fn empty_existing_text_edit_commits_empty(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let text = id_of_kind(app, NodeKind::Text);
+        let mut dbl = down(200.0, 335.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        app.on_key_down(&ctrl_key("a"), window, cx);
+        app.on_key_down(&key("backspace"), window, cx);
+        app.on_key_down(&key("enter"), window, cx);
+        assert_eq!(app.doc.find(text).unwrap().text, "");
+        assert_eq!(app.history.undo_depth(), 1);
+        app.undo(cx);
+        assert_eq!(app.doc.find(text).unwrap().text, "Hello, Figcraft GPUI");
     });
 }

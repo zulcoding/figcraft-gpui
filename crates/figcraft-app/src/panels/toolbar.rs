@@ -59,6 +59,16 @@ impl CraftApp {
             .test_support()
     }
     pub(crate) fn do_action(&mut self, action: ActionKind, cx: &mut Context<Self>) {
+        // Chrome actions mid-edit commit the session first, so e.g.
+        // Delete/Save/Export act on committed text, never a stale doc.
+        if self.text_edit.is_some()
+            && !matches!(
+                action,
+                ActionKind::ZoomIn | ActionKind::ZoomOut | ActionKind::ZoomReset
+            )
+        {
+            self.commit_text_edit(cx);
+        }
         match action {
             ActionKind::Save => self.save(cx),
             ActionKind::Load => self.load(cx),

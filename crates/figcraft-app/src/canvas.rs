@@ -478,6 +478,12 @@ impl CraftApp {
         self.collect_text_overlays(&self.doc.nodes, None, false, &mut text_overlays);
 
         let rect_cell = self.canvas_rect.clone();
+        // Native IME/text-input registration (PR #10): only while a
+        // text edit session is active, anchored at the editor rect
+        // so the candidate window follows the canvas transform.
+        let input_entity = cx.entity();
+        let input_focus = self.focus_handle.clone();
+        let editor_rect = self.text_editor_rect();
         let canvas_el = gpui::canvas(
             move |bounds, _, _| {
                 rect_cell.set((
@@ -487,7 +493,18 @@ impl CraftApp {
                     f32p(bounds.size.height),
                 ));
             },
-            move |bounds, _, window, _| {
+            move |bounds, _, window, cx| {
+                if let Some((sx, sy, w, h)) = editor_rect {
+                    let editor_bounds = Bounds::new(
+                        point(bounds.origin.x + px(sx), bounds.origin.y + px(sy)),
+                        size(px(w.max(40.0)), px(h.max(20.0))),
+                    );
+                    window.handle_input(
+                        &input_focus,
+                        gpui::ElementInputHandler::new(editor_bounds, input_entity.clone()),
+                        cx,
+                    );
+                }
                 paint_canvas(bounds, &data, window);
             },
         )
