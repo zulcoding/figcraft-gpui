@@ -194,7 +194,7 @@ pub(crate) struct CraftApp {
 /// 1.3x font size matching the editor overlay. Cached per
 /// (text, font_size) so per-frame relayout does not reshape.
 pub(crate) struct GpuiMeasurer {
-    text_system: Arc<TextSystem>,
+    text_system: WindowTextSystem,
     cache: Rc<RefCell<HashMap<(String, u32), (f32, f32)>>>,
 }
 
@@ -248,7 +248,7 @@ impl CraftApp {
             return;
         }
         let measurer = GpuiMeasurer {
-            text_system: cx.text_system(),
+            text_system: WindowTextSystem::new(cx.text_system().clone()),
             cache: self.measure_cache.clone(),
         };
         self.doc.relayout_with(&measurer);
