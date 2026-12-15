@@ -377,13 +377,13 @@ fn main() {
         );
 
         // PNG export scale 1 (whole document). Fewer samples:
-        // fontdb rescan per export is a known cost (PR #16 cache).
+        // Fontdb cached per process since PR16; cost is render size.
         let png_iters = if target >= 10_000 { 1 } else { 5 };
         let png_samples = if target >= 10_000 { 5 } else { 7 };
         let (p50, p95) = bench(png_samples, png_iters, || {
             black_box(export_png(black_box(&doc), PngOptions::new(1.0)).expect("png"));
         });
-        row("png export 1x", nodes, p50, p95, "incl. fontdb rescan");
+        row("png export 1x", nodes, p50, p95, "fontdb cached (PR16)");
     }
     layout_benches();
     println!();

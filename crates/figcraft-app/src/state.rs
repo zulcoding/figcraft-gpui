@@ -330,7 +330,7 @@ impl TextMeasurer for GpuiMeasurer {
         };
         let key = (text.to_string(), fs.to_bits());
         if let Some(v) = self.cache.borrow().get(&key) {
-            return *v;
+            return v;
         }
         let mut width = 0.0f32;
         let lines: Vec<&str> = text.split('\n').collect();

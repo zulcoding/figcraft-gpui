@@ -74,6 +74,36 @@ cache is the planned first step. History commit clone is 0.39ms at
 10k but 100 snapshots retain ~364 MiB serialized-size proxy.
 
 
+Layout run: 2026-12-16, GitHub Actions ubuntu-24.04 runner
+(AMD EPYC 7763, 15 GiB RAM), commit `1e199d8`, perf workflow
+run 49612169732. Microseconds per call, p50/p95.
+
+| op | nodes | p50 us | p95 us | note |
+|---|---:|---:|---:|---|
+| relayout flat auto | 100 | 3.2 | 3.3 | 1 frame, hug/fill mix |
+| relayout flat auto | 1000 | 32.2 | 32.3 | 1 frame, hug/fill mix |
+| relayout flat auto | 10000 | 359.2 | 364.7 | 1 frame, hug/fill mix |
+| relayout nested auto | 1000 | 32.5 | 32.6 | depth 8, mixed axes |
+| relayout nested auto | 10000 | 345.6 | 349.0 | depth 8, mixed axes |
+| relayout nested auto | 10000 | 342.0 | 344.3 | depth 32, mixed axes |
+| relayout mixed | 10000 | 316.5 | 318.4 | 5k freeform + 5k auto |
+| gap change + relayout | 1000 | 32.1 | 32.5 | flat auto |
+| gap change + relayout | 10000 | 352.6 | 355.6 | flat auto |
+| child resize + relayout | 10000 | 349.4 | 353.3 | 1 child in 10k flat auto |
+| relayout hug text | 1001 | 36.4 | 36.6 | 1k hug text, approx measurer |
+| json load layout | 10000 | 8771.8 | 8934.4 | 4396 KiB json |
+| history commit layout | 10000 | 606.9 | 611.8 | 1 snap ~1.64 MiB est; 100 commits retain 79 entries / 126.7 MiB est (cap 128 MiB) |
+
+Reading: full relayout is near-linear and sub-ms at 10k
+(flat 359us, nested depth 8/32 ~345us, mixed 317us); gap change
+and single-child resize cost the same full relayout (~350us at
+10k), so incremental invalidation is not warranted yet (RFC §11).
+History commit on a 10k layout document is 607us; one snapshot
+estimates 1.64 MiB and 100 commits retain 79 entries /
+126.7 MiB under the 128 MiB cap (previously 100 entries,
+~364 MiB serialized proxy). Layout JSON load 8.8ms at 10k,
+comparable to the freeform baseline.
+
 ## Known hotspots / recommendations
 
 - PNG export fontdb is cached per process since PR16; remaining
