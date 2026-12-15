@@ -200,7 +200,7 @@ pub schema_version: u32,
 
 | Node situation | `x/y` | `w/h` |
 |---|---|---|
-| Top-level, or child of freeform frame | Intent (authoritative) | Intent if sizing Fixed; cache if Hug (frame/text) |
+| Top-level, or child of freeform frame | Intent (authoritative) | Intent if sizing Fixed; cache if Hug (text, or auto frame) |
 | Managed child | Cache (resolved) | Intent per-axis if Fixed; cache per-axis if Hug/Fill |
 | Auto frame that is itself managed | Cache | As managed child |
 | Auto frame, free/top-level | Intent | Intent if Fixed; cache if Hug |
@@ -209,7 +209,7 @@ pub schema_version: u32,
 container to fill: it behaves as `Fixed` at its current size, and the
 intent is preserved so reparenting into an auto frame activates it.
 Likewise `Hug` on a Rectangle/Ellipse (no intrinsic content) behaves as
-`Fixed`; the properties UI only offers Hug for frames and text.
+`Fixed`; the properties UI only offers Hug for auto frames and text.
 
 ### 5.3 Sizing semantics
 
@@ -217,9 +217,11 @@ Likewise `Hug` on a Rectangle/Ellipse (no intrinsic content) behaves as
   as today.
 - **Hug:** size on that axis is derived from content: for an auto frame,
   padding + children extent on that axis; for text, measured intrinsic
-  size (§7); for a freeform frame, children bounding box (no padding —
-  freeform frames have no padding concept; hug freeform frame is allowed
-  and useful, defined here so PR20 does not invent it later).
+  size (§7). `Hug` on a **freeform** frame is not supported in v1 and
+  behaves as `Fixed`: with world-absolute child coordinates a freeform
+  hug would have to either move the frame's authoritative `x/y` or clip
+  children outside it, and neither is acceptable silently. Enabling
+  auto-layout is the v1 way to get a content-sized frame.
 - **Fill:** size on that axis is allocated by the parent auto-layout
   (§6). Equal share among Fill siblings on that axis; no weights in v1.
 
@@ -259,6 +261,7 @@ layout_node(node, available):        # returns resolved size
 | Empty auto frame, Fixed | Keeps fixed size; nothing to arrange |
 | Empty auto frame, Hug | Size = padding sum per axis, min 1pt |
 | Single child | No gap applied; `SpaceBetween` behaves as `Start` |
+| `SpaceBetween` with Fill children | Fill children consume positive remaining space first; main alignment then operates on post-Fill remaining space, which is 0, so `SpaceBetween` adds nothing beyond `gap` when any Fill child expanded |
 | Multiple Fill children | Equal split of remaining main space |
 | Remaining space <= 0 | Fill children get 1pt main size; overflow, no shrink of fixed children (no flex-shrink in v1) |
 | Children larger than container | Overflow in flow direction; existing frame clipping applies visually and in hit-testing |
@@ -279,12 +282,16 @@ The parent needs the child's size; the child needs the parent's. V1
 resolves this by **deterministic intrinsic fallback, without rewriting
 intent**: when measuring a hug container, a Fill child contributes its
 intrinsic size (text measured, frame content extent, leaf current size).
-Since a hug container by construction has no spare space, the Fill child
-is then arranged at exactly that intrinsic size. If the parent later
-becomes Fixed (or is itself given more space as a Fill child of *its*
-parent), the same child intent starts filling for real — no mode was
-destroyed. The same rule applies per-axis independently, and to a Fill
-child on the cross axis of a hug-cross container.
+Since a hug container by construction has no spare main-axis space, a
+main-axis Fill child is then arranged at exactly that intrinsic size.
+On the **cross axis** of a hug-cross container, a Fill child contributes
+its intrinsic size during measurement, then stretches to the container's
+resolved inner cross size (matching the tallest/widest sibling) — that
+is the expected fill behavior, not a contradiction of the fallback. A
+leaf's intrinsic fallback size is its last materialized `w/h`; there is
+no separate hidden saved-size field. If the parent later becomes Fixed
+(or is itself given more space as a Fill child of *its* parent), the
+same child intent starts filling for real — no mode was destroyed.
 
 There is no relayout loop: measure is one bottom-up pass, arrange is one
 top-down pass, and the fallback makes every size well-defined in the
@@ -340,8 +347,8 @@ pub trait TextMeasurer {
 
 Clear load errors (no silent intent loss) for: `layout` on a non-frame,
 non-finite or negative `gap`/padding, unknown enum values (serde already
-errors), and `schema_version` greater than the supported maximum (error
-names the version found and the version supported). UI input validation
+errors), and `schema_version` outside `1..=MAX_SUPPORTED` — including
+`0` — (error names the version found and the version supported). UI input validation
 clamps gap/padding to finite `>= 0` before intent is written, reusing
 PR17 field validation patterns.
 
@@ -365,7 +372,9 @@ welcome file, nested auto-layout document, invalid-layout documents.
 | Interaction | Behavior |
 |---|---|
 | Enable auto-layout on frame | Children keep order (= z-order) and sizes (sizing Fixed/Fixed); container Fixed at current size; defaults axis Horizontal, gap 0, padding 0, align Start/Start; children rearrange immediately; one undo |
-| Disable auto-layout | Resolved rects materialize as authoritative freeform geometry (visual position unchanged); `layout = None`; children sizing reset to Fixed/Fixed; one undo |
+| Disable auto-layout | Resolved rects materialize as authoritative freeform geometry (visual position unchanged); `layout = None`; children sizing reset to Fixed/Fixed; the frame's own Hug axes reset to Fixed at resolved size (freeform Hug is unsupported, §5.3), while a Fill axis is preserved if the frame is itself managed by an outer auto frame; one undo |
+| Create/draw shape or text inside auto frame | New node appended at end of flow with Fixed/Fixed at drawn size, relayout immediately; one undo |
+| Multi-selection drag containing managed children | Rejected as a whole with a status message, matching align/distribute; v1 reorder drag is single-child only |
 | Change axis/gap/padding/align | Intent change + relayout; one undo per committed field edit |
 | Resize Fixed auto container | Container size intent changes; Fill children reallocate; one undo per gesture |
 | Resize Hug container (handle drag) | That axis converts Hug → Fixed at the dragged size; other axis unchanged; one undo |
