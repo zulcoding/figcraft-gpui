@@ -250,7 +250,9 @@ canonicalization and never serialized.
   children outside it, and neither is acceptable silently. Enabling
   auto-layout is the v1 way to get a content-sized frame.
 - **Fill:** size on that axis is allocated by the parent auto-layout
-  (§6). Equal share among Fill siblings on that axis; no weights in v1.
+  (§6): equal share among Fill siblings on a non-Hug main axis,
+  intrinsic contribution under a Hug parent, stretch on the cross axis
+  (§6.2). No weights in v1.
 
 ### 5.4 Freeform subtree coordinates (offset intent)
 
@@ -294,6 +296,16 @@ dimensions are intent, so changing them legitimately changes geometry.)
 
 Deterministic two-phase layout, recursive over the tree. No iteration to
 fixpoint, no constraint solver, no dependence on hash-map order.
+Arithmetic model: all intermediate quantities (intrinsic/occupied
+extent, signed remaining space, alignment displacement, placement
+cursor, origin addition) are computed in `f64` without intermediate
+clamping; saturation applies exactly twice, at the end — resolved
+sizes clamp to 1..=1e6 and resolved origins clamp to ±2e6, then cast
+to `f32` cache. Identical intent therefore yields identical geometry
+regardless of accumulation order. Example fixture: Fixed parent width
+1e6, three Fixed children width 1e6, gap 0, `MainAlign::End`, parent
+x=0 ⇒ first child resolved x = -2e6 exactly (alignment computed before
+origin saturation), second -1e6, third 0.
 
 ```text
 relayout(doc, measurer):
@@ -342,7 +354,7 @@ layout_node(node, available):        # returns resolved size
 | Fractional sizes | `f32` throughout, no integer rounding; positions may be fractional exactly as freeform geometry already is |
 | Nested mixed axes | Recursion handles it; a hug parent measures an auto child by the child's own layout rules |
 | Deep nesting | Recursion depth = tree depth; PR21 tests depth >= 32; stack safety for pathological depth is a PR25 benchmark item, not a v1 solver concern |
-| Extreme finite values | Numeric domain (§8.2): intent coordinates within ±1e6, offsets/cache within ±2e6, sizes/basis 1..=1e6, gap/padding 0..=1e6; measurer output clamped to 1..=1e6 per axis, non-finite (incl. NaN) treated as 1 (empty Hug text resolves to 1pt min); every accumulation and origin addition saturates into the domain instead of overflowing. Resolved sizes never exceed 1e6, so basis capture from any resolved size is always valid intent. Valid intent therefore never produces non-finite geometry |
+| Extreme finite values | Numeric domain (§8.2): intent coordinates within ±1e6, offsets/cache within ±2e6, sizes/basis 1..=1e6, gap/padding 0..=1e6; measurer output clamped to 1..=1e6 per axis, non-finite (incl. NaN) treated as 1 (empty Hug text resolves to 1pt min); intermediates are `f64` with saturation only at final size/origin (§6). Resolved sizes never exceed 1e6, so basis capture from any resolved size is always valid intent. Valid intent therefore never produces non-finite geometry |
 | Padding exceeds container + Center/End | Inner box origin is `x + padding.left` (resp. top), inner size clamps to 0, alignment formula applies within that inner box; content overflows from there. Padding offset does not override alignment |
 
 ### 6.2 Hug/Fill dependency (the cycle case)
@@ -425,7 +437,7 @@ pub trait TextMeasurer {
 
 ### 8.1 Legacy documents
 
-- Files without `layout`/`sizing`/`schema_version` (everything written
+- Files without `layout`/`sizing`/`offset`/`schema_version` (the layout payload, matching schema derivation in §8.1) (everything written
   up to `c18d14b`, including `examples/welcome.craft.json`) load with
   v1 semantics: every frame freeform, every sizing Fixed/Fixed, offsets
   derived (§5.4). Compatibility guarantees preserved visual/document
@@ -490,6 +502,22 @@ idempotence; PR22 proves app-level load/relayout enforcement before
 first paint.
 
 ## 9. Interaction behavior matrix (PR23/PR24 implement exactly this)
+
+Two rules govern every row. **Destination-domain preflight:** a
+transition whose derived intent would leave the §8.2 domain (e.g.
+reparenting a node resolved at x=1,000,100 to top level, where intent
+is bounded ±1e6; or a derived offset beyond ±2e6) is rejected
+atomically — status message, no mutation, no history entry, never a
+silent positional clamp. This applies to reparent, disable, and
+paste/duplicate alike, with boundary fixtures. **Precision contract:**
+geometry-preserving transitions (disable, reparent to freeform,
+legacy migration) preserve each node's position within 0.125pt
+absolute — the `f32` reconstruction bound at domain magnitudes —
+with no accumulation across descendants (offsets are derived against
+reconstructed origins, §5.4, or left unchanged). This tolerance is
+distinct from exact relayout idempotence and canonical save/load
+round-trip, which remain exact. A fractional large-origin disable
+fixture is required.
 
 | Interaction | Behavior |
 |---|---|
@@ -611,7 +639,9 @@ padding/gap → §8.2 domain policy; version/layout payload mismatch →
 §8.1 table; nested Hug → Fill-auto (unequal historical basis) →
 disable → geometry preserved across undo/redo/reload; descendant drop
 → rejected with no fall-through mutation/history; numeric-domain
-boundaries (coordinates, offset, basis capture, NaN measurer).
+boundaries (coordinates, offset, basis capture, NaN measurer,
+destination-preflight rejection, extreme-overflow alignment §6,
+fractional large-origin disable precision).
 
 ## 14. Decisions for Rizky
 
