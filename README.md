@@ -186,8 +186,11 @@ startup claims; do not quote Discord/GPUI marketing numbers for this app.
 - Milestone C (PR #19–27): auto-layout RFC, model, solver, resolved
   geometry, properties UI, resize/reorder, perf/history hardening, IME
   regression evidence, stabilization — done.
-- Next candidates: components/instances, incremental GPUI Kit chrome,
-  real CJK IME smoke (IBus/Fcitx5 manual checklist), publish alpha.
+- Milestone D (PR #28–): components/instances/overrides/variants —
+  [RFC 0002](docs/rfcs/0002-components.md) proposed, implementation
+  gated on owner sign-off of its §15 decisions.
+- Next candidates: incremental GPUI Kit chrome, real CJK IME smoke
+  (IBus/Fcitx5 manual checklist), publish alpha.
 
 ## Layout
 
