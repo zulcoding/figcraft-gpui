@@ -35,6 +35,35 @@ pub fn to_svg(doc: &Document) -> String {
     out
 }
 
+/// Export only the top-level selection (frame/selection export):
+/// exact bbox of the selected roots, no padding, children clipped
+/// to their frames as in whole-document export. `None` if no valid id.
+pub fn to_svg_selection(doc: &Document, ids: &[u64]) -> Option<String> {
+    let roots = doc.top_level_ids(ids);
+    let root_set: std::collections::HashSet<u64> = roots.iter().copied().collect();
+    let nodes: Vec<&crate::Node> = doc
+        .flatten()
+        .into_iter()
+        .filter(|n| root_set.contains(&n.id))
+        .collect();
+    if nodes.is_empty() {
+        return None;
+    }
+    let x = nodes.iter().map(|n| n.x).fold(f32::MAX, f32::min);
+    let y = nodes.iter().map(|n| n.y).fold(f32::MAX, f32::min);
+    let x1 = nodes.iter().map(|n| n.right()).fold(f32::MIN, f32::max);
+    let y1 = nodes.iter().map(|n| n.bottom()).fold(f32::MIN, f32::max);
+    let (w, h) = ((x1 - x).max(1.0), (y1 - y).max(1.0));
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str(&format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.0}\" height=\"{h:.0}\" viewBox=\"{x:.1} {y:.1} {w:.1} {h:.1}\">\n"));
+    for node in nodes {
+        write_node(&mut out, node, 1);
+    }
+    out.push_str("</svg>\n");
+    Some(out)
+}
+
 fn write_node(out: &mut String, node: &crate::Node, depth: usize) {
     let indent = "  ".repeat(depth);
     let fill = node.fill.to_svg();

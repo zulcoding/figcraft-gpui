@@ -131,6 +131,25 @@ impl Document {
         }
     }
 
+    /// Move many subtrees in ONE tree walk (align/distribute hot path).
+    pub fn move_nodes(&mut self, deltas: &std::collections::HashMap<u64, (f32, f32)>) {
+        fn walk(
+            nodes: &mut [Node],
+            d: &std::collections::HashMap<u64, (f32, f32)>,
+            inherited: (f32, f32),
+        ) {
+            for n in nodes {
+                let own = d.get(&n.id).copied().unwrap_or((0.0, 0.0));
+                let total = (inherited.0 + own.0, inherited.1 + own.1);
+                n.x += total.0;
+                n.y += total.1;
+                walk(&mut n.children, d, total);
+            }
+        }
+        if !deltas.is_empty() {
+            walk(&mut self.nodes, deltas, (0.0, 0.0));
+        }
+    }
     fn move_subtree(n: &mut Node, dx: f32, dy: f32) {
         n.x += dx;
         n.y += dy;
@@ -273,6 +292,9 @@ impl Document {
     /// SVG export (see `svg.rs`).
     pub fn to_svg(&self) -> String {
         crate::svg::to_svg(self)
+    }
+    pub fn to_svg_selection(&self, ids: &[u64]) -> Option<String> {
+        crate::svg::to_svg_selection(self, ids)
     }
 }
 
