@@ -1,0 +1,29 @@
+{
+  "schema_version": 2,
+  "next_id": 7,
+  "nodes": [
+    {
+      "id": 1, "kind": "Frame", "name": "Card (auto)", "x": 120.0, "y": 100.0, "w": 420.0, "h": 220.0,
+      "fill": {"r": 42, "g": 42, "b": 46, "a": 255}, "text": "", "font_size": 16.0,
+      "layout": {"axis": "Vertical", "gap": 16.0, "padding": {"left": 24.0, "right": 24.0, "top": 24.0, "bottom": 24.0}},
+      "children": [
+        {"id": 2, "kind": "Text", "name": "Title (hug)", "x": 0.0, "y": 0.0, "w": 10.0, "h": 10.0,
+         "fill": {"r": 228, "g": 228, "b": 231, "a": 255}, "text": "Auto-layout resolved", "font_size": 28.0,
+         "sizing": {"width": {"mode": "Hug"}, "height": {"mode": "Hug"}}, "children": []},
+        {"id": 3, "kind": "Frame", "name": "Row (auto)", "x": 0.0, "y": 0.0, "w": 372.0, "h": 80.0,
+         "fill": {"r": 59, "g": 59, "b": 66, "a": 255}, "text": "", "font_size": 16.0,
+         "layout": {"axis": "Horizontal", "gap": 12.0, "padding": {"left": 12.0, "right": 12.0, "top": 12.0, "bottom": 12.0}},
+         "sizing": {"width": {"mode": "Fill", "basis": 372.0}},
+         "children": [
+           {"id": 4, "kind": "Rectangle", "name": "Fixed", "x": 0.0, "y": 0.0, "w": 80.0, "h": 56.0,
+            "fill": {"r": 59, "g": 130, "b": 246, "a": 255}, "text": "", "font_size": 16.0, "children": []},
+           {"id": 5, "kind": "Rectangle", "name": "Fill", "x": 0.0, "y": 0.0, "w": 10.0, "h": 56.0,
+            "fill": {"r": 34, "g": 197, "b": 94, "a": 255}, "text": "", "font_size": 16.0,
+            "sizing": {"width": {"mode": "Fill", "basis": 100.0}}, "children": []},
+           {"id": 6, "kind": "Ellipse", "name": "Dot", "x": 0.0, "y": 0.0, "w": 56.0, "h": 56.0,
+            "fill": {"r": 245, "g": 158, "b": 11, "a": 255}, "text": "", "font_size": 16.0, "children": []}
+         ]}
+      ]
+    }
+  ]
+}

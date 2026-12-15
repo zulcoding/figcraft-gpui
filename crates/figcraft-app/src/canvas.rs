@@ -65,6 +65,8 @@ impl CraftApp {
             }
             self.commit_text_edit(cx); // click outside commits, then handle click
         }
+        // Flush/commit may have changed intent; hit-test resolved rects.
+        self.relayout(cx);
 
         if self.space_held {
             self.drag = Drag::Pan { last: (sx, sy) };
