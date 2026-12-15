@@ -1436,6 +1436,7 @@ fn ime_matrix_utf16_surrogate_ranges_and_selection(cx: &mut TestAppContext) {
         assert!(sel.reversed);
         // Upper endpoint inside surrogate pair still covers emoji
         // (Astra P2), reversed and partial ranges too.
+        #[allow(clippy::reversed_empty_ranges)]
         for r in [2..3, 3..2, 1..3] {
             let mut a2 = None;
             let got = app.text_for_range(r.clone(), &mut a2, window, cx).unwrap();
