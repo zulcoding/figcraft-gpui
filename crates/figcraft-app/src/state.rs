@@ -136,6 +136,8 @@ pub(crate) struct CraftApp {
     pub(crate) active_field: Option<FieldId>,
     pub(crate) text_edit: Option<TextEditSession>,
     pub(crate) snap_enabled: bool,
+    pub(crate) export_scale: f32,
+    pub(crate) export_solid_bg: bool,
     pub(crate) guides: Vec<SnapGuide>,
     /// Last known canvas rect in window coords: (origin_x, origin_y, w, h).
     pub(crate) canvas_rect: Rc<Cell<(f32, f32, f32, f32)>>,
@@ -173,6 +175,8 @@ impl CraftApp {
             active_field: None,
             text_edit: None,
             snap_enabled: true,
+            export_scale: 2.0,
+            export_solid_bg: false,
             guides: Vec::new(),
             canvas_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
         }

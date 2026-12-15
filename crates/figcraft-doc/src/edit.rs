@@ -45,15 +45,32 @@ impl Document {
     /// ancestor (so a frame + its child clone/move only once).
     /// Input order is preserved.
     pub fn top_level_ids(&self, ids: &[u64]) -> Vec<u64> {
+        // One indexed pass (id -> parent) instead of a tree walk per
+        // id: align of 1000 frames was O(frames x nodes), 58ms (PR15).
+        let mut parent: std::collections::HashMap<u64, Option<u64>> = Default::default();
+        fn index(
+            nodes: &[crate::Node],
+            p: Option<u64>,
+            m: &mut std::collections::HashMap<u64, Option<u64>>,
+        ) {
+            for n in nodes {
+                m.insert(n.id, p);
+                index(&n.children, Some(n.id), m);
+            }
+        }
+        index(&self.nodes, None, &mut parent);
+        let id_set: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        let mut seen: std::collections::HashSet<u64> = Default::default();
         let mut out: Vec<u64> = Vec::new();
         for &id in ids {
-            if out.contains(&id) || self.find(id).is_none() {
+            if !seen.insert(id) || !parent.contains_key(&id) {
                 continue;
             }
             let mut cur = id;
             let mut has_selected_ancestor = false;
-            while let Some(parent) = self.parent_id(cur) {
-                if ids.contains(&parent) {
+            while let Some(Some(parent_id)) = parent.get(&cur) {
+                let parent = *parent_id;
+                if id_set.contains(&parent) {
                     has_selected_ancestor = true;
                     break;
                 }

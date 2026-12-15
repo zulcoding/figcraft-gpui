@@ -52,27 +52,32 @@ pub fn selection_bbox(rects: &[Rect]) -> Option<Rect> {
 }
 
 impl Document {
-    fn rect_of(&self, id: u64) -> Option<Rect> {
-        self.find(id).map(|n| (n.x, n.y, n.w, n.h))
-    }
-
     /// Align top-level `ids`. Returns true if anything moved.
     pub fn align(&mut self, ids: &[u64], align: Align) -> bool {
         let roots = self.top_level_ids(ids);
+        let rect_index: std::collections::HashMap<u64, Rect> = self
+            .flatten()
+            .iter()
+            .map(|n| (n.id, (n.x, n.y, n.w, n.h)))
+            .collect();
         let reference = if roots.len() >= 2 {
-            let rects: Vec<Rect> = roots.iter().filter_map(|&id| self.rect_of(id)).collect();
+            let rects: Vec<Rect> = roots
+                .iter()
+                .filter_map(|id| rect_index.get(id).copied())
+                .collect();
             selection_bbox(&rects)
         } else if roots.len() == 1 {
-            self.parent_id(roots[0]).and_then(|p| self.rect_of(p))
+            self.parent_id(roots[0])
+                .and_then(|p| rect_index.get(&p).copied())
         } else {
             None
         };
         let Some((rx, ry, rw, rh)) = reference else {
             return false;
         };
-        let mut moved = false;
+        let mut deltas = std::collections::HashMap::new();
         for id in roots {
-            let Some((x, y, w, h)) = self.rect_of(id) else {
+            let Some((x, y, w, h)) = rect_index.get(&id).copied() else {
                 continue;
             };
             let (dx, dy) = match align {
@@ -84,10 +89,11 @@ impl Document {
                 Align::Bottom => (0.0, ry + rh - (y + h)),
             };
             if dx != 0.0 || dy != 0.0 {
-                self.move_node(id, dx, dy);
-                moved = true;
+                deltas.insert(id, (dx, dy));
             }
         }
+        let moved = !deltas.is_empty();
+        self.move_nodes(&deltas);
         moved
     }
 
@@ -97,9 +103,14 @@ impl Document {
         if roots.len() < 3 {
             return false;
         }
+        let rect_index: std::collections::HashMap<u64, Rect> = self
+            .flatten()
+            .iter()
+            .map(|n| (n.id, (n.x, n.y, n.w, n.h)))
+            .collect();
         let mut items: Vec<(u64, Rect)> = roots
             .iter()
-            .filter_map(|&id| self.rect_of(id).map(|r| (id, r)))
+            .filter_map(|&id| rect_index.get(&id).map(|r| (id, *r)))
             .collect();
         if items.len() < 3 {
             return false;
@@ -121,19 +132,16 @@ impl Document {
         let total_size: f32 = items.iter().map(|(_, r)| size(r)).sum();
         let gap = (span_end - span_start - total_size) / (items.len() - 1) as f32;
         let mut cursor = span_start;
-        let mut moved = false;
+        let mut deltas = std::collections::HashMap::new();
         for (id, r) in items {
             let delta = cursor - start(&r);
             if delta != 0.0 {
-                if horiz {
-                    self.move_node(id, delta, 0.0);
-                } else {
-                    self.move_node(id, 0.0, delta);
-                }
-                moved = true;
+                deltas.insert(id, if horiz { (delta, 0.0) } else { (0.0, delta) });
             }
             cursor += size(&r) + gap;
         }
+        let moved = !deltas.is_empty();
+        self.move_nodes(&deltas);
         moved
     }
 }
@@ -294,5 +302,28 @@ mod tests {
             .collect();
         let (dx, _, _) = snap_move((5003.0, 100.0, 20.0, 20.0), &targets, 6.0);
         assert_eq!(dx, 1.0); // left 5003 -> center 5004 of target at 5000
+    }
+    #[test]
+    fn align_many_frames_indexed_moves_children_once() {
+        let mut doc = Document::new();
+        let mut ids = Vec::new();
+        for i in 0..200 {
+            let f = doc.create(NodeKind::Frame, i as f32 * 10.0, 0.0, 100.0, 80.0);
+            doc.create_child(
+                f,
+                NodeKind::Rectangle,
+                i as f32 * 10.0 + 5.0,
+                5.0,
+                20.0,
+                20.0,
+            );
+            ids.push(f);
+        }
+        assert!(doc.align(&ids, Align::Left));
+        for &id in &ids {
+            let n = doc.find(id).unwrap();
+            assert_eq!(n.x, 0.0);
+            assert_eq!(n.children[0].x, 5.0, "child moved once with frame");
+        }
     }
 }

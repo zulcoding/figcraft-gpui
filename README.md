@@ -131,8 +131,9 @@ packages are wiped — re-install them with `./restore-deps.sh`
   Ctrl+Z/Y mid-edit is session-local undo/redo.
 - Export: **SVG** (`document.svg`, Ctrl+E / toolbar button), with frame
   children clipped via `<clipPath>`; **PNG** (`document.png`,
-  Ctrl+Shift+E / toolbar button) at **2x scale, transparent
-  background**, rendered headlessly by the isolated
+  Ctrl+Shift+E / toolbar button) at **1x/2x/3x scale (toolbar cycle), transparent or solid-white
+  background (toolbar toggle)**, selection/frame only when selected
+  (exact bbox) else whole document, rendered headlessly by the isolated
   `crates/figcraft-export` crate (document SVG -> resvg + tiny-skia;
   system fonts for text nodes, 1x/2x/3x and solid-background options
   in its API).

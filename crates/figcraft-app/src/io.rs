@@ -44,18 +44,50 @@ impl CraftApp {
     }
     pub(crate) fn export_svg(&mut self, cx: &mut Context<Self>) {
         let path = Self::svg_path();
-        match std::fs::write(&path, self.doc.to_svg()) {
-            Ok(()) => self.status = format!("Exported SVG to {}", path.display()),
+        let (svg, scope) = if self.selection.is_empty() {
+            (self.doc.to_svg(), "document")
+        } else {
+            match self.doc.to_svg_selection(&self.selection) {
+                Some(s) => (s, "selection"),
+                None => (self.doc.to_svg(), "document"),
+            }
+        };
+        match std::fs::write(&path, svg) {
+            Ok(()) => self.status = format!("Exported SVG ({scope}) to {}", path.display()),
             Err(e) => self.status = format!("SVG export failed: {e}"),
         }
         cx.notify();
     }
-    /// PNG export at the default 2x scale, transparent background
-    /// (figcraft-export::PngOptions::default), to document.png.
+    /// PNG export at the toolbar scale (1x/2x/3x) and background
+    /// (transparent/solid white); selection/frame if selected.
     pub(crate) fn export_png(&mut self, cx: &mut Context<Self>) {
         let path = Self::png_path();
-        match figcraft_export::write_png(&self.doc, &path, figcraft_export::PngOptions::default()) {
-            Ok(()) => self.status = format!("Exported PNG (2x) to {}", path.display()),
+        let options = figcraft_export::PngOptions::new(self.export_scale).with_background(
+            if self.export_solid_bg {
+                figcraft_export::Background::Solid(Color::rgb(255, 255, 255))
+            } else {
+                figcraft_export::Background::Transparent
+            },
+        );
+        let (result, scope) = if self.selection.is_empty() {
+            (
+                figcraft_export::write_png(&self.doc, &path, options),
+                "document",
+            )
+        } else {
+            (
+                figcraft_export::write_png_selection(&self.doc, &self.selection, &path, options),
+                "selection",
+            )
+        };
+        match result {
+            Ok(()) => {
+                self.status = format!(
+                    "Exported PNG ({scope}, {}x) to {}",
+                    self.export_scale,
+                    path.display()
+                )
+            }
             Err(e) => self.status = format!("PNG export failed: {e}"),
         }
         cx.notify();

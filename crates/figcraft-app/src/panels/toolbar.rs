@@ -8,6 +8,8 @@ pub(crate) enum ActionKind {
     Load,
     ExportSvg,
     ExportPng,
+    CycleExportScale,
+    ToggleExportBg,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -74,6 +76,24 @@ impl CraftApp {
             ActionKind::Load => self.load(cx),
             ActionKind::ExportSvg => self.export_svg(cx),
             ActionKind::ExportPng => self.export_png(cx),
+            ActionKind::CycleExportScale => {
+                self.export_scale = match self.export_scale {
+                    1.0 => 2.0,
+                    2.0 => 3.0,
+                    _ => 1.0,
+                };
+                self.status = format!("PNG export scale {}x", self.export_scale);
+                cx.notify();
+            }
+            ActionKind::ToggleExportBg => {
+                self.export_solid_bg = !self.export_solid_bg;
+                self.status = if self.export_solid_bg {
+                    "PNG background: solid white".into()
+                } else {
+                    "PNG background: transparent".into()
+                };
+                cx.notify();
+            }
             ActionKind::ZoomIn => self.zoom_centered(1.25, cx),
             ActionKind::ZoomOut => self.zoom_centered(0.8, cx),
             ActionKind::ZoomReset => {
@@ -114,6 +134,20 @@ impl CraftApp {
             .child(self.action_button("Load", ActionKind::Load, cx))
             .child(self.action_button("Export SVG", ActionKind::ExportSvg, cx))
             .child(self.action_button("Export PNG", ActionKind::ExportPng, cx))
+            .child(self.action_button(
+                &format!("{}x", self.export_scale),
+                ActionKind::CycleExportScale,
+                cx,
+            ))
+            .child(self.action_button(
+                if self.export_solid_bg {
+                    "BG Solid"
+                } else {
+                    "BG Alpha"
+                },
+                ActionKind::ToggleExportBg,
+                cx,
+            ))
             .child(div().w(px(8.0)))
             .child(self.action_button("−", ActionKind::ZoomOut, cx))
             .child(

@@ -134,6 +134,27 @@ pub fn write_png(doc: &Document, path: &Path, options: PngOptions) -> Result<(),
     Ok(())
 }
 
+/// PNG of only the selected roots (frame/selection export, exact bbox).
+pub fn export_png_selection(
+    doc: &Document,
+    ids: &[u64],
+    options: PngOptions,
+) -> Result<Vec<u8>, ExportError> {
+    let svg = doc
+        .to_svg_selection(ids)
+        .ok_or(ExportError::EmptyDocument)?;
+    export_svg_to_png(&svg, options)
+}
+pub fn write_png_selection(
+    doc: &Document,
+    ids: &[u64],
+    path: &Path,
+    options: PngOptions,
+) -> Result<(), ExportError> {
+    std::fs::write(path, export_png_selection(doc, ids, options)?)?;
+    Ok(())
+}
+
 /// Render an SVG string to PNG bytes. Exposed for tests and for
 /// callers that already have SVG; document export goes through
 /// [`export_png`].
@@ -151,27 +172,35 @@ pub fn export_svg_to_png(svg: &str, options: PngOptions) -> Result<Vec<u8>, Expo
     // FontdbResolver::system() alone leaves generic families unset,
     // so "sans-serif" would not resolve; set them to the first
     // installed candidate (Noto/DejaVu/Liberation on Linux).
+    // Font database scanned once per process (PR15: rescan per export
+    // was a PNG hotspot); clones share face data.
+    static FONTDB: std::sync::OnceLock<usvg::fontdb::Database> = std::sync::OnceLock::new();
     let font_resolver = usvg::FontdbResolver::new(|| {
-        let mut db = usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        let installed: Vec<String> = db
-            .faces()
-            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
-            .collect();
-        let pick = |candidates: &[&str]| {
-            candidates
-                .iter()
-                .find(|c| installed.iter().any(|name| name == *c))
-                .map(|c| c.to_string())
-                .or_else(|| installed.first().cloned())
-        };
-        if let Some(sans) = pick(&["Noto Sans", "DejaVu Sans", "Liberation Sans", "Arial"]) {
-            db.set_sans_serif_family(sans);
-        }
-        if let Some(serif) = pick(&["Noto Serif", "DejaVu Serif", "Liberation Serif"]) {
-            db.set_serif_family(serif);
-        }
-        db
+        FONTDB
+            .get_or_init(|| {
+                let mut db = usvg::fontdb::Database::new();
+                db.load_system_fonts();
+                let installed: Vec<String> = db
+                    .faces()
+                    .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+                    .collect();
+                let pick = |candidates: &[&str]| {
+                    candidates
+                        .iter()
+                        .find(|c| installed.iter().any(|name| name == *c))
+                        .map(|c| c.to_string())
+                        .or_else(|| installed.first().cloned())
+                };
+                if let Some(sans) = pick(&["Noto Sans", "DejaVu Sans", "Liberation Sans", "Arial"])
+                {
+                    db.set_sans_serif_family(sans);
+                }
+                if let Some(serif) = pick(&["Noto Serif", "DejaVu Serif", "Liberation Serif"]) {
+                    db.set_serif_family(serif);
+                }
+                db
+            })
+            .clone()
     });
     let resolvers = usvg::Resolvers {
         font: &font_resolver,
@@ -331,5 +360,32 @@ mod tests {
         let pixmap = decode(&export_png(&doc, PngOptions::new(1.0)).unwrap());
         let painted = pixmap.pixels().iter().filter(|p| p.alpha() > 0).count();
         assert!(painted > 100, "expected glyph pixels, got {painted}");
+    }
+    #[test]
+    fn png_selection_exact_bbox_and_scales() {
+        let mut doc = Document::new();
+        let frame = doc.create(NodeKind::Frame, 100.0, 80.0, 200.0, 120.0);
+        doc.create_child(frame, NodeKind::Rectangle, 120.0, 100.0, 50.0, 40.0);
+        doc.create(NodeKind::Rectangle, 900.0, 900.0, 50.0, 50.0);
+        for (scale, w, h) in [(1.0, 200, 120), (2.0, 400, 240), (3.0, 600, 360)] {
+            let p = decode(&export_png_selection(&doc, &[frame], PngOptions::new(scale)).unwrap());
+            assert_eq!((p.width(), p.height()), (w, h), "scale {scale}");
+        }
+        let svg = doc.to_svg_selection(&[frame]).unwrap();
+        assert!(svg.contains("viewBox=\"100.0 80.0 200.0 120.0\""), "{svg}");
+        assert!(matches!(
+            export_png_selection(&doc, &[9999], PngOptions::new(1.0)),
+            Err(ExportError::EmptyDocument)
+        ));
+        // Solid bg fills corners; transparent does not.
+        let solid = decode(
+            &export_png_selection(
+                &doc,
+                &[frame],
+                PngOptions::new(1.0).with_background(Background::Solid(Color::rgb(255, 255, 255))),
+            )
+            .unwrap(),
+        );
+        assert_eq!(pixel(&solid, 199, 119).3, 255);
     }
 }
