@@ -275,13 +275,23 @@ Dragging a freeform child edits its `offset`; moving a freeform frame
 (top-level intent, or managed cache) carries the whole subtree through
 relayout. Reparenting recomputes `offset` (or clears it) to preserve
 the visual rect when the destination is freeform/top-level (§9).
-Legacy v1 files have no `offset`: on load it is derived top-down as
-`legacy_child_xy - reconstructed_parent_origin` in `f32` — against the
-already-reconstructed parent, not the legacy parent value — so
-reconstruction error does not accumulate with nesting depth: each
-restored position differs from its legacy value by at most one `f32`
-rounding at that magnitude (<= 0.125pt within the §8.2 domain),
-independent of depth. The derived offset becomes the intent and is
+Legacy v1 files have no `offset`: on load it is derived top-down using
+the same working-origin convention as the solver (§6), never a
+separate `f32` reconstruction pass:
+
+```text
+parent_working_origin: f64
+offset = f32(f64(legacy_child_position) - parent_working_origin)
+child_working_origin = parent_working_origin + f64(offset)
+```
+
+Deriving against the already-reconstructed parent working origin —
+not the legacy parent value — keeps reconstruction error from
+accumulating with nesting depth: each restored position differs from
+its legacy value by at most 0.125pt within the §8.2 domain,
+independent of depth. PR20 requires an alternating-magnitude nested
+legacy fixture; PR21 verifies the resulting geometry through the
+actual solver. The derived offset becomes the intent and is
 written on save; thereafter it, not the legacy cache, is
 authoritative. A nested legacy precision fixture is required in PR20.
 In a v2 file, `offset` present on a top-level/managed node, or absent
@@ -476,8 +486,9 @@ Supported numeric domain: top-level intent `x/y` finite within ±1e6;
 valid legacy coordinates; transitions involving resolved v2
 coordinates remain subject to §9 destination-domain preflight —
 positional intent is never silently clamped);
-serialized cache `x/y` finite within ±2e6, with origin addition
-saturating into that bound; `w/h` and Fill `basis` finite within
+serialized cache origins finite within ±2e6 (saturation occurs only
+when materializing output geometry per §6; intermediate working
+origins remain unsaturated); `w/h` and Fill `basis` finite within
 1..=1e6; `gap`/padding finite within 0..=1e6. Clear load errors (no silent intent loss) for
 anything outside that domain — including legacy files, whose
 out-of-domain coordinates are rejected with a clear error rather than
@@ -525,12 +536,16 @@ bounded resolved size; fixture required. **Precision contract:**
 geometry-preserving transitions (disable, reparent to freeform,
 legacy migration) preserve each node's position within 0.125pt
 absolute — the `f32` reconstruction bound at domain magnitudes —
-with no accumulation across descendants (offsets are derived against
-reconstructed origins, §5.4, or left unchanged, and placement
-propagates unrounded `f64` working origins, §6; the contract applies
-when no output saturation engages). A multilevel
-fractional-offset disable fixture is required, not only a direct-child
-one. This tolerance is
+with no accumulation across descendants. Offset derivation in every
+geometry-preserving transition uses pre-transition **unrounded child
+working positions** and reconstructed post-transition parent working
+origins, subtraction in `f64`, one final conversion to `f32` offset
+intent — never materialized cache values. Placement propagates
+unrounded `f64` working origins (§6); the contract applies when no
+output saturation engages. Required fixtures: multilevel
+fractional-offset disable, including a large-origin case where
+deriving from materialized positions would move a grandchild by
+0.25pt. This tolerance is
 distinct from exact relayout idempotence and canonical save/load
 round-trip, which remain exact. A fractional large-origin disable
 fixture is required.
@@ -538,7 +553,7 @@ fixture is required.
 | Interaction | Behavior |
 |---|---|
 | Enable auto-layout on frame | Children keep order (= z-order); existing child sizing intent is preserved (dormant Hug/Fill activates), plain Fixed children keep sizes; the frame's own outer sizing is preserved (a dormant Hug axis becomes a real hug; outer Fill stays Fill); defaults axis Horizontal, gap 0, padding 0, align Start/Start; children rearrange immediately; one undo |
-| Disable auto-layout | Geometry preservation covers the frame, its children, and all descendants. `layout = None`; each direct child gains `offset` = resolved position minus frame origin (§5.4); direct-child Fill axes convert to Fixed at resolved size and Hug leaves to Fixed, but active Hug on nested auto-frame/text children is preserved (resetting it would redistribute that child's own Fill descendants); the frame's own Hug axes reset to Fixed at resolved size (freeform Hug unsupported, §5.3), while a Fill axis preserved because the frame is itself managed by an outer auto frame has its `basis` set to the pre-disable **intrinsic contribution** (§6.2) — not the allocated resolved size, which differs under equal-split allocation — before the frame becomes freeform. Fixture-tested: direct Hug parent, nested Hug→Fill-auto→unequal Fill siblings, and Hug child with unequal Fill descendants, across disable/undo/redo/save/load; one undo |
+| Disable auto-layout | Geometry preservation covers the frame, its children, and all descendants. `layout = None`; each direct child gains `offset` derived from unrounded working positions per §9 precision contract (§5.4); direct-child Fill axes convert to Fixed at resolved size and Hug leaves to Fixed, but active Hug on nested auto-frame/text children is preserved (resetting it would redistribute that child's own Fill descendants); the frame's own Hug axes reset to Fixed at resolved size (freeform Hug unsupported, §5.3), while a Fill axis preserved because the frame is itself managed by an outer auto frame has its `basis` set to the pre-disable **intrinsic contribution** (§6.2) — not the allocated resolved size, which differs under equal-split allocation — before the frame becomes freeform. Fixture-tested: direct Hug parent, nested Hug→Fill-auto→unequal Fill siblings, and Hug child with unequal Fill descendants, across disable/undo/redo/save/load; one undo |
 | Create/draw shape or text inside auto frame | New node appended at end of flow with Fixed/Fixed at drawn size, relayout immediately; one undo |
 | Multi-selection drag containing managed children | Rejected as a whole with a status message, matching align/distribute; v1 reorder drag is single-child only |
 | Change axis/gap/padding/align | Intent change + relayout; one undo per committed field edit |
