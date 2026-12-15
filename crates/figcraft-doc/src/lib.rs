@@ -19,7 +19,7 @@ mod validate;
 
 pub use align::{selection_bbox, snap_move, Align, Distribute, SnapGuide};
 pub use color::Color;
-pub use document::Document;
+pub use document::{Document, RectAxis, RectEdit};
 pub use edit::{Clipboard, ZOrder, DUPLICATE_OFFSET};
 pub use geom::{
     clamp_point_to_rect, clipped_child_rect, combine_clip, intersect_rect, normalize_rect, Rect,

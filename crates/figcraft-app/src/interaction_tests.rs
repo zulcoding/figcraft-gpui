@@ -1278,6 +1278,13 @@ fn properties_auto_layout_enable_edit_sizing_disable_undo(cx: &mut TestAppContex
         assert_eq!(app.history.undo_depth(), 4);
         app.update_layout(|l| l.axis = Axis::Horizontal, "H", cx);
         assert_eq!(app.history.undo_depth(), 5);
+        // Main/cross align wiring; repeat same value = no history.
+        app.update_layout(|l| l.cross_align = CrossAlign::Center, "C", cx);
+        assert_eq!(app.doc.find(rect).unwrap().y, 80.0 + (480.0 - 140.0) / 2.0);
+        app.update_layout(|l| l.cross_align = CrossAlign::Center, "C", cx);
+        assert_eq!(app.history.undo_depth(), 6);
+        app.update_layout(|l| l.cross_align = CrossAlign::Start, "S", cx);
+        assert_eq!(app.history.undo_depth(), 7);
         // Managed child: x/y read-only, W Fill selector reallocates.
         app.selection = vec![rect];
         assert!(!app.field_enabled(FieldId::X));
@@ -1291,7 +1298,7 @@ fn properties_auto_layout_enable_edit_sizing_disable_undo(cx: &mut TestAppContex
         assert!(!app.field_enabled(FieldId::W), "Fill w read-only");
         // inner 616 - ellipse160 - text320 - gaps32 = 104.
         assert_eq!(app.doc.find(rect).unwrap().w, 104.0);
-        assert_eq!(app.history.undo_depth(), 6);
+        assert_eq!(app.history.undo_depth(), 8);
         // Save/reopen preserves intent + resolved geometry.
         let json = app.doc.to_json().unwrap();
         let mut back = Document::from_json(&json).unwrap();
@@ -1309,7 +1316,7 @@ fn properties_auto_layout_enable_edit_sizing_disable_undo(cx: &mut TestAppContex
             .collect();
         app.toggle_auto_layout(cx);
         assert_eq!(app.doc.find(frame).unwrap().layout, None);
-        assert_eq!(app.history.undo_depth(), 7);
+        assert_eq!(app.history.undo_depth(), 9);
         app.relayout(cx);
         for (id, geom) in [rect, ellipse].iter().zip(before.iter()) {
             let n = app.doc.find(*id).unwrap();

@@ -10,6 +10,21 @@ fn is_legacy_schema_version(v: &u32) -> bool {
 }
 pub const MAX_SCHEMA_VERSION: u32 = 2;
 
+/// One rect axis edited from Properties (axis-specific intent edit).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RectAxis {
+    X,
+    Y,
+    W,
+    H,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RectEdit {
+    Changed,
+    Unchanged,
+    Rejected,
+}
+
 /// The document: a tree of nodes. Top-level nodes are in `nodes`;
 /// frames hold their own `children`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -195,44 +210,94 @@ impl Document {
         }
     }
 
-    /// Properties rect edit translated into intent (RFC §4.2/§9):
-    /// managed x/y is layout-owned and kept; a freeform child's
-    /// offset follows the new position; w/h only change on axes
-    /// whose effective sizing is Fixed (incl. unsupported Hug).
-    pub fn set_rect_intent(&mut self, id: u64, x: f32, y: f32, w: f32, h: f32) {
+    /// Axis-specific Properties rect edit translated into intent
+    /// (RFC §4.2/§9, Astra PR23 P2): only the edited axis changes,
+    /// untouched offset components are preserved exactly (never
+    /// reconstructed from saturated cache), and derived intent is
+    /// domain-preflighted atomically. Managed x/y is layout-owned;
+    /// w/h only change on effectively-Fixed axes.
+    pub fn set_rect_axis_intent(&mut self, id: u64, axis: RectAxis, value: f32) -> RectEdit {
+        if !value.is_finite() {
+            return RectEdit::Rejected;
+        }
         let parent = self
             .parent_id(id)
             .and_then(|pid| self.find(pid))
             .map(|p| (p.layout.is_some(), p.x, p.y));
         let Some(n) = self.find_mut(id) else {
-            return;
+            return RectEdit::Rejected;
         };
-        match parent {
-            Some((true, _, _)) => {} // managed: position is cache
-            Some((false, px, py)) => {
-                n.x = x;
-                n.y = y;
-                n.offset = Some(Point {
-                    x: x - px,
-                    y: y - py,
-                });
+        match axis {
+            RectAxis::X | RectAxis::Y => match parent {
+                Some((true, _, _)) => RectEdit::Rejected, // managed cache
+                Some((false, px, py)) => {
+                    let derived =
+                        f64::from(value) - f64::from(if axis == RectAxis::X { px } else { py });
+                    if derived.abs() > 2e6 {
+                        return RectEdit::Rejected;
+                    }
+                    let mut offset = n.offset.unwrap_or(Point {
+                        x: n.x - px,
+                        y: n.y - py,
+                    });
+                    let slot = if axis == RectAxis::X {
+                        &mut offset.x
+                    } else {
+                        &mut offset.y
+                    };
+                    if *slot == derived as f32 {
+                        return RectEdit::Unchanged;
+                    }
+                    *slot = derived as f32;
+                    n.offset = Some(offset);
+                    if axis == RectAxis::X {
+                        n.x = value;
+                    } else {
+                        n.y = value;
+                    }
+                    RectEdit::Changed
+                }
+                None => {
+                    if value.abs() > 1e6 {
+                        return RectEdit::Rejected;
+                    }
+                    let slot = if axis == RectAxis::X {
+                        &mut n.x
+                    } else {
+                        &mut n.y
+                    };
+                    if *slot == value {
+                        return RectEdit::Unchanged;
+                    }
+                    *slot = value;
+                    RectEdit::Changed
+                }
+            },
+            RectAxis::W | RectAxis::H => {
+                if !(1.0..=1e6).contains(&value) {
+                    return RectEdit::Rejected;
+                }
+                let hug_supported =
+                    (n.kind == NodeKind::Frame && n.layout.is_some()) || n.kind == NodeKind::Text;
+                let mode = if axis == RectAxis::W {
+                    n.sizing.width.mode
+                } else {
+                    n.sizing.height.mode
+                };
+                if mode != SizeMode::Fixed && !(mode == SizeMode::Hug && !hug_supported) {
+                    return RectEdit::Rejected;
+                }
+                let slot = if axis == RectAxis::W {
+                    &mut n.w
+                } else {
+                    &mut n.h
+                };
+                if *slot == value {
+                    return RectEdit::Unchanged;
+                }
+                *slot = value;
+                RectEdit::Changed
             }
-            None => {
-                n.x = x;
-                n.y = y;
-            }
-        }
-        let hug_supported =
-            (n.kind == NodeKind::Frame && n.layout.is_some()) || n.kind == NodeKind::Text;
-        if n.sizing.width.mode == SizeMode::Fixed
-            || (n.sizing.width.mode == SizeMode::Hug && !hug_supported)
-        {
-            n.w = w.max(1.0);
-        }
-        if n.sizing.height.mode == SizeMode::Fixed
-            || (n.sizing.height.mode == SizeMode::Hug && !hug_supported)
-        {
-            n.h = h.max(1.0);
         }
     }
 

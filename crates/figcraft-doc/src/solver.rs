@@ -6,7 +6,7 @@
 //! `f32` cache domain happens only when writing `x/y/w/h` (§6).
 
 use crate::layout::{AutoLayout, Axis, AxisSizing, CrossAlign, MainAlign, SizeMode};
-use crate::{Document, Node, NodeKind, Point};
+use crate::{Document, Node, NodeKind, Point, RectAxis, RectEdit};
 
 /// Intrinsic single-line text size source (RFC §7). The app injects a
 /// GPUI-backed measurer in PR22; tests inject a deterministic fake.
@@ -1353,11 +1353,53 @@ mod tests {
         free.children = vec![free_child];
         let mut d = doc(vec![frame, free]);
         d.relayout_with(&FakeTextMeasurer);
-        d.set_rect_intent(2, 999.0, 999.0, 999.0, 33.0);
+        assert_eq!(
+            d.set_rect_axis_intent(2, RectAxis::X, 999.0),
+            RectEdit::Rejected
+        );
+        assert_eq!(
+            d.set_rect_axis_intent(2, RectAxis::W, 999.0),
+            RectEdit::Rejected
+        );
+        assert_eq!(
+            d.set_rect_axis_intent(2, RectAxis::H, 33.0),
+            RectEdit::Changed
+        );
         assert_eq!(geom(&d, 2), (0.0, 0.0, 300.0, 33.0));
-        d.set_rect_intent(4, 150.0, 140.0, 30.0, 30.0);
+        // Axis-specific: X edit preserves offset.y exactly and vice versa.
+        assert_eq!(
+            d.set_rect_axis_intent(4, RectAxis::X, 150.0),
+            RectEdit::Changed
+        );
+        assert_eq!(d.find(4).unwrap().offset, Some(Point { x: 50.0, y: 20.0 }));
+        assert_eq!(
+            d.set_rect_axis_intent(4, RectAxis::Y, 140.0),
+            RectEdit::Changed
+        );
         assert_eq!(d.find(4).unwrap().offset, Some(Point { x: 50.0, y: 40.0 }));
         d.relayout_with(&FakeTextMeasurer);
         assert_eq!(geom(&d, 4), (150.0, 140.0, 30.0, 30.0));
+        // Saturated cache: H-only edit must not reconstruct offset.x.
+        let mut sat_child = rect(6, 30.0, 30.0);
+        sat_child.x = 2e6; // saturated resolved cache
+        sat_child.offset = Some(Point { x: 500.0, y: 20.0 });
+        let mut sat = Node::new(5, NodeKind::Frame, "Sat".into(), 2e6, 0.0, 200.0, 100.0);
+        sat.children = vec![sat_child];
+        let mut d2 = doc(vec![sat]);
+        assert_eq!(
+            d2.set_rect_axis_intent(6, RectAxis::H, 44.0),
+            RectEdit::Changed
+        );
+        assert_eq!(
+            d2.find(6).unwrap().offset,
+            Some(Point { x: 500.0, y: 20.0 })
+        );
+        // Out-of-domain derived offset rejected atomically.
+        let before = d2.clone();
+        assert_eq!(
+            d2.set_rect_axis_intent(6, RectAxis::X, -100_000.0),
+            RectEdit::Rejected
+        );
+        assert_eq!(d2, before);
     }
 }

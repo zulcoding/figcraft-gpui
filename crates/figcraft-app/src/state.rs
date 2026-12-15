@@ -990,24 +990,29 @@ impl CraftApp {
                 if matches!(id, FieldId::W | FieldId::H) && v < 1.0 {
                     return invalid(self, "Width/height must be at least 1");
                 }
-                let Some(n) = self.doc.find(sel) else {
+                if self.doc.find(sel).is_none() {
                     self.deactivate_field(id);
                     return true;
-                };
-                let (mut x, mut y, mut w, mut h) = (n.x, n.y, n.w, n.h);
-                match id {
-                    FieldId::X => x = v,
-                    FieldId::Y => y = v,
-                    FieldId::W => w = v,
-                    FieldId::H => h = v,
+                }
+                let axis = match id {
+                    FieldId::X => RectAxis::X,
+                    FieldId::Y => RectAxis::Y,
+                    FieldId::W => RectAxis::W,
+                    FieldId::H => RectAxis::H,
                     _ => unreachable!(),
+                };
+                let snapshot = self.doc.clone();
+                match self.doc.set_rect_axis_intent(sel, axis, v) {
+                    RectEdit::Changed => {
+                        self.history.push_snapshot(snapshot);
+                        self.doc.relayout();
+                        self.status = format!("{id:?} = {}", fmt_num(v));
+                    }
+                    RectEdit::Unchanged => self.status = "Unchanged".to_string(),
+                    RectEdit::Rejected => {
+                        return invalid(self, "Value out of domain for this node");
+                    }
                 }
-                if (x, y, w, h) != (n.x, n.y, n.w, n.h) {
-                    self.history.commit(&self.doc);
-                    self.doc.set_rect_intent(sel, x, y, w, h);
-                    self.doc.relayout();
-                }
-                self.status = format!("{id:?} = {}", fmt_num(v));
             }
         }
         self.deactivate_field(id);
