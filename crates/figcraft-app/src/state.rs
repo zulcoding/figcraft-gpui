@@ -229,7 +229,11 @@ impl TextMeasurer for GpuiMeasurer {
             width = width.max(f32p(shaped.x_for_index(line.len())));
         }
         let size = (width, lines.len() as f32 * fs * 1.3);
-        self.cache.borrow_mut().insert(key, size);
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() > 4096 {
+            cache.clear();
+        }
+        cache.insert(key, size);
         size
     }
 }
