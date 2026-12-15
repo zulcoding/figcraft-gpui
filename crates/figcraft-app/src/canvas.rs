@@ -500,7 +500,7 @@ impl CraftApp {
             }
             Drag::Reorder {
                 id,
-                parent: _parent,
+                parent,
                 start_world,
                 orig,
                 cur,
@@ -746,7 +746,7 @@ impl CraftApp {
         let (ghost, insertion) = match &self.drag {
             Drag::Reorder {
                 id,
-                parent,
+                parent: _parent,
                 start_world,
                 orig,
                 cur,
