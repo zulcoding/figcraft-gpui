@@ -1280,7 +1280,9 @@ impl CraftApp {
         if self.active_field.is_some() {
             return; // the focused field handles its own keys
         }
-        if !matches!(self.drag, Drag::None) && ev.keystroke.key.as_str() != "escape" {
+        if !matches!(self.drag, Drag::None | Drag::TextSelect)
+            && ev.keystroke.key.as_str() != "escape"
+        {
             return; // no intervening edits mid-gesture (Astra P2-08)
         }
         let m = &ev.keystroke.modifiers;
