@@ -21,7 +21,8 @@ use std::rc::Rc;
 use figcraft_doc::{
     clamp_point_to_rect, combine_clip, handle_position, hit_handle, normalize_rect, selection_bbox,
     snap_move, Align, AutoLayout, Axis, Clipboard, Color, CrossAlign, Distribute, Document, Handle,
-    History, MainAlign, Node, NodeKind, Rect, SizeMode, SnapGuide, TextMeasurer, ZOrder,
+    History, MainAlign, Node, NodeKind, Rect, RectAxis, RectEdit, SizeMode, SnapGuide,
+    TextMeasurer, ZOrder,
 };
 use gpui::{
     application, assets, div, fill, init, open_window, point, prelude::*, px, quad, rgb, size, App,
