@@ -26,8 +26,14 @@ artifact.
   `crates/figcraft-export/examples/perf_baseline.rs`).
 - Ops: `.craft.json` load, `hit_test` (64 probe points), align all
   frames, `snap_move` against every node rect, `History::commit`
-  snapshot clone, PNG export at 1x (includes the known per-export
-  fontdb rescan; caching is planned separately).
+  snapshot clone, PNG export at 1x (fontdb cached since PR16).
+- Layout ops (PR25, RFC 0001 §11): full `relayout()` of flat auto
+  frames (100 / 1k / 10k children, Hug/Fill mix), nested auto
+  frames (1k/10k nodes, depth 8/32, mixed axes), mixed
+  freeform+auto 10k, gap change + relayout, single-child resize +
+  relayout in 10k, 1k Hug-text relayout (approximate measurer;
+  the app's shaped-text cache is separate), layout-document
+  JSON load and history commit/retention at 10k.
 - Timing: warm-up, then per-call microseconds from timed batches;
   p50/p95 over batch means. No criterion dependency.
 
@@ -70,12 +76,22 @@ cache is the planned first step. History commit clone is 0.39ms at
 
 ## Known hotspots / recommendations
 
-- PNG export rescans the system font database on every call
-  (fontdb cache planned, export polish PR).
-- Undo is whole-document snapshots (max 100): commit cost and
-  retained memory scale linearly with document size; the bench
-  reports a serialized-size proxy. Revisit only if 10k-node numbers
-  hurt real usage.
+- PNG export fontdb is cached per process since PR16; remaining
+  cost is render size.
+- Undo is whole-document snapshots, bounded since PR25 by both
+  100 entries and a 128 MiB estimated-retained-heap cap
+  (`History::MAX_RETAINED_BYTES`, oldest-first eviction, newest
+  always kept). The bench reports the estimator's retained bytes
+  after 100 commits of a 10k layout document; it is an accounting
+  proxy, not RSS. Delta history / structural sharing remain
+  deferred until these numbers hurt real usage.
+- Shaped-text measure cache (app) is bounded FIFO since PR25:
+  4096 entries / 4 MiB key text, oldest-first eviction, oversized
+  keys uncached — no more clear-all reshape cliff.
+- Relayout is full-document per mutation (RFC §11); incremental
+  invalidation only if the PR25 rows show a material problem.
+  Regression gate: p95 within 2x of the recorded baseline on the
+  same workflow, or an explicit explanation in the PR.
 - `snap_move` scans all target rects per mouse-move; fine at 1k,
   watch the 10k row before adding a spatial index.
 - `hit_test` walks the tree; same guidance as snap.

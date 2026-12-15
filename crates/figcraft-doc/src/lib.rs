@@ -25,7 +25,7 @@ pub use geom::{
     clamp_point_to_rect, clipped_child_rect, combine_clip, intersect_rect, normalize_rect, Rect,
 };
 pub use handles::{handle_position, hit_handle, Handle};
-pub use history::History;
+pub use history::{estimated_bytes, History};
 pub use layout::{
     AutoLayout, Axis, AxisSizing, CrossAlign, Insets, LayoutSizing, MainAlign, Point, SizeMode,
 };

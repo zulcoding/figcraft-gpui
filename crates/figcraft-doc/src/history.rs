@@ -1,19 +1,60 @@
-use crate::Document;
+use std::collections::VecDeque;
+
+use crate::{Document, Node};
 
 /// Snapshot-based undo/redo over whole documents.
 /// The app calls `commit` with the document *before* a mutation;
 /// `undo`/`redo` swap the live document with the stored snapshots.
-#[derive(Debug, Default)]
+///
+/// Retention is bounded two ways (PR25, RFC 0001 §10): at most
+/// [`History::MAX_ENTRIES`] snapshots and at most
+/// [`History::MAX_RETAINED_BYTES`] estimated retained heap across
+/// both stacks. Eviction drops the oldest undo entries first
+/// (O(1) `VecDeque::pop_front`); the newest entry is always kept,
+/// even if a single snapshot alone exceeds the byte budget, so
+/// undo never silently stops working on a huge document.
+#[derive(Debug)]
 pub struct History {
-    undo_stack: Vec<Document>,
-    redo_stack: Vec<Document>,
+    undo_stack: VecDeque<Entry>,
+    redo_stack: VecDeque<Entry>,
+    max_entries: usize,
+    max_bytes: usize,
 }
 
-const MAX_ENTRIES: usize = 100;
+#[derive(Debug)]
+struct Entry {
+    doc: Document,
+    bytes: usize,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl History {
+    pub const MAX_ENTRIES: usize = 100;
+    /// 128 MiB estimated retained heap. At 10k nodes a snapshot is
+    /// ~2-4 MiB estimated, so large documents keep roughly 30-60
+    /// undo steps instead of 100 snapshots retaining ~364 MiB
+    /// (serialized-size proxy, PR15); small documents still get
+    /// the full 100 entries.
+    pub const MAX_RETAINED_BYTES: usize = 128 * 1024 * 1024;
+
     pub fn new() -> Self {
-        Self::default()
+        Self::with_limits(Self::MAX_ENTRIES, Self::MAX_RETAINED_BYTES)
+    }
+
+    /// Custom retention limits (tests, future settings). Both are
+    /// clamped to at least 1 so the newest snapshot always fits.
+    pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+        }
     }
 
     /// Record the pre-mutation state. Any redo history is discarded.
@@ -24,11 +65,33 @@ impl History {
     /// Push an already-cloned pre-mutation snapshot (e.g. taken at drag
     /// start and only recorded if the drag actually changed anything).
     pub fn push_snapshot(&mut self, snapshot: Document) {
-        self.undo_stack.push(snapshot);
-        if self.undo_stack.len() > MAX_ENTRIES {
-            self.undo_stack.remove(0);
-        }
+        let bytes = estimated_bytes(&snapshot);
         self.redo_stack.clear();
+        self.undo_stack.push_back(Entry {
+            doc: snapshot,
+            bytes,
+        });
+        self.evict();
+    }
+
+    /// Drop oldest undo entries until both caps hold. The newest
+    /// entry is never evicted (single oversized snapshot case).
+    fn evict(&mut self) {
+        // Farthest redo future goes first, then oldest undo past;
+        // the newest entry overall is never evicted.
+        while self.undo_stack.len() + self.redo_stack.len() > 1
+            && (self.undo_stack.len() > self.max_entries || self.retained_bytes() > self.max_bytes)
+        {
+            if self.redo_stack.len() > 1
+                || (self.undo_stack.is_empty() && !self.redo_stack.is_empty())
+            {
+                self.redo_stack.pop_front();
+            } else if self.undo_stack.len() > 1 {
+                self.undo_stack.pop_front();
+            } else {
+                break;
+            }
+        }
     }
 
     pub fn can_undo(&self) -> bool {
@@ -40,18 +103,33 @@ impl History {
     }
 
     pub fn undo(&mut self, doc: &mut Document) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some(prev) = self.undo_stack.pop_back() else {
             return false;
         };
-        self.redo_stack.push(std::mem::replace(doc, prev));
+        let current = std::mem::replace(doc, prev.doc);
+        let bytes = estimated_bytes(&current);
+        self.redo_stack.push_back(Entry {
+            doc: current,
+            bytes,
+        });
+        self.evict();
         true
     }
 
     pub fn redo(&mut self, doc: &mut Document) -> bool {
-        let Some(next) = self.redo_stack.pop() else {
+        let Some(next) = self.redo_stack.pop_back() else {
             return false;
         };
-        self.undo_stack.push(std::mem::replace(doc, next));
+        let current = std::mem::replace(doc, next.doc);
+        let bytes = estimated_bytes(&current);
+        self.undo_stack.push_back(Entry {
+            doc: current,
+            bytes,
+        });
+        // Undo/redo only move entries between stacks, so the byte
+        // total cannot grow past what push_snapshot admitted; the
+        // entry cap is re-checked for symmetry.
+        self.evict();
         true
     }
 
@@ -62,12 +140,58 @@ impl History {
     pub fn redo_depth(&self) -> usize {
         self.redo_stack.len()
     }
+
+    /// Estimated retained heap across both stacks (see
+    /// [`estimated_bytes`]). An accounting proxy for the byte cap,
+    /// not an RSS measurement.
+    pub fn retained_bytes(&self) -> usize {
+        self.undo_stack
+            .iter()
+            .chain(self.redo_stack.iter())
+            .map(|e| e.bytes)
+            .sum()
+    }
+}
+
+/// Cheap retained-heap estimate for a document snapshot: allocated
+/// node-array capacity plus name/text heap capacity, walked once.
+/// O(nodes), same order as the clone it accompanies; no
+/// serialization. Saturating so pathological capacities cannot
+/// overflow the accounting.
+pub fn estimated_bytes(doc: &Document) -> usize {
+    fn walk(nodes: &[Node], total: &mut usize) {
+        for node in nodes {
+            *total = total
+                .saturating_add(node.name.capacity())
+                .saturating_add(node.text.capacity())
+                .saturating_add(
+                    node.children
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Node>()),
+                );
+            walk(&node.children, total);
+        }
+    }
+    let mut total = std::mem::size_of::<Document>().saturating_add(
+        doc.nodes
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Node>()),
+    );
+    walk(&doc.nodes, &mut total);
+    total
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::NodeKind;
+
+    fn doc_with_text(chars: usize) -> Document {
+        let mut doc = Document::new();
+        let id = doc.create(NodeKind::Text, 0.0, 0.0, 10.0, 10.0);
+        doc.set_text(id, &"x".repeat(chars));
+        doc
+    }
 
     #[test]
     fn undo_redo_round_trip() {
@@ -95,5 +219,70 @@ mod tests {
         assert!(!hist.can_redo());
         assert!(hist.undo(&mut doc));
         assert_eq!(doc.node_count(), 0);
+    }
+
+    #[test]
+    fn entry_cap_evicts_oldest() {
+        let mut hist = History::with_limits(3, usize::MAX);
+        for i in 0..5 {
+            let mut doc = Document::new();
+            doc.next_id = i + 1;
+            hist.push_snapshot(doc);
+        }
+        assert_eq!(hist.undo_depth(), 3);
+        // Oldest two (next_id 1, 2) evicted; undo walks 5, 4, 3.
+        let mut doc = Document::new();
+        for expected in [5, 4, 3] {
+            assert!(hist.undo(&mut doc));
+            assert_eq!(doc.next_id, expected);
+        }
+        assert!(!hist.undo(&mut doc));
+    }
+
+    #[test]
+    fn byte_cap_evicts_oldest_and_accounts_redo() {
+        // Each snapshot carries ~10 KiB of text heap.
+        let snap = doc_with_text(10 * 1024);
+        let one = estimated_bytes(&snap);
+        let mut hist = History::with_limits(100, one * 3);
+        for _ in 0..10 {
+            hist.push_snapshot(snap.clone());
+        }
+        assert_eq!(hist.undo_depth(), 3);
+        assert!(hist.retained_bytes() <= one * 3);
+
+        // Undo moves entries to redo without growing retention.
+        let mut doc = snap.clone();
+        assert!(hist.undo(&mut doc));
+        assert_eq!(hist.undo_depth(), 2);
+        assert_eq!(hist.redo_depth(), 1);
+        assert!(hist.retained_bytes() <= one * 3);
+        assert!(hist.redo(&mut doc));
+        assert_eq!(hist.undo_depth(), 3);
+        assert_eq!(hist.redo_depth(), 0);
+    }
+
+    #[test]
+    fn single_oversized_snapshot_is_kept() {
+        let snap = doc_with_text(64 * 1024);
+        let mut hist = History::with_limits(100, 1024);
+        hist.push_snapshot(snap.clone());
+        assert_eq!(hist.undo_depth(), 1);
+        assert!(hist.retained_bytes() > 1024);
+        // A second oversized snapshot evicts the first, not itself.
+        hist.push_snapshot(snap);
+        assert_eq!(hist.undo_depth(), 1);
+        let mut doc = Document::new();
+        assert!(hist.undo(&mut doc));
+        assert_eq!(doc.node_count(), 1);
+    }
+
+    #[test]
+    fn estimated_bytes_grows_with_content() {
+        let empty = estimated_bytes(&Document::new());
+        let small = estimated_bytes(&doc_with_text(10));
+        let large = estimated_bytes(&doc_with_text(100_000));
+        assert!(empty < small && small < large);
+        assert!(large >= 100_000);
     }
 }

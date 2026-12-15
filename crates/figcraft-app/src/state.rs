@@ -230,7 +230,61 @@ pub(crate) enum Drag {
 // Paint data (cloned into the canvas paint closure each frame)
 // ---------------------------------------------------------------------------
 
-pub(crate) type MeasureCache = Rc<RefCell<HashMap<(String, u32), (f32, f32)>>>;
+/// Bounded FIFO shaped-text cache (PR25): at most
+/// `MAX_ENTRIES` entries and `MAX_KEY_BYTES` of retained key text,
+/// evicting oldest-inserted first. Replaces the previous
+/// clear-everything-at-4096 cliff, which forced a full reshape
+/// storm after every overflow. FIFO (not LRU) keeps hit path O(1)
+/// with no order maintenance; a single key larger than
+/// `MAX_KEY_BYTES / 16` is never cached, so one huge text node
+/// cannot flush the whole cache.
+pub(crate) struct MeasureCacheInner {
+    map: HashMap<(String, u32), (f32, f32)>,
+    order: std::collections::VecDeque<(String, u32)>,
+    key_bytes: usize,
+}
+
+impl MeasureCacheInner {
+    pub(crate) const MAX_ENTRIES: usize = 4096;
+    pub(crate) const MAX_KEY_BYTES: usize = 4 * 1024 * 1024;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            key_bytes: 0,
+        }
+    }
+
+    pub(crate) fn get(&self, key: &(String, u32)) -> Option<(f32, f32)> {
+        self.map.get(key).copied()
+    }
+
+    pub(crate) fn insert(&mut self, key: (String, u32), size: (f32, f32)) {
+        if key.0.len() > Self::MAX_KEY_BYTES / 16 {
+            return;
+        }
+        if self.map.insert(key.clone(), size).is_none() {
+            self.key_bytes += key.0.len();
+            self.order.push_back(key);
+        }
+        while self.map.len() > Self::MAX_ENTRIES || self.key_bytes > Self::MAX_KEY_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.remove(&oldest).is_some() {
+                self.key_bytes -= oldest.0.len();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+pub(crate) type MeasureCache = Rc<RefCell<MeasureCacheInner>>;
 
 pub(crate) struct CraftApp {
     pub(crate) focus_handle: FocusHandle,
@@ -298,11 +352,7 @@ impl TextMeasurer for GpuiMeasurer {
             width = width.max(f32p(shaped.x_for_index(line.len())));
         }
         let size = (width, lines.len() as f32 * fs * 1.3);
-        let mut cache = self.cache.borrow_mut();
-        if cache.len() > 4096 {
-            cache.clear();
-        }
-        cache.insert(key, size);
+        self.cache.borrow_mut().insert(key, size);
         size
     }
 }
@@ -369,7 +419,7 @@ impl CraftApp {
             export_solid_bg: false,
             guides: Vec::new(),
             canvas_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
-            measure_cache: Rc::new(RefCell::new(HashMap::new())),
+            measure_cache: Rc::new(RefCell::new(MeasureCacheInner::new())),
         }
     }
 
@@ -1407,5 +1457,41 @@ impl CraftApp {
             self.space_held = false;
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod measure_cache_tests {
+    use super::MeasureCacheInner;
+
+    fn key(s: &str) -> (String, u32) {
+        (s.to_string(), 16.0f32.to_bits())
+    }
+
+    #[test]
+    fn fifo_evicts_oldest_not_everything() {
+        let mut cache = MeasureCacheInner::new();
+        for i in 0..MeasureCacheInner::MAX_ENTRIES + 10 {
+            cache.insert(key(&format!("t{i}")), (1.0, 1.0));
+        }
+        assert_eq!(cache.len(), MeasureCacheInner::MAX_ENTRIES);
+        assert!(cache.get(&key("t0")).is_none(), "oldest evicted");
+        assert!(cache.get(&key("t9")).is_none());
+        assert!(cache.get(&key("t10")).is_some(), "rest retained");
+        assert!(cache
+            .get(&key(&format!("t{}", MeasureCacheInner::MAX_ENTRIES + 9)))
+            .is_some());
+    }
+
+    #[test]
+    fn oversized_key_never_cached_and_reinsert_no_double_count() {
+        let mut cache = MeasureCacheInner::new();
+        let huge = "x".repeat(MeasureCacheInner::MAX_KEY_BYTES / 16 + 1);
+        cache.insert(key(&huge), (1.0, 1.0));
+        assert_eq!(cache.len(), 0);
+        cache.insert(key("a"), (1.0, 1.0));
+        cache.insert(key("a"), (2.0, 2.0));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(&key("a")), Some((2.0, 2.0)));
     }
 }
