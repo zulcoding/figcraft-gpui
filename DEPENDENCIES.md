@@ -40,7 +40,7 @@ already minimal (verified by grep + the spike F1 feature findings).
 
 ## Policy
 
-- **Licenses:** permissive allow-list only (MIT, Apache-2.0, BSD,
+- **Licenses:** permissive licenses plus explicitly approved MPL-2.0 (MIT, Apache-2.0, BSD,
   ISC, Zlib, Unicode, CC0, BSL, MPL-2.0, OpenSSL, Unlicense).
   Copyleft is denied by omission. MPL-2.0 is allowed (file-level
   copyleft, common in the font/text stack, compatible with
@@ -50,7 +50,8 @@ already minimal (verified by grep + the spike F1 feature findings).
   same PR, with justification.
 - **Advisories:** RustSec defaults (error). Any future `ignore`
   entry needs a reason + expiry in the PR that adds it.
-- **Wildcards:** denied — every direct dep carries a version.
+- **Wildcards:** denied — every registry dep carries a version;
+  workspace path deps are the intentional exception (`publish = false`).
 
 ## Updating
 

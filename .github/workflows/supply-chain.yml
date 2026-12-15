@@ -35,4 +35,4 @@ jobs:
           command: check all
           # Override action default --all-features: audit shipped
           # feature set (deny.toml [graph]), not driver/test-support.
-          arguments: ""
+          arguments: "--locked"
