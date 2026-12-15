@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Document, Node, NodeKind};
+use crate::{Axis, AxisSizing, Document, Node, NodeKind, Point, SizeMode};
 
 /// Offset applied to duplicated / pasted nodes, in world points.
 pub const DUPLICATE_OFFSET: f32 = 16.0;
@@ -134,26 +134,64 @@ impl Document {
         Clipboard { nodes }
     }
 
-    /// Duplicate the top-level selected nodes into their respective
-    /// parents (or root), offset by (+16, +16) world points, appended
-    /// on top of their siblings. Returns the new top-level clone ids
-    /// in selection order; empty when nothing valid is selected.
+    /// Duplicate the top-level selected nodes. Free nodes clone
+    /// offset (+16,+16) appended on top; managed children clone
+    /// immediately after their source with sizing/layout intent
+    /// copied deep and no offset (RFC §9). Fresh ids throughout.
     pub fn duplicate(&mut self, ids: &[u64]) -> Vec<u64> {
         let roots = self.top_level_ids(ids);
-        let mut clones: Vec<(Option<u64>, Node)> = Vec::new();
-        for id in roots {
-            let parent = self.parent_id(id);
-            if let Some(mut clone) = self.find(id).cloned() {
-                self.fresh_ids(&mut clone);
-                Self::offset_subtree(&mut clone, DUPLICATE_OFFSET, DUPLICATE_OFFSET);
-                clones.push((parent, clone));
+        // Atomic destination preflight before ID allocation
+        // (Astra PR24 P2-06).
+        for &id in &roots {
+            if self.is_managed(id) {
+                continue;
+            }
+            let Some(n) = self.find(id) else { continue };
+            let ok = match self.parent_id(id) {
+                Some(_) => n
+                    .offset
+                    .map(|o| {
+                        (o.x + DUPLICATE_OFFSET).abs() <= 2e6
+                            && (o.y + DUPLICATE_OFFSET).abs() <= 2e6
+                    })
+                    .unwrap_or(true),
+                None => {
+                    (n.x + DUPLICATE_OFFSET).abs() <= 1e6 && (n.y + DUPLICATE_OFFSET).abs() <= 1e6
+                }
+            };
+            if !ok {
+                return Vec::new();
             }
         }
         let mut new_ids = Vec::new();
-        for (parent, clone) in clones {
+        for id in roots {
+            let parent = self.parent_id(id);
+            let managed = self.is_managed(id);
+            let Some(mut clone) = self.find(id).cloned() else {
+                continue;
+            };
+            self.fresh_ids(&mut clone);
+            if managed {
+                clone.offset = None;
+            } else {
+                Self::offset_subtree(&mut clone, DUPLICATE_OFFSET, DUPLICATE_OFFSET);
+                if let Some(offset) = &mut clone.offset {
+                    offset.x += DUPLICATE_OFFSET;
+                    offset.y += DUPLICATE_OFFSET;
+                }
+            }
             new_ids.push(clone.id);
             if let Some(siblings) = self.siblings_mut(parent) {
-                siblings.push(clone);
+                if managed {
+                    let at = siblings
+                        .iter()
+                        .position(|n| n.id == id)
+                        .map(|i| i + 1)
+                        .unwrap_or(siblings.len());
+                    siblings.insert(at, clone);
+                } else {
+                    siblings.push(clone);
+                }
             }
         }
         new_ids
@@ -161,36 +199,87 @@ impl Document {
 
     /// Paste a clipboard payload with fresh ids on every paste.
     ///
-    /// - `target` is a single Frame: clones become its children,
-    ///   translated as a group so the payload bounding box sits at
-    ///   frame origin + (16, 16), i.e. cleanly inside the frame.
-    /// - `target` is a non-frame node: clones become its siblings
-    ///   (same parent, or root), offset (+16, +16) from the copied
-    ///   positions.
-    /// - `target` is `None` / unknown: clones land at root, offset
-    ///   (+16, +16).
-    ///
-    /// Returns the new top-level ids; empty for an empty payload.
+    /// - Auto-layout frame target: appended at end of flow, intent
+    ///   copied deep, no translation (RFC §9).
+    /// - Freeform frame target: bbox lands at frame + (16,16),
+    ///   offset intent recomputed.
+    /// - Non-frame target: siblings of the target, offset (+16,+16)
+    ///   (managed sibling parent => end of flow, no translation).
+    /// - `None` / unknown: root, offset (+16,+16).
     pub fn paste(&mut self, clipboard: &Clipboard, target: Option<u64>) -> Vec<u64> {
         if clipboard.is_empty() {
             return Vec::new();
         }
-        let (parent, dx, dy) = match target.and_then(|id| self.find(id).map(|n| (id, n))) {
-            Some((frame_id, frame)) if frame.kind == NodeKind::Frame => {
+        enum Dest {
+            Auto(u64),
+            FreeFrame(u64, f32, f32),
+            Sibling(Option<u64>),
+            Root,
+        }
+        let dest = match target.and_then(|id| {
+            self.find(id)
+                .map(|n| (id, n.kind, n.layout.is_some(), n.x, n.y))
+        }) {
+            Some((fid, NodeKind::Frame, true, _, _)) => Dest::Auto(fid),
+            Some((fid, NodeKind::Frame, false, fx, fy)) => Dest::FreeFrame(fid, fx, fy),
+            Some((id, _, _, _, _)) => {
+                let parent = self.parent_id(id);
+                match parent
+                    .and_then(|pid| self.find(pid))
+                    .map(|p| p.layout.is_some())
+                {
+                    Some(true) => Dest::Auto(parent.unwrap()),
+                    _ => Dest::Sibling(parent),
+                }
+            }
+            None => Dest::Root,
+        };
+        let (parent, dx, dy) = match dest {
+            Dest::Auto(fid) => (Some(fid), 0.0, 0.0),
+            Dest::FreeFrame(fid, fx, fy) => {
                 let (min_x, min_y) = payload_min(&clipboard.nodes);
                 (
-                    Some(frame_id),
-                    frame.x + DUPLICATE_OFFSET - min_x,
-                    frame.y + DUPLICATE_OFFSET - min_y,
+                    Some(fid),
+                    fx + DUPLICATE_OFFSET - min_x,
+                    fy + DUPLICATE_OFFSET - min_y,
                 )
             }
-            Some((id, _)) => (self.parent_id(id), DUPLICATE_OFFSET, DUPLICATE_OFFSET),
-            None => (None, DUPLICATE_OFFSET, DUPLICATE_OFFSET),
+            Dest::Sibling(parent) => (parent, DUPLICATE_OFFSET, DUPLICATE_OFFSET),
+            Dest::Root => (None, DUPLICATE_OFFSET, DUPLICATE_OFFSET),
         };
+        let parent_info = parent
+            .and_then(|pid| self.find(pid))
+            .map(|p| (p.layout.is_some(), p.x, p.y));
+        // Atomic preflight of translated clone intent before ID
+        // allocation (Astra PR24 P2-06).
+        for node in &clipboard.nodes {
+            let (nx, ny) = (node.x + dx, node.y + dy);
+            let ok = match parent_info {
+                Some((true, _, _)) => true,
+                Some((false, px, py)) => (nx - px).abs() <= 2e6 && (ny - py).abs() <= 2e6,
+                None => nx.abs() <= 1e6 && ny.abs() <= 1e6,
+            };
+            if !ok || !nx.is_finite() || !ny.is_finite() {
+                return Vec::new();
+            }
+        }
         let mut clones = clipboard.nodes.clone();
         for clone in &mut clones {
             self.fresh_ids(clone);
             Self::offset_subtree(clone, dx, dy);
+            // Root-of-clone offset intent follows the destination.
+            clone.offset = match parent_info {
+                Some((true, _, _)) => None,
+                Some((false, px, py)) => Some(Point {
+                    x: clone.x - px,
+                    y: clone.y - py,
+                }),
+                None => None,
+            };
+            if !matches!(parent_info, Some((true, _, _))) {
+                let (kind, has_layout) = (clone.kind, clone.layout.is_some());
+                convert_sizing_for_freeform(clone, kind, has_layout);
+            }
         }
         let new_ids: Vec<u64> = clones.iter().map(|n| n.id).collect();
         if let Some(siblings) = self.siblings_mut(parent) {
@@ -246,32 +335,47 @@ impl Document {
     }
 
     /// Move `id` under `new_parent` (`None` = root) at
-    /// `insert_index` (clamped; `None` = append on top), preserving
-    /// its world position exactly (coordinates are world-absolute).
-    /// Rejected (returns false, document unchanged) when the node or
-    /// parent does not exist, the parent is not a Frame, or the move
-    /// would create a cycle (into itself or its own descendant).
-    /// Also returns false when the node is already at that spot.
+    /// `insert_index` (clamped; `None` = append), translating
+    /// intent per RFC §9 destination rules. Auto destination:
+    /// insertion index + destination layout own geometry, sizing
+    /// preserved, offset cleared. Freeform/root: visual rect
+    /// preserved (offset derived from the destination's
+    /// post-removal resolved origin, Astra PR24 P2-04), Fill/Hug
+    /// conversions applied. Transactional: any domain rejection
+    /// restores the exact prior document.
     pub fn reparent_node(
         &mut self,
         id: u64,
         new_parent: Option<u64>,
         insert_index: Option<usize>,
     ) -> bool {
-        if self.find(id).is_none() {
+        let Some(node) = self.find(id) else {
+            return false;
+        };
+        let (nx, ny, nw, nh, nkind, nlayout) = (
+            node.x,
+            node.y,
+            node.w,
+            node.h,
+            node.kind,
+            node.layout.is_some(),
+        );
+        if ![nx, ny, nw, nh].iter().all(|v| v.is_finite()) {
             return false;
         }
-        if let Some(parent_id) = new_parent {
-            match self.find(parent_id) {
-                Some(parent) if parent.kind == NodeKind::Frame => {}
+        let dest_auto = match new_parent {
+            Some(pid) => match self.find(pid) {
+                Some(p) if p.kind == NodeKind::Frame => Some(p.layout.is_some()),
                 _ => return false,
-            }
-            if parent_id == id || self.is_descendant(id, parent_id) {
+            },
+            None => None,
+        };
+        if let Some(pid) = new_parent {
+            if pid == id || self.is_descendant(id, pid) {
                 return false;
             }
         }
         let old_parent = self.parent_id(id);
-        // Current index, to detect a no-op move within the same list.
         let old_index = {
             let siblings = match old_parent {
                 None => &self.nodes,
@@ -291,11 +395,53 @@ impl Document {
             if target == old_index {
                 return false;
             }
+        } else if dest_auto != Some(true)
+            && (!(1.0..=1e6).contains(&nw) || !(1.0..=1e6).contains(&nh))
+        {
+            return false;
         }
-        let Some(node) = self.remove(id) else {
+        let backup = self.clone();
+        let Some(mut node) = self.remove(id) else {
             return false;
         };
-        // Removing from the same list shifts later indices down by one.
+        if old_parent != new_parent {
+            // Destination may reflow once the node leaves its old
+            // parent; resolve before deriving offset intent.
+            if self.has_layout() {
+                self.relayout();
+            }
+            match dest_auto {
+                Some(true) => node.offset = None,
+                Some(false) => {
+                    let pid = new_parent.unwrap();
+                    let Some(dest) = self.find(pid) else {
+                        *self = backup;
+                        return false;
+                    };
+                    let (ox, oy) = (
+                        f64::from(node.x) - f64::from(dest.x),
+                        f64::from(node.y) - f64::from(dest.y),
+                    );
+                    if !ox.is_finite() || !oy.is_finite() || ox.abs() > 2e6 || oy.abs() > 2e6 {
+                        *self = backup;
+                        return false;
+                    }
+                    node.offset = Some(Point {
+                        x: ox as f32,
+                        y: oy as f32,
+                    });
+                    convert_sizing_for_freeform(&mut node, nkind, nlayout);
+                }
+                None => {
+                    if node.x.abs() > 1e6 || node.y.abs() > 1e6 {
+                        *self = backup;
+                        return false;
+                    }
+                    node.offset = None;
+                    convert_sizing_for_freeform(&mut node, nkind, nlayout);
+                }
+            }
+        }
         let adjusted = match insert_index {
             Some(i) if old_parent == new_parent && i > old_index => Some(i - 1),
             other => other,
@@ -306,14 +452,157 @@ impl Document {
                     .map(|i| i.min(siblings.len()))
                     .unwrap_or(siblings.len());
                 siblings.insert(at, node);
+                if self.has_layout() {
+                    self.relayout();
+                }
                 true
             }
             None => {
-                // Parent vanished mid-move (cannot happen after the
-                // checks above); restore at root rather than lose it.
-                self.nodes.push(node);
+                *self = backup;
                 false
             }
+        }
+    }
+
+    /// Insertion index in an auto parent's flow for a pointer
+    /// position: count of sibling main-axis midpoints before the
+    /// pointer, excluding `exclude` (the dragged child itself).
+    pub fn flow_insertion_index(&self, parent: u64, exclude: u64, px: f32, py: f32) -> usize {
+        let Some(frame) = self.find(parent) else {
+            return 0;
+        };
+        let horizontal = frame.layout.map(|l| l.axis) != Some(Axis::Vertical);
+        let pointer = if horizontal { px } else { py };
+        frame
+            .children
+            .iter()
+            .filter(|c| c.id != exclude)
+            .filter(|c| {
+                let mid = if horizontal {
+                    c.x + c.w / 2.0
+                } else {
+                    c.y + c.h / 2.0
+                };
+                pointer > mid
+            })
+            .count()
+    }
+
+    /// Drop destination for a dragged node at a world point
+    /// (RFC §9 precedence): `Reject` when the point targets a
+    /// visible descendant frame (no fall-through); otherwise the
+    /// deepest, then topmost, eligible frame containing the point
+    /// within its ancestor clip, or root. Clip semantics match
+    /// canvas hit-testing (Astra PR24 P2-07).
+    pub fn drop_destination(&self, dragged: u64, px: f32, py: f32) -> DropDestination {
+        type Clip = Option<(f32, f32, f32, f32)>;
+        fn in_clip(clip: Clip, px: f32, py: f32) -> bool {
+            match clip {
+                None => true,
+                Some((x, y, w, h)) => px >= x && px <= x + w && py >= y && py <= y + h,
+            }
+        }
+        if let Some(node) = self.find(dragged) {
+            fn descendant_visible(node: &Node, clip: Clip, px: f32, py: f32) -> bool {
+                if !in_clip(clip, px, py) {
+                    return false;
+                }
+                let child_clip = if node.kind == NodeKind::Frame {
+                    crate::combine_clip(clip, (node.x, node.y, node.w, node.h))
+                } else {
+                    clip
+                };
+                if node.kind == NodeKind::Frame && child_clip.is_none() {
+                    return false;
+                }
+                node.children.iter().any(|c| {
+                    (c.kind == NodeKind::Frame && c.contains(px, py) && in_clip(child_clip, px, py))
+                        || descendant_visible(c, child_clip, px, py)
+                })
+            }
+            // Inherited clip from ancestors above the dragged node.
+            let mut inherited: Clip = None;
+            let mut clip_empty = false;
+            let mut chain = Vec::new();
+            let mut cur = self.parent_id(dragged);
+            while let Some(pid) = cur {
+                chain.push(pid);
+                cur = self.parent_id(pid);
+            }
+            for pid in chain.iter().rev() {
+                if let Some(p) = self.find(*pid) {
+                    if p.kind == NodeKind::Frame {
+                        inherited = crate::combine_clip(inherited, (p.x, p.y, p.w, p.h));
+                        if inherited.is_none() {
+                            clip_empty = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !clip_empty && descendant_visible(node, inherited, px, py) {
+                return DropDestination::Reject;
+            }
+        }
+        fn walk(
+            nodes: &[Node],
+            dragged: u64,
+            px: f32,
+            py: f32,
+            depth: usize,
+            clip: Clip,
+            best: &mut Option<(usize, u64)>,
+        ) {
+            if !in_clip(clip, px, py) {
+                return;
+            }
+            for n in nodes {
+                if n.id == dragged {
+                    continue;
+                }
+                if n.kind == NodeKind::Frame
+                    && n.contains(px, py)
+                    && best.map(|(d, _)| depth >= d).unwrap_or(true)
+                {
+                    *best = Some((depth, n.id));
+                }
+                let child_clip = if n.kind == NodeKind::Frame {
+                    crate::combine_clip(clip, (n.x, n.y, n.w, n.h))
+                } else {
+                    clip
+                };
+                if n.kind != NodeKind::Frame || child_clip.is_some() {
+                    walk(&n.children, dragged, px, py, depth + 1, child_clip, best);
+                }
+            }
+        }
+        let mut best = None;
+        walk(&self.nodes, dragged, px, py, 0, None, &mut best);
+        match best {
+            Some((_, id)) => DropDestination::Frame(id),
+            None => DropDestination::Root,
+        }
+    }
+}
+
+/// Result of [`Document::drop_destination`] (RFC §9).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DropDestination {
+    Reject,
+    Root,
+    Frame(u64),
+}
+
+/// Sizing conversion when a node lands in freeform/root (RFC §9):
+/// Fill -> Fixed at resolved size, Hug leaf -> Fixed, Hug on
+/// text/auto-frame preserved.
+fn convert_sizing_for_freeform(node: &mut Node, kind: NodeKind, has_layout: bool) {
+    let hug_supported = (kind == NodeKind::Frame && has_layout) || kind == NodeKind::Text;
+    for axis in [&mut node.sizing.width, &mut node.sizing.height] {
+        match axis.mode {
+            SizeMode::Fill => *axis = AxisSizing::fixed(),
+            SizeMode::Hug if !hug_supported => *axis = AxisSizing::fixed(),
+            _ => axis.basis = 0.0,
         }
     }
 }
@@ -559,6 +848,254 @@ mod tests {
         assert_eq!(doc.node_count(), before.node_count() + 1);
         // Same-spot move is a no-op.
         assert!(!doc.reparent_node(child, Some(frame), Some(0)));
+    }
+
+    fn auto_doc() -> (Document, u64, u64, u64, u64) {
+        // Auto row frame 0,0 400x200 gap 10: A 50x50, B 50x50, C 50x50.
+        let mut doc = Document::new();
+        let frame = doc.create(NodeKind::Frame, 0.0, 0.0, 400.0, 200.0);
+        let a = doc
+            .create_child(frame, NodeKind::Rectangle, 0.0, 0.0, 50.0, 50.0)
+            .unwrap();
+        let b = doc
+            .create_child(frame, NodeKind::Rectangle, 60.0, 0.0, 50.0, 50.0)
+            .unwrap();
+        let c = doc
+            .create_child(frame, NodeKind::Rectangle, 120.0, 0.0, 50.0, 50.0)
+            .unwrap();
+        assert!(doc.enable_auto_layout(frame));
+        let mut layout = doc.find(frame).unwrap().layout.unwrap();
+        layout.gap = 10.0;
+        assert!(doc.set_auto_layout(frame, layout));
+        doc.relayout();
+        (doc, frame, a, b, c)
+    }
+
+    #[test]
+    fn managed_reorder_duplicate_paste_and_guards() {
+        let (mut doc, frame, a, b, c) = auto_doc();
+        assert_eq!(doc.find(b).unwrap().x, 60.0);
+        // Insertion index from midpoints, excluding dragged.
+        assert_eq!(doc.flow_insertion_index(frame, a, 200.0, 25.0), 2);
+        assert_eq!(doc.flow_insertion_index(frame, a, 10.0, 25.0), 0);
+        // Reorder A to end (pre-removal target index 3).
+        assert!(doc.reparent_node(a, Some(frame), Some(3)));
+        doc.relayout();
+        assert_eq!(child_ids(&doc, Some(frame)), vec![b, c, a]);
+        assert_eq!(doc.find(a).unwrap().x, 120.0);
+        // Align/distribute/nudge-path move reject managed as a whole.
+        let before = doc.clone();
+        assert!(!doc.align(&[a, b], crate::Align::Left));
+        assert!(!doc.distribute(&[a, b, c], crate::Distribute::Horizontal));
+        assert!(!doc.move_node(a, 5.0, 0.0));
+        assert_eq!(doc, before);
+        // Duplicate managed: immediately after source, no offset.
+        let dup = doc.duplicate(&[b]);
+        assert_eq!(child_ids(&doc, Some(frame)), vec![b, dup[0], c, a]);
+        assert_eq!(doc.find(dup[0]).unwrap().offset, None);
+        doc.relayout();
+        assert_eq!(doc.find(dup[0]).unwrap().x, 60.0);
+        // Paste into auto: end of flow, no translation.
+        let clip = doc.copy(&[c]);
+        let pasted = doc.paste(&clip, Some(frame));
+        assert_eq!(doc.parent_id(pasted[0]), Some(frame));
+        assert_eq!(child_ids(&doc, Some(frame)).last(), Some(&pasted[0]));
+        assert_eq!(doc.find(pasted[0]).unwrap().offset, None);
+    }
+
+    #[test]
+    fn reparent_destination_intent_conversions() {
+        let (mut doc, frame, a, _b, _c) = auto_doc();
+        // Make A Fill width, then drag out to root: Fill -> Fixed at
+        // resolved size, visual rect preserved, offset cleared.
+        assert!(doc.set_sizing_mode(a, true, SizeMode::Fill));
+        doc.relayout();
+        let resolved = (doc.find(a).unwrap().x, doc.find(a).unwrap().w);
+        assert!(resolved.1 > 50.0);
+        assert!(doc.reparent_node(a, None, None));
+        let n = doc.find(a).unwrap();
+        assert_eq!((n.x, n.w), resolved);
+        assert_eq!(n.sizing.width.mode, SizeMode::Fixed);
+        assert_eq!(n.offset, None);
+        // Free node into auto at index 0: sizing preserved.
+        assert!(doc.reparent_node(a, Some(frame), Some(0)));
+        assert_eq!(child_ids(&doc, Some(frame))[0], a);
+        assert_eq!(doc.find(a).unwrap().offset, None);
+        // Into freeform frame: offset recomputed.
+        let free = doc.create(NodeKind::Frame, 500.0, 0.0, 300.0, 300.0);
+        doc.relayout();
+        let ax = doc.find(a).unwrap().x;
+        assert!(doc.reparent_node(a, Some(free), None));
+        assert_eq!(doc.find(a).unwrap().offset.unwrap().x, ax - 500.0);
+        // Destination preflight: root beyond domain rejected atomically.
+        let far = doc.create(NodeKind::Rectangle, 2_000_100.0, 0.0, 10.0, 10.0);
+        let holder = doc.create(NodeKind::Frame, 0.0, 500.0, 100.0, 100.0);
+        assert!(!doc.reparent_node(far, Some(holder), None), "offset domain");
+        assert_eq!(doc.parent_id(far), None);
+    }
+
+    #[test]
+    fn resize_intent_transitions_and_nested() {
+        let (mut doc, frame, a, b, _c) = auto_doc();
+        // Managed Fill child resize width -> Fixed at dragged size,
+        // height mode untouched; siblings reflow.
+        assert!(doc.set_sizing_mode(a, true, SizeMode::Fill));
+        doc.relayout();
+        let orig = {
+            let n = doc.find(a).unwrap();
+            (n.x, n.y, n.w, n.h)
+        };
+        assert!(doc.resize_node(
+            a,
+            orig,
+            (orig.0, orig.1, 80.0, orig.3),
+            None,
+            crate::LayoutSizing {
+                width: crate::AxisSizing::fill(50.0),
+                height: crate::AxisSizing::fixed()
+            }
+        ));
+        assert_eq!(doc.find(a).unwrap().sizing.width.mode, SizeMode::Fixed);
+        doc.relayout();
+        assert_eq!(doc.find(a).unwrap().w, 80.0);
+        assert_eq!(doc.find(b).unwrap().x, 90.0);
+        // Hug container resize converts only dragged axis.
+        assert!(doc.set_sizing_mode(frame, true, SizeMode::Hug));
+        assert!(doc.set_sizing_mode(frame, false, SizeMode::Hug));
+        doc.relayout();
+        let forig = {
+            let n = doc.find(frame).unwrap();
+            (n.x, n.y, n.w, n.h)
+        };
+        assert!(doc.resize_node(
+            frame,
+            forig,
+            (forig.0, forig.1, 500.0, forig.3),
+            None,
+            crate::LayoutSizing {
+                width: crate::AxisSizing::hug(),
+                height: crate::AxisSizing::hug()
+            }
+        ));
+        let f = doc.find(frame).unwrap();
+        assert_eq!(f.sizing.width.mode, SizeMode::Fixed);
+        assert_eq!(f.sizing.height.mode, SizeMode::Hug);
+        doc.relayout();
+        assert_eq!(doc.find(frame).unwrap().w, 500.0);
+        // Resize back to exact original size unsticks (Gemini P2).
+        let orig2 = {
+            let n = doc.find(b).unwrap();
+            (n.x, n.y, n.w, n.h)
+        };
+        assert!(doc.resize_node(
+            b,
+            orig2,
+            (orig2.0, orig2.1, 90.0, orig2.3),
+            None,
+            crate::LayoutSizing::default()
+        ));
+        assert_eq!(doc.find(b).unwrap().w, 90.0);
+        assert!(doc.resize_node(b, orig2, orig2, None, crate::LayoutSizing::default()));
+        assert_eq!(doc.find(b).unwrap().w, orig2.2);
+        // Paste managed Fill child to root converts to Fixed (P2).
+        assert!(doc.set_sizing_mode(b, true, SizeMode::Fill));
+        doc.relayout();
+        let clip = doc.copy(&[b]);
+        let pasted = doc.paste(&clip, None);
+        assert_eq!(
+            doc.find(pasted[0]).unwrap().sizing.width.mode,
+            SizeMode::Fixed
+        );
+        assert_eq!(doc.parent_id(pasted[0]), None);
+        // Nested auto container managed drag reorder keeps subtree.
+        let outer = doc.create(NodeKind::Frame, 0.0, 400.0, 600.0, 300.0);
+        assert!(doc.reparent_node(frame, Some(outer), None));
+        assert!(doc.enable_auto_layout(outer));
+        let other = doc
+            .create_child(outer, NodeKind::Rectangle, 0.0, 400.0, 40.0, 40.0)
+            .unwrap();
+        doc.relayout();
+        assert!(doc.is_managed(frame));
+        assert!(doc.reparent_node(frame, Some(outer), Some(2)));
+        doc.relayout();
+        assert_eq!(child_ids(&doc, Some(outer)), vec![other, frame]);
+        assert!(doc.find(frame).unwrap().x > doc.find(other).unwrap().x);
+        assert_eq!(doc.find(a).unwrap().x, doc.find(frame).unwrap().x);
+    }
+
+    #[test]
+    fn astra_pr24_atomicity_regressions() {
+        // Fill resize away and back restores intent exactly.
+        let (mut doc, _frame, a, _b, _c) = auto_doc();
+        assert!(doc.set_sizing_mode(a, true, SizeMode::Fill));
+        doc.relayout();
+        let orig = {
+            let n = doc.find(a).unwrap();
+            (n.x, n.y, n.w, n.h)
+        };
+        let sizing = doc.find(a).unwrap().sizing;
+        assert!(doc.resize_node(a, orig, (orig.0, orig.1, 80.0, orig.3), None, sizing));
+        assert_eq!(doc.find(a).unwrap().sizing.width.mode, SizeMode::Fixed);
+        assert!(doc.resize_node(a, orig, orig, None, sizing));
+        assert_eq!(doc.find(a).unwrap().sizing, sizing);
+        // Batch move boundary rejection is atomic.
+        let mut d2 = Document::new();
+        let r1 = d2.create(NodeKind::Rectangle, 999_950.0, 0.0, 100.0, 10.0);
+        let r2 = d2.create(NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0);
+        let before = d2.clone();
+        assert!(!d2.align(&[r2, r1], crate::Align::Right));
+        assert_eq!(d2, before);
+        // Duplicate/paste boundary: no mutation, no ID allocation.
+        let far = d2.create(NodeKind::Rectangle, 999_990.0, 100.0, 10.0, 10.0);
+        let next = d2.next_id;
+        assert!(d2.duplicate(&[far]).is_empty());
+        assert_eq!(d2.next_id, next);
+        let clip = d2.copy(&[far]);
+        assert!(d2.paste(&clip, None).is_empty());
+        assert_eq!(d2.next_id, next);
+        // Clipped nested frame is not a drop target in invisible part.
+        let mut d3 = Document::new();
+        let outer = d3.create(NodeKind::Frame, 0.0, 0.0, 200.0, 200.0);
+        let inner = d3
+            .create_child(outer, NodeKind::Frame, 150.0, 150.0, 200.0, 200.0)
+            .unwrap();
+        let dragged = d3.create(NodeKind::Rectangle, 500.0, 500.0, 10.0, 10.0);
+        assert_eq!(
+            d3.drop_destination(dragged, 300.0, 300.0),
+            DropDestination::Root,
+            "inner clipped out at 300,300"
+        );
+        assert_eq!(
+            d3.drop_destination(dragged, 180.0, 180.0),
+            DropDestination::Frame(inner)
+        );
+        // Descendant rejection respects inherited ancestor clip.
+        let mut d5 = Document::new();
+        let outer5 = d5.create(NodeKind::Frame, 0.0, 0.0, 100.0, 100.0);
+        let dragged5 = d5
+            .create_child(outer5, NodeKind::Frame, 80.0, 0.0, 100.0, 100.0)
+            .unwrap();
+        d5.create_child(dragged5, NodeKind::Frame, 120.0, 0.0, 40.0, 100.0)
+            .unwrap();
+        assert_ne!(
+            d5.drop_destination(dragged5, 130.0, 50.0),
+            DropDestination::Reject,
+            "child invisible outside outer clip"
+        );
+        // Sibling freeform frame reflows after removal: visual kept.
+        let (mut d4, frame4, a4, _b4, _c4) = auto_doc();
+        let sibling = d4
+            .create_child(frame4, NodeKind::Frame, 180.0, 0.0, 100.0, 100.0)
+            .unwrap();
+        d4.relayout();
+        let sib_x = d4.find(sibling).unwrap().x;
+        // Ghost at sibling_x+20; simulate app shift then reparent.
+        if let Some(n) = d4.find_mut(a4) {
+            n.x = sib_x + 20.0;
+        }
+        assert!(d4.reparent_node(a4, Some(sibling), None));
+        d4.relayout();
+        assert_eq!(d4.find(a4).unwrap().x, sib_x + 20.0, "visual preserved");
     }
 
     #[test]

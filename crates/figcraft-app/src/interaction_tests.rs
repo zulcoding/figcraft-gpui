@@ -1328,3 +1328,81 @@ fn properties_auto_layout_enable_edit_sizing_disable_undo(cx: &mut TestAppContex
         assert_eq!(app.doc.find(frame).unwrap().layout, None);
     });
 }
+
+#[gpui::test]
+fn layout_interactions_reorder_resize_guards_cancel(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let frame = id_of_kind(app, NodeKind::Frame); // 100,80 640x480
+        let rect = id_of_kind(app, NodeKind::Rectangle); // 200x140
+        let ellipse = id_of_kind(app, NodeKind::Ellipse); // 160x160
+        app.selection = vec![frame];
+        app.toggle_auto_layout(cx); // rect x100, ellipse x300, text x460
+        app.update_layout(|l| l.gap = 10.0, "gap", cx);
+        app.relayout(cx);
+        let depth = app.history.undo_depth();
+        // Drag managed rect past ellipse midpoint: reorder on drop.
+        app.canvas_mouse_down(&down(150.0, 120.0), window, cx);
+        assert!(matches!(app.drag, Drag::Reorder { .. }));
+        app.canvas_mouse_move(&moved(430.0, 120.0), window, cx);
+        app.canvas_mouse_up(&up(430.0, 120.0), window, cx);
+        let order: Vec<u64> = app
+            .doc
+            .find(frame)
+            .unwrap()
+            .children
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(order[0], ellipse, "rect reordered after ellipse");
+        assert_eq!(app.history.undo_depth(), depth + 1, "one undo");
+        app.undo(cx);
+        assert_eq!(app.doc.find(frame).unwrap().children[0].id, rect);
+        app.redo(cx);
+        // Esc cancels reorder: no history, order unchanged.
+        let depth = app.history.undo_depth();
+        let (ex, ey) = {
+            let n = app.doc.find(ellipse).unwrap();
+            (n.x + 20.0, n.y + 20.0)
+        };
+        app.canvas_mouse_down(&down(ex, ey), window, cx);
+        app.canvas_mouse_move(&moved(ex + 300.0, ey), window, cx);
+        app.on_key_down(&key("escape"), window, cx);
+        assert_eq!(app.history.undo_depth(), depth);
+        assert_eq!(app.doc.find(frame).unwrap().children[0].id, ellipse);
+        // Align/nudge managed rejected whole.
+        app.selection = vec![ellipse, rect];
+        app.align_selection(Align::Left, cx);
+        assert_eq!(app.history.undo_depth(), depth);
+        assert!(app.status.contains("managed"));
+        app.selection = vec![ellipse];
+        app.nudge(1.0, 0.0, false, cx);
+        assert_eq!(app.history.undo_depth(), depth);
+        // Resize managed Fill child -> Fixed, siblings reflow.
+        app.set_sizing(true, SizeMode::Fill, cx);
+        app.relayout(cx);
+        let (hx, hy) = {
+            let n = app.doc.find(ellipse).unwrap();
+            (n.x + n.w, n.y + n.h / 2.0)
+        };
+        app.canvas_mouse_down(&down(hx, hy), window, cx);
+        assert!(matches!(app.drag, Drag::Resize { .. }));
+        app.canvas_mouse_move(&moved(hx - 40.0, hy), window, cx);
+        app.canvas_mouse_up(&up(hx - 40.0, hy), window, cx);
+        assert_eq!(
+            app.doc.find(ellipse).unwrap().sizing.width.mode,
+            SizeMode::Fixed
+        );
+        // Drag managed child out to root: reparent, Fill/Hug convert.
+        let (ex, ey) = {
+            let n = app.doc.find(ellipse).unwrap();
+            (n.x + 20.0, n.y + 20.0)
+        };
+        app.canvas_mouse_down(&down(ex, ey), window, cx);
+        app.canvas_mouse_move(&moved(900.0, 700.0), window, cx);
+        app.canvas_mouse_up(&up(900.0, 700.0), window, cx);
+        assert_eq!(app.doc.parent_id(ellipse), None, "dragged out to root");
+        assert!(!app.doc.is_managed(ellipse));
+    });
+}

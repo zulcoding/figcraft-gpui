@@ -194,11 +194,26 @@ pub(crate) enum Drag {
         start_world: (f32, f32),
         orig_bbox: Rect,
         snapshot: Document,
+        valid: bool,
+    },
+    /// Managed-child drag (RFC §9): document untouched until drop;
+    /// ghost follows pointer, insertion index from sibling
+    /// midpoints. Esc cancels with no history.
+    Reorder {
+        id: u64,
+        parent: u64,
+        start_world: (f32, f32),
+        orig: Rect,
+        cur: (f32, f32),
+        snapshot: Document,
     },
     Resize {
         handle: Handle,
         orig: (f32, f32, f32, f32),
+        orig_offset: Option<DocPoint>,
+        orig_sizing: figcraft_doc::LayoutSizing,
         start_world: (f32, f32),
+        valid: bool,
         id: u64,
         snapshot: Document,
     },
@@ -580,6 +595,15 @@ impl CraftApp {
     }
     pub(crate) fn align_selection(&mut self, align: Align, cx: &mut Context<Self>) {
         self.flush_active_field();
+        if self
+            .top_level_selection()
+            .iter()
+            .any(|&id| self.doc.is_managed(id))
+        {
+            self.status = "Align rejected: selection contains a managed child".to_string();
+            cx.notify();
+            return;
+        }
         let snapshot = self.doc.clone();
         if self.doc.align(&self.selection, align) {
             self.history.push_snapshot(snapshot);
@@ -591,6 +615,15 @@ impl CraftApp {
     }
     pub(crate) fn distribute_selection(&mut self, dir: Distribute, cx: &mut Context<Self>) {
         self.flush_active_field();
+        if self
+            .top_level_selection()
+            .iter()
+            .any(|&id| self.doc.is_managed(id))
+        {
+            self.status = "Distribute rejected: selection contains a managed child".to_string();
+            cx.notify();
+            return;
+        }
         let snapshot = self.doc.clone();
         if self.doc.distribute(&self.selection, dir) {
             self.history.push_snapshot(snapshot);
@@ -761,10 +794,23 @@ impl CraftApp {
         if self.selection.is_empty() {
             return;
         }
+        if self
+            .top_level_selection()
+            .iter()
+            .any(|&id| self.doc.is_managed(id))
+        {
+            self.status = "Nudge ignored: position is managed by parent auto-layout".to_string();
+            cx.notify();
+            return;
+        }
         let step = if big { 10.0 } else { 1.0 };
-        self.history.commit(&self.doc);
+        let snapshot = self.doc.clone();
+        let mut moved = false;
         for id in self.top_level_selection() {
-            self.doc.move_node(id, dx * step, dy * step);
+            moved |= self.doc.move_node(id, dx * step, dy * step);
+        }
+        if moved {
+            self.history.push_snapshot(snapshot);
         }
         self.status = format!("Moved by ({:.0}, {:.0})", dx * step, dy * step);
         cx.notify();
@@ -1234,6 +1280,11 @@ impl CraftApp {
         if self.active_field.is_some() {
             return; // the focused field handles its own keys
         }
+        if !matches!(self.drag, Drag::None | Drag::TextSelect)
+            && ev.keystroke.key.as_str() != "escape"
+        {
+            return; // no intervening edits mid-gesture (Astra P2-08)
+        }
         let m = &ev.keystroke.modifiers;
         let ctrl = m.control || m.platform;
         let key = ev.keystroke.key.as_str();
@@ -1324,7 +1375,19 @@ impl CraftApp {
                 cx.notify();
             }
             "escape" => {
-                self.selection.clear();
+                // Cancel an in-flight drag gesture: restore the
+                // pre-gesture document, no history entry (RFC §9/§10).
+                match std::mem::replace(&mut self.drag, Drag::None) {
+                    Drag::Move { snapshot, .. }
+                    | Drag::Resize { snapshot, .. }
+                    | Drag::Reorder { snapshot, .. }
+                    | Drag::Create { snapshot, .. } => {
+                        self.doc = snapshot;
+                        self.guides.clear();
+                        self.status = "Drag cancelled".to_string();
+                    }
+                    _ => self.selection.clear(),
+                }
                 cx.notify();
             }
             "up" | "arrowup" => self.nudge(0.0, -1.0, m.shift, cx),

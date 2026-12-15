@@ -28,6 +28,10 @@ pub(crate) struct PaintData {
     pub(crate) preview: Option<(NodeKind, (f32, f32, f32, f32))>,
     pub(crate) marquee: Option<(f32, f32, f32, f32)>,
     pub(crate) guides: Vec<SnapGuide>,
+    /// Managed-drag ghost rect (world) + insertion indicator line
+    /// (vertical?, pos, start, end) in world coords (RFC §9).
+    pub(crate) ghost: Option<Rect>,
+    pub(crate) insertion: Option<(bool, f32, f32, f32)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -90,7 +94,10 @@ impl CraftApp {
                     self.drag = Drag::Resize {
                         handle,
                         orig: rect,
+                        orig_offset: self.doc.find(id).and_then(|n| n.offset),
+                        orig_sizing: self.doc.find(id).map(|n| n.sizing).unwrap_or_default(),
                         start_world: (wx, wy),
+                        valid: true,
                         id,
                         snapshot: self.doc.clone(),
                     };
@@ -119,12 +126,39 @@ impl CraftApp {
                     } else if !self.selection.contains(&hit) {
                         self.selection = vec![hit];
                     }
-                    let orig_bbox = self.selection_bbox().unwrap_or((wx, wy, 0.0, 0.0));
-                    self.drag = Drag::Move {
-                        start_world: (wx, wy),
-                        orig_bbox,
-                        snapshot: self.doc.clone(),
-                    };
+                    let roots = self.top_level_selection();
+                    let managed: Vec<u64> = roots
+                        .iter()
+                        .copied()
+                        .filter(|&id| self.doc.is_managed(id))
+                        .collect();
+                    if managed.len() == 1 && roots.len() == 1 {
+                        let id = managed[0];
+                        let parent = self.doc.parent_id(id).unwrap();
+                        let n = self.doc.find(id).unwrap();
+                        self.drag = Drag::Reorder {
+                            id,
+                            parent,
+                            start_world: (wx, wy),
+                            orig: (n.x, n.y, n.w, n.h),
+                            cur: (wx, wy),
+                            snapshot: self.doc.clone(),
+                        };
+                    } else if !managed.is_empty() {
+                        // Multi-selection drag containing managed
+                        // children: rejected as a whole (RFC §9).
+                        self.status =
+                            "Drag rejected: multi-selection contains a managed child".to_string();
+                        self.drag = Drag::None;
+                    } else {
+                        let orig_bbox = self.selection_bbox().unwrap_or((wx, wy, 0.0, 0.0));
+                        self.drag = Drag::Move {
+                            start_world: (wx, wy),
+                            orig_bbox,
+                            snapshot: self.doc.clone(),
+                            valid: true,
+                        };
+                    }
                 } else {
                     if !ev.modifiers.shift {
                         self.selection.clear();
@@ -173,7 +207,14 @@ impl CraftApp {
             return;
         }
         let top_ids = self.top_level_selection();
-        let snap_on = self.snap_enabled && !ev.modifiers.alt;
+        let managed_drag = matches!(self.drag, Drag::Reorder { .. })
+            || match &self.drag {
+                Drag::Resize { id, .. } => self.doc.is_managed(*id),
+                _ => false,
+            };
+        // Managed children are never snap-moved (RFC §9); resolved
+        // rects remain snap targets for free nodes via snap_targets.
+        let snap_on = self.snap_enabled && !ev.modifiers.alt && !managed_drag;
         let snap_targets = if snap_on {
             self.snap_targets()
         } else {
@@ -192,9 +233,13 @@ impl CraftApp {
             Drag::Create { cur, .. } => {
                 *cur = (wx, wy);
             }
+            Drag::Reorder { cur, .. } => {
+                *cur = (wx, wy);
+            }
             Drag::Move {
                 start_world,
                 orig_bbox,
+                valid,
                 ..
             } => {
                 // Proposed bbox from drag start (not incremental), so
@@ -215,15 +260,21 @@ impl CraftApp {
                 if let Some(cur) = cur_bbox {
                     let mx = proposed.0 + corr_x - cur.0;
                     let my = proposed.1 + corr_y - cur.1;
-                    for id in &top_ids {
-                        self.doc.move_node(*id, mx, my);
-                    }
+                    // Atomic batch preview (Astra P2-02): partial
+                    // rejection never distorts relative geometry.
+                    let deltas: std::collections::HashMap<u64, (f32, f32)> =
+                        top_ids.iter().map(|&id| (id, (mx, my))).collect();
+                    *valid = (mx == 0.0 && my == 0.0) || self.doc.move_nodes(&deltas);
+                    self.relayout(cx);
                 }
             }
             Drag::Resize {
                 handle,
                 orig,
+                orig_offset,
+                orig_sizing,
                 start_world,
+                valid,
                 id,
                 ..
             } => {
@@ -308,8 +359,17 @@ impl CraftApp {
                         .filter(|g| (g.vertical && snapped_x) || (!g.vertical && snapped_y))
                         .collect();
                 }
-                let id = *id;
-                self.doc.set_rect(id, x, y, w, h);
+                let (id, orig_rect, orig_off, orig_sz) = (*id, *orig, *orig_offset, *orig_sizing);
+                // Intent translation (RFC §9): Hug/Fill axis ->
+                // Fixed at dragged size, siblings reflow. A
+                // rejected final target restores the snapshot on
+                // mouse-up (Astra P2-01).
+                *valid = self
+                    .doc
+                    .resize_node(id, orig_rect, (x, y, w, h), orig_off, orig_sz);
+                if *valid {
+                    self.relayout(cx);
+                }
             }
             Drag::Marquee { cur, .. } => {
                 *cur = (wx, wy);
@@ -346,6 +406,17 @@ impl CraftApp {
             }
             _ => {}
         }
+        // Evaluate the release target independently of the last
+        // preview (Astra P2-01): synthesize a final move at the
+        // mouse-up coordinates for move/resize gestures.
+        if matches!(self.drag, Drag::Move { .. } | Drag::Resize { .. }) {
+            let final_move = MouseMoveEvent {
+                position: ev.position,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: ev.modifiers,
+            };
+            self.canvas_mouse_move(&final_move, _window, cx);
+        }
         self.guides.clear();
         let drag = std::mem::replace(&mut self.drag, Drag::None);
         match drag {
@@ -367,16 +438,16 @@ impl CraftApp {
                     if kind != NodeKind::Text {
                         self.history.commit(&self.doc);
                     }
-                    // Parent into a frame when the drag started inside one.
+                    // Parent into the deepest frame containing the
+                    // drag start (auto frame: appended at end of
+                    // flow, Fixed/Fixed at drawn size, RFC §9).
                     let parent = if kind == NodeKind::Frame {
                         None
                     } else {
-                        self.doc.hit_test(start.0, start.1).filter(|&id| {
-                            self.doc
-                                .find(id)
-                                .map(|n| n.kind == NodeKind::Frame)
-                                .unwrap_or(false)
-                        })
+                        match self.doc.drop_destination(u64::MAX, start.0, start.1) {
+                            DropDestination::Frame(fid) => Some(fid),
+                            _ => None,
+                        }
                     };
                     let id = match parent {
                         Some(pid) => self
@@ -385,6 +456,7 @@ impl CraftApp {
                             .unwrap_or_else(|| self.doc.create(kind, x, y, w, h)),
                         None => self.doc.create(kind, x, y, w, h),
                     };
+                    self.relayout(cx);
                     self.selection = vec![id];
                     self.status = format!("Created {}", kind.label());
                     if kind == NodeKind::Text {
@@ -397,10 +469,162 @@ impl CraftApp {
                     }
                 }
             }
-            Drag::Move { snapshot, .. } | Drag::Resize { snapshot, .. } => {
+            Drag::Resize {
+                snapshot, valid, ..
+            } => {
+                if !valid {
+                    self.doc = snapshot;
+                    self.status = "Resize rejected: out of domain".to_string();
+                    cx.notify();
+                    return;
+                }
+                self.relayout(cx);
                 if self.doc != snapshot {
                     self.history.push_snapshot(snapshot);
-                    self.status = "Moved".to_string();
+                    self.status = "Resized".to_string();
+                }
+            }
+            Drag::Move {
+                snapshot, valid, ..
+            } => {
+                // Single free node drop: destination resolution
+                // (RFC §9) — into an auto frame inserts at pointer
+                // index, into freeform/root reparents preserving
+                // the visual rect. Multi-node moves stay in place.
+                let roots = self.top_level_selection();
+                let mut rejected = !valid;
+                if roots.len() == 1 && self.doc != snapshot {
+                    let id = roots[0];
+                    let old_parent = snapshot.parent_id(id);
+                    match self.doc.drop_destination(id, wx, wy) {
+                        DropDestination::Reject => rejected = true,
+                        DropDestination::Frame(fid) if Some(fid) != old_parent => {
+                            let is_auto = self
+                                .doc
+                                .find(fid)
+                                .map(|n| n.layout.is_some())
+                                .unwrap_or(false);
+                            let index = if is_auto {
+                                Some(self.doc.flow_insertion_index(fid, id, wx, wy))
+                            } else {
+                                None
+                            };
+                            if !self.doc.reparent_node(id, Some(fid), index) {
+                                rejected = true;
+                            }
+                        }
+                        DropDestination::Root
+                            if old_parent.is_some() && !self.doc.reparent_node(id, None, None) =>
+                        {
+                            rejected = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if rejected {
+                    self.doc = snapshot;
+                    self.status = "Drop rejected: destination out of domain".to_string();
+                } else {
+                    self.relayout(cx);
+                    if self.doc != snapshot {
+                        self.history.push_snapshot(snapshot);
+                        self.status = "Moved".to_string();
+                    }
+                }
+            }
+            Drag::Reorder {
+                id,
+                parent,
+                start_world,
+                orig,
+                cur,
+                snapshot,
+            } => {
+                let (px, py) = (wx, wy);
+                let _ = cur;
+                if (px - start_world.0).abs() < 3.0 && (py - start_world.1).abs() < 3.0 {
+                    self.status = "Selected".to_string();
+                    cx.notify();
+                    return;
+                }
+                let mut rejected = false;
+                {
+                    match self.doc.drop_destination(id, px, py) {
+                        DropDestination::Reject => rejected = true,
+                        DropDestination::Frame(fid) if fid == parent => {
+                            let index = self.doc.flow_insertion_index(parent, id, px, py);
+                            let old_index = self
+                                .doc
+                                .find(parent)
+                                .and_then(|p| p.children.iter().position(|c| c.id == id))
+                                .unwrap_or(0);
+                            let target = if index > old_index { index + 1 } else { index };
+                            self.doc.reparent_node(id, Some(parent), Some(target));
+                        }
+                        DropDestination::Frame(fid) => {
+                            let is_auto = self
+                                .doc
+                                .find(fid)
+                                .map(|n| n.layout.is_some())
+                                .unwrap_or(false);
+                            if is_auto {
+                                let index = self.doc.flow_insertion_index(fid, id, px, py);
+                                if !self.doc.reparent_node(id, Some(fid), Some(index)) {
+                                    rejected = true;
+                                }
+                            } else {
+                                // Preserve ghost visual rect.
+                                let dx = (orig.0 + (px - start_world.0))
+                                    - self.doc.find(id).map(|n| n.x).unwrap_or(orig.0);
+                                let dy = (orig.1 + (py - start_world.1))
+                                    - self.doc.find(id).map(|n| n.y).unwrap_or(orig.1);
+                                if let Some(n) = self.doc.find_mut(id) {
+                                    fn shift(n: &mut Node, dx: f32, dy: f32) {
+                                        n.x += dx;
+                                        n.y += dy;
+                                        for c in &mut n.children {
+                                            shift(c, dx, dy);
+                                        }
+                                    }
+                                    shift(n, dx, dy);
+                                }
+                                if !self.doc.reparent_node(id, Some(fid), None) {
+                                    rejected = true;
+                                }
+                            }
+                        }
+                        DropDestination::Root => {
+                            let dx = (orig.0 + (px - start_world.0))
+                                - self.doc.find(id).map(|n| n.x).unwrap_or(orig.0);
+                            let dy = (orig.1 + (py - start_world.1))
+                                - self.doc.find(id).map(|n| n.y).unwrap_or(orig.1);
+                            if let Some(n) = self.doc.find_mut(id) {
+                                fn shift(n: &mut Node, dx: f32, dy: f32) {
+                                    n.x += dx;
+                                    n.y += dy;
+                                    for c in &mut n.children {
+                                        shift(c, dx, dy);
+                                    }
+                                }
+                                shift(n, dx, dy);
+                            }
+                            if !self.doc.reparent_node(id, None, None) {
+                                rejected = true;
+                            }
+                        }
+                    }
+                }
+                if rejected {
+                    self.doc = snapshot;
+                    self.status = "Drop rejected: destination out of domain".to_string();
+                } else {
+                    self.relayout(cx);
+                    if self.doc != snapshot {
+                        self.history.push_snapshot(snapshot);
+                        self.status = "Reordered".to_string();
+                    } else {
+                        self.status = "Reorder unchanged".to_string();
+                    }
                 }
             }
             Drag::Marquee { start, cur } => {
@@ -559,6 +783,81 @@ impl CraftApp {
             Drag::Marquee { start, cur } => Some(normalize(*start, *cur)),
             _ => None,
         };
+        let (ghost, insertion) = match &self.drag {
+            Drag::Reorder {
+                id,
+                parent: _parent,
+                start_world,
+                orig,
+                cur,
+                ..
+            } => {
+                let ghost = Some((
+                    orig.0 + (cur.0 - start_world.0),
+                    orig.1 + (cur.1 - start_world.1),
+                    orig.2,
+                    orig.3,
+                ));
+                let dest_parent = match self.doc.drop_destination(*id, cur.0, cur.1) {
+                    DropDestination::Frame(fid)
+                        if self
+                            .doc
+                            .find(fid)
+                            .map(|n| n.layout.is_some())
+                            .unwrap_or(false) =>
+                    {
+                        Some(fid)
+                    }
+                    _ => None,
+                };
+                let insertion = dest_parent.and_then(|dest_parent| {
+                    self.doc.find(dest_parent).and_then(|frame| {
+                        let layout = frame.layout?;
+                        let horizontal = layout.axis == Axis::Horizontal;
+                        let index = self
+                            .doc
+                            .flow_insertion_index(dest_parent, *id, cur.0, cur.1);
+                        let siblings: Vec<&Node> =
+                            frame.children.iter().filter(|c| c.id != *id).collect();
+                        let pos = if siblings.is_empty() {
+                            if horizontal {
+                                frame.x
+                            } else {
+                                frame.y
+                            }
+                        } else if index == 0 {
+                            let c = siblings[0];
+                            if horizontal {
+                                c.x
+                            } else {
+                                c.y
+                            }
+                        } else if index >= siblings.len() {
+                            let c = siblings[siblings.len() - 1];
+                            if horizontal {
+                                c.x + c.w
+                            } else {
+                                c.y + c.h
+                            }
+                        } else {
+                            let (a, b) = (siblings[index - 1], siblings[index]);
+                            if horizontal {
+                                (a.x + a.w + b.x) / 2.0
+                            } else {
+                                (a.y + a.h + b.y) / 2.0
+                            }
+                        };
+                        Some(if horizontal {
+                            (true, pos, frame.y, frame.y + frame.h)
+                        } else {
+                            (false, pos, frame.x, frame.x + frame.w)
+                        })
+                    })
+                });
+                (ghost, insertion)
+            }
+            _ => (None, None),
+        };
         let data = PaintData {
             items,
             selection: self.selection.clone(),
@@ -567,6 +866,8 @@ impl CraftApp {
             preview,
             marquee,
             guides: self.guides.clone(),
+            ghost,
+            insertion,
         };
 
         // Text nodes are real text elements positioned over the canvas.
@@ -898,6 +1199,45 @@ pub(crate) fn paint_canvas(bounds: Bounds<Pixels>, data: &PaintData, window: &mu
             accent,
             Default::default(),
         ));
+    }
+
+    // Managed-drag ghost + insertion indicator (RFC §9).
+    if let Some((gx, gy, gw, gh)) = data.ghost {
+        let b = Bounds {
+            origin: point(px(sx(gx)), px(sy(gy))),
+            size: size(px(gw * zoom), px(gh * zoom)),
+        };
+        window.paint_quad(fill(
+            b,
+            Rgba {
+                r: 0.05,
+                g: 0.6,
+                b: 1.0,
+                a: 0.25,
+            },
+        ));
+        window.paint_quad(quad(
+            b,
+            px(0.0),
+            gpui::transparent_black(),
+            px(1.5),
+            accent,
+            Default::default(),
+        ));
+    }
+    if let Some((vertical, pos, start, end)) = data.insertion {
+        let b = if vertical {
+            Bounds {
+                origin: point(px(sx(pos) - 1.0), px(sy(start))),
+                size: size(px(2.0), px((end - start) * zoom)),
+            }
+        } else {
+            Bounds {
+                origin: point(px(sx(start)), px(sy(pos) - 1.0)),
+                size: size(px((end - start) * zoom), px(2.0)),
+            }
+        };
+        window.paint_quad(fill(b, accent));
     }
 
     // Smart guides (magenta, 1px) while a move/resize drag snaps.
