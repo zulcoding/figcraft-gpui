@@ -17,7 +17,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use figcraft_doc::{
     clamp_point_to_rect, combine_clip, handle_position, hit_handle, normalize_rect, selection_bbox,
@@ -28,8 +27,8 @@ use gpui::{
     application, assets, div, fill, init, open_window, point, prelude::*, px, quad, rgb, size, App,
     Bounds, ClickEvent, ClipboardItem, ContentMask, Context, Div, FocusHandle, Focusable, Font,
     KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, Render, Rgba, ScrollDelta, ScrollEvent, Stateful, TextRun,
-    TextSystem, Window, WindowBounds, WindowOptions,
+    PathBuilder, Pixels, Point, Render, Rgba, ScrollDelta, ScrollEvent, Stateful, TextRun, Window,
+    WindowBounds, WindowOptions, WindowTextSystem,
 };
 
 #[allow(unused_imports)]
