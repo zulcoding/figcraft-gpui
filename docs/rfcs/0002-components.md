@@ -384,7 +384,23 @@ instances of a 1 MiB control-character text master). Node-count caps alone are i
 binary-branching definition DAG can stay under 100_000 expanded nodes
 while amplifying a 1 MiB leaf text into tens of GiB of cache — the
 byte budgets exist to reject exactly that, atomically and without
-attempting the allocation (required regression). Every mutation that
+attempting the allocation (required regression). Serialized-size
+admission is **measurer-independent**: invariant content is accounted
+exactly, and every measurer-dependent serialized field (resolved
+geometry, cache ids) is reserved at a conservative fixed upper bound
+per field (maximum `f32` JSON width), so a document admitted under
+one measurer remains writable and reopenable under any other.
+Byte-stable round-trip (§10.3) is qualified to the same measurement
+environment. Regression: two deliberately different deterministic
+measurers, near-cap document, save/load/save in both orders.
+Additionally, **every variant must be independently materializable**
+within the expanded node/byte caps as a single instance, whether or
+not it is used on canvas — otherwise master-edit mode (§9.1) could
+be asked to render an exponential unused DAG. Creating/editing a
+definition whose any variant breaks this is rejected atomically;
+load validation enforces it. Temporary expansions (master entry,
+variant switch, authored detach, undo restoring master mode) are
+therefore always within caps by construction. Every mutation that
 can grow expansion — master edit, insert/duplicate/paste instance,
 variant switch, swap, detach-all — first computes prospective
 count/depth/bytes with checked, saturating-at-budget arithmetic and
@@ -392,8 +408,9 @@ bounded traversal (counting stops at the cap; no allocation
 proportional to the excess), and is **rejected atomically**
 before commit if a cap would break: document, allocator, selection,
 and history are exactly as before, status line explains. Unused
-definitions count toward authored caps, not expanded caps. Load
-validation enforces the same caps. Expansion itself therefore never
+definitions count toward authored caps and the per-variant
+materializability rule above, not toward document-wide expanded
+caps. Load validation enforces the same caps. Expansion itself therefore never
 fails on a committed document; it is iterative or depth-accounted,
 never unbounded recursion on untrusted input.
 
@@ -760,6 +777,25 @@ geometry semantics.
 - All existing v1/v2 validation unchanged. Legacy fixtures
   (`welcome.craft.json`, `auto-layout.craft.json`) load identically;
   a components fixture joins them in PR29.
+- **Validation domains are explicit.** Authored intent (canvas nodes
+  outside caches, definitions, stored overrides) gets full
+  validation above. Serialized cache children get only: raw
+  ingestion/resource limits, structural JSON sanity, and id safety
+  (§6.3 uniqueness, `next_id` raising). Stale cache references to
+  deleted components, stale override paths inside cache, and cache
+  template keys are **ignored and discarded** by the authoritative
+  rebuild, which runs before any consumer observes the document —
+  including in PR29's intermediate build. A file with valid
+  definitions and a stale nested cache therefore loads; a file with
+  invalid authored intent does not. Regression required.
+- **Cap applicability:** the §6.2 caps apply to documents with
+  component payload and to any prospective mutation that would
+  introduce it (first create-component preflights the whole
+  prospective v3 document and rejects atomically). Component-free
+  v1/v2 documents keep exactly today's validation — a legacy 2 MiB
+  text node still loads — and removing the last component returns
+  the document to legacy semantics. The compatibility promise in
+  §10.3 is scoped accordingly.
 
 ### 10.3 Compatibility
 
