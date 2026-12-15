@@ -121,12 +121,13 @@ currently work. Rejected.
 2. Every mutating `Document` operation that can affect layout ends by
    relayouting, or the app layer relayouts immediately after the
    operation and before paint. No code path may paint, hit-test, export,
-   or save a document whose managed geometry is stale. PR22 adds a
+   or save a document whose cache-classified geometry (§5.2) is stale. PR22 adds a
    debug-build assertion (relayout is idempotent: running it again
    changes nothing) to catch bypasses in tests.
-3. On load, managed `x/y/w/h` from the file are treated as a cache hint
-   and overwritten by relayout before first paint. A hand-edited or stale
-   cache in a file can therefore never corrupt layout.
+3. On load, fields classified as cache under §5.2 are treated as a
+   cache hint and overwritten by relayout before first paint. A
+   hand-edited or stale cache in a file can therefore never corrupt
+   layout; intent-classified fields remain authoritative.
 4. Direct geometry edits (drag, resize handles, properties x/y/w/h,
    align, nudge) never write a managed node's cache fields as intent;
    they are translated into intent changes or rejected per the behavior
@@ -173,7 +174,7 @@ pub struct LayoutSizing {
 pub struct Point { pub x: f32, pub y: f32 }
 ```
 
-`Node` gains three fields, both serde-defaulted so legacy files parse
+`Node` gains three fields, all serde-defaulted so legacy files parse
 unchanged:
 
 ```rust
@@ -188,7 +189,8 @@ pub offset: Option<Point>,             // Some iff child of a freeform frame (§
 `Document` gains a schema version (§8):
 
 ```rust
-#[serde(default = "legacy_schema_version")]  // absent = 1
+#[serde(default = "legacy_schema_version",
+        skip_serializing_if = "is_legacy_schema_version")]  // absent = 1, omitted when 1
 pub schema_version: u32,
 ```
 
@@ -271,13 +273,15 @@ Dragging a freeform child edits its `offset`; moving a freeform frame
 (top-level intent, or managed cache) carries the whole subtree through
 relayout. Reparenting recomputes `offset` (or clears it) to preserve
 the visual rect when the destination is freeform/top-level (§9).
-Legacy v1 files have no `offset`: on load it is derived as
-`child_xy - parent_xy` in `f32` (no v1 ancestor is managed, so the
-relative placement is well-defined); the derived value becomes the
-intent and is written on save. Subtraction is not claimed bit-exact at
-large magnitudes: within the §8.2 numeric domain the restored child
-position may differ from the legacy value by at most 0.125pt, and the
-derived offset — not the legacy cache — is authoritative thereafter.
+Legacy v1 files have no `offset`: on load it is derived top-down as
+`legacy_child_xy - reconstructed_parent_origin` in `f32` — against the
+already-reconstructed parent, not the legacy parent value — so
+reconstruction error does not accumulate with nesting depth: each
+restored position differs from its legacy value by at most one `f32`
+rounding at that magnitude (<= 0.125pt within the §8.2 domain),
+independent of depth. The derived offset becomes the intent and is
+written on save; thereafter it, not the legacy cache, is
+authoritative. A nested legacy precision fixture is required in PR20.
 In a v2 file, `offset` present on a top-level/managed node, or absent
 on a freeform child, is a load error (§8.2) — intent is never guessed
 from cache in v2. Acceptance, restricted to fields that are actually
@@ -338,7 +342,7 @@ layout_node(node, available):        # returns resolved size
 | Fractional sizes | `f32` throughout, no integer rounding; positions may be fractional exactly as freeform geometry already is |
 | Nested mixed axes | Recursion handles it; a hug parent measures an auto child by the child's own layout rules |
 | Deep nesting | Recursion depth = tree depth; PR21 tests depth >= 32; stack safety for pathological depth is a PR25 benchmark item, not a v1 solver concern |
-| Extreme finite values | Numeric domain (§8.2): coordinates/offsets within ±1e6, sizes/basis 1..=1e6, gap/padding 0..=1e6; measurer output clamped to 1..=1e6 per axis, non-finite (incl. NaN) treated as 1 (empty Hug text resolves to 1pt min); every accumulation and origin addition saturates into the domain instead of overflowing. Resolved sizes never exceed 1e6, so basis capture from any resolved size is always valid intent. Valid intent therefore never produces non-finite geometry |
+| Extreme finite values | Numeric domain (§8.2): intent coordinates within ±1e6, offsets/cache within ±2e6, sizes/basis 1..=1e6, gap/padding 0..=1e6; measurer output clamped to 1..=1e6 per axis, non-finite (incl. NaN) treated as 1 (empty Hug text resolves to 1pt min); every accumulation and origin addition saturates into the domain instead of overflowing. Resolved sizes never exceed 1e6, so basis capture from any resolved size is always valid intent. Valid intent therefore never produces non-finite geometry |
 | Padding exceeds container + Center/End | Inner box origin is `x + padding.left` (resp. top), inner size clamps to 0, alignment formula applies within that inner box; content overflows from there. Padding offset does not override alignment |
 
 ### 6.2 Hug/Fill dependency (the cycle case)
@@ -351,9 +355,14 @@ Parent width: Hug
 The parent needs the child's size; the child needs the parent's. V1
 resolves this by **deterministic intrinsic fallback, without rewriting
 intent**: when measuring a hug container, a Fill child contributes its
-intrinsic size — text measured (§7), auto frame content extent, and for
-nodes without intrinsic content (Rectangle/Ellipse/freeform frame) the
-persisted per-axis `basis` captured when the axis entered Fill (§5).
+**intrinsic contribution** — text measured (§7), auto frame content
+extent, and for nodes without intrinsic content
+(Rectangle/Ellipse/freeform frame) the persisted per-axis `basis`
+captured when the axis entered Fill (§5). Intrinsic contribution is
+distinct from allocated resolved size: under equal-split allocation a
+Fill child may resolve larger or smaller than it contributed, and
+transitions that preserve geometry (§9 disable) must preserve the
+contribution, not the allocation.
 Basis is intent, stored independently of resolved geometry, so editing
 serialized cache fields can never change the fallback. Allocation
 precedence on the main axis is normative:
@@ -443,9 +452,13 @@ pub trait TextMeasurer {
 
 ### 8.2 Validation on load
 
-Supported numeric domain: `x/y` and `offset` components finite within
-±1e6; `w/h` and Fill `basis` finite within 1..=1e6; `gap`/padding
-finite within 0..=1e6. Clear load errors (no silent intent loss) for
+Supported numeric domain: top-level intent `x/y` finite within ±1e6;
+`offset` components finite within ±2e6 (the full difference of two
+in-domain coordinates, so every legal parent/child pair has a
+representable offset — positional intent is never silently clamped);
+serialized cache `x/y` finite within ±2e6, with origin addition
+saturating into that bound; `w/h` and Fill `basis` finite within
+1..=1e6; `gap`/padding finite within 0..=1e6. Clear load errors (no silent intent loss) for
 anything outside that domain — including legacy files, whose
 out-of-domain coordinates are rejected with a clear error rather than
 silently clamped — plus: `layout` on a non-frame; `offset` inconsistent
@@ -481,7 +494,7 @@ first paint.
 | Interaction | Behavior |
 |---|---|
 | Enable auto-layout on frame | Children keep order (= z-order); existing child sizing intent is preserved (dormant Hug/Fill activates), plain Fixed children keep sizes; the frame's own outer sizing is preserved (a dormant Hug axis becomes a real hug; outer Fill stays Fill); defaults axis Horizontal, gap 0, padding 0, align Start/Start; children rearrange immediately; one undo |
-| Disable auto-layout | Resolved rects materialize as authoritative freeform geometry (visual position unchanged); `layout = None`; children sizing reset to Fixed/Fixed and each child gains `offset` = resolved position minus frame origin (§5.4); the frame's own Hug axes reset to Fixed at resolved size (freeform Hug is unsupported, §5.3), while a Fill axis preserved because the frame is itself managed by an outer auto frame has its `basis` refreshed from the pre-disable resolved size before the frame becomes freeform (its intrinsic source changes from content extent to basis; without the refresh a Hug outer parent would resize it) — geometry preservation across disable/undo/redo/reload is fixture-tested with deliberately unequal historical basis; one undo |
+| Disable auto-layout | Geometry preservation covers the frame, its children, and all descendants. `layout = None`; each direct child gains `offset` = resolved position minus frame origin (§5.4); direct-child Fill axes convert to Fixed at resolved size and Hug leaves to Fixed, but active Hug on nested auto-frame/text children is preserved (resetting it would redistribute that child's own Fill descendants); the frame's own Hug axes reset to Fixed at resolved size (freeform Hug unsupported, §5.3), while a Fill axis preserved because the frame is itself managed by an outer auto frame has its `basis` set to the pre-disable **intrinsic contribution** (§6.2) — not the allocated resolved size, which differs under equal-split allocation — before the frame becomes freeform. Fixture-tested: direct Hug parent, nested Hug→Fill-auto→unequal Fill siblings, and Hug child with unequal Fill descendants, across disable/undo/redo/save/load; one undo |
 | Create/draw shape or text inside auto frame | New node appended at end of flow with Fixed/Fixed at drawn size, relayout immediately; one undo |
 | Multi-selection drag containing managed children | Rejected as a whole with a status message, matching align/distribute; v1 reorder drag is single-child only |
 | Change axis/gap/padding/align | Intent change + relayout; one undo per committed field edit |
@@ -575,7 +588,7 @@ the VM; CI is the build evidence. Publish remains Rizky's decision only.
 | PR | Scope | Acceptance gate |
 |---|---|---|
 | PR19 | This RFC (docs only) | Architecture approval; Rizky approves v1 scope (§14) |
-| PR20 | Layout model & serialization (§5, §8); no UI, no solver behavior change | Legacy fixture loads unchanged; layout round-trip; invalid intent errors clearly; freeform behavior identical |
+| PR20 | Layout model & serialization (§5, §8); no UI, no solver behavior change | Legacy fixture loads with meaning preserved; layout round-trip; invalid intent errors clearly; freeform behavior identical; offset synchronization regression: legacy load → move freeform child → save → reopen preserves the edited position (no stale authoritative offsets from existing mutation paths) |
 | PR21 | Pure layout engine (§6, §7 trait + fake measurer) | Deterministic unit tests with explicit expected geometry for every §6.1 case; no non-finite geometry from valid intent |
 | PR22 | Resolved-geometry integration: relayout wiring, canvas/hit-test/selection/snap/export consistency, GPUI measurer | Canvas and PNG/SVG export agree on nested fixtures; visual evidence from CI artifact; freeform regression tests green |
 | PR23 | Properties UI: enable/disable, axis, gap, padding, align, sizing selectors (PR17 `TextInput` reuse) | Single undo per edit; save/reopen/undo consistent; visual evidence |
