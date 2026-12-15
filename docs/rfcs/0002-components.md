@@ -364,7 +364,7 @@ validation rejects a cyclic file (§10.2).
 
 **Bounds are a transactional document invariant, not an expansion
 error.** Caps: component-reference depth 32; composed tree depth
-(authored depth + expansion nesting) 512; document-wide expanded
+(authored depth + expansion nesting) **48**; document-wide expanded
 node count (canvas nodes + all cache nodes) 100_000; authored nodes
 across all definitions 100_000; any single text payload (node text
 or override) 1 MiB; **aggregate authored payload** (all strings,
@@ -416,7 +416,13 @@ definitions count toward authored caps and the per-variant
 materializability rule above, not toward document-wide expanded
 caps. Load validation enforces the same caps. Expansion itself therefore never
 fails on a committed document; it is iterative or depth-accounted,
-never unbounded recursion on untrusted input.
+never unbounded recursion on untrusted input. **Validation work is
+bounded too:** expansion-cost accounting uses memoized summaries per
+(variant, override-set) over the dependency DAG, so thousands of
+variants referencing one large shared definition do not re-traverse
+its expansion per variant during load or transactional validation
+(shared-heavy-DAG regression required); override-dependent
+adjustments are accounted on top of the memoized base cost.
 
 ### 6.3 Cache node ids and selection identity
 
@@ -668,6 +674,12 @@ within the edited variant (so editing B's expanded text inside
 unused master A stores the override on A's authored B instance).
 Temporary expansion nodes never own persisted overrides. Edit/reset,
 undo/redo, and save/load tests cover the unused-master case.
+**Preview identity is editor-local:** temporary master-mode expansion
+nodes are addressed by `(variant, authored owner, override path)`,
+never by persistent document ids — entering, selecting within, and
+exiting master mode consumes no `next_id`, changes no document bytes
+or history, and works even at allocator exhaustion. Persistent cache
+ids (§6.3) exist only in canvas expansion.
 
 ### 9.2 Component lifecycle operations
 
@@ -755,7 +767,13 @@ make its explicit version gate reject the file outright and destroy
 that degradation for no benefit. Component *editing* requires a
 PR29+ binary; that is a capability fact, not a format-version fact.
 PR29 must prove this with the actual `436e9f8` loader/validator
-against a canonical component fixture, not a simulated field-drop. Canonicalize-on-save
+against a canonical component fixture, not a simulated field-drop,
+including at the maximum admitted composed depth (48, §6.2 — chosen
+so nested `children` JSON stays within serde_json's default
+128-level recursion envelope for both the historical and new reader;
+if the proven envelope is smaller, the cap is lowered to the proven
+value before PR29 merges). The new writer's maximum-depth output
+must likewise reopen in the new reader. Canonicalize-on-save
 extends: instance `fill`/`layout` refreshed from the root projection
 (§8.4), instance `text/font_size` reset to defaults, cache refreshed
 by resolve before writing (so the static-degradation geometry is
