@@ -50,6 +50,19 @@ impl CraftApp {
         let (sx, sy) = pt(ev.position);
         let (wx, wy) = self.screen_to_world(sx, sy);
 
+        if let Some(session) = &self.text_edit {
+            let inside = self
+                .doc
+                .find(session.id)
+                .map(|n| wx >= n.x && wx <= n.right() && wy >= n.y && wy <= n.bottom())
+                .unwrap_or(false);
+            if inside {
+                cx.notify();
+                return; // click inside editor: keep editing
+            }
+            self.commit_text_edit(cx); // click outside commits, then handle click
+        }
+
         if self.space_held {
             self.drag = Drag::Pan { last: (sx, sy) };
             cx.notify();
@@ -81,6 +94,13 @@ impl CraftApp {
                 }
 
                 if let Some(hit) = self.doc.hit_test(wx, wy) {
+                    if ev.click_count >= 2
+                        && self.doc.find(hit).map(|n| n.kind) == Some(NodeKind::Text)
+                    {
+                        let snapshot = self.doc.clone();
+                        self.begin_text_edit(hit, false, snapshot, cx);
+                        return;
+                    }
                     if ev.modifiers.shift {
                         if self.selection.contains(&hit) {
                             self.selection.retain(|&i| i != hit);
@@ -110,6 +130,7 @@ impl CraftApp {
                     kind,
                     start: (wx, wy),
                     cur: (wx, wy),
+                    snapshot: self.doc.clone(),
                 };
             }
         }
@@ -234,10 +255,23 @@ impl CraftApp {
         let drag = std::mem::replace(&mut self.drag, Drag::None);
         match drag {
             Drag::None | Drag::Pan { .. } => {}
-            Drag::Create { kind, start, cur } => {
-                let (x, y, w, h) = normalize(start, cur);
+            Drag::Create {
+                kind,
+                start,
+                cur,
+                snapshot,
+            } => {
+                let (x, y, mut w, mut h) = normalize(start, cur);
+                // Text tool click (no real drag) creates a default-size
+                // text node at the click point and starts editing.
+                if kind == NodeKind::Text && (w < 4.0 || h < 4.0) {
+                    w = 320.0;
+                    h = 40.0;
+                }
                 if w >= 4.0 && h >= 4.0 {
-                    self.history.commit(&self.doc);
+                    if kind != NodeKind::Text {
+                        self.history.commit(&self.doc);
+                    }
                     // Parent into a frame when the drag started inside one.
                     let parent = if kind == NodeKind::Frame {
                         None
@@ -258,6 +292,14 @@ impl CraftApp {
                     };
                     self.selection = vec![id];
                     self.status = format!("Created {}", kind.label());
+                    if kind == NodeKind::Text {
+                        // Editing session owns the undo transaction:
+                        // commit pushes the pre-create snapshot once,
+                        // cancel removes the node with no history.
+                        self.tool = Tool::Select;
+                        self.doc.set_text(id, "");
+                        self.begin_text_edit(id, true, snapshot, cx);
+                    }
                 }
             }
             Drag::Move { snapshot, .. } | Drag::Resize { snapshot, .. } => {
@@ -356,7 +398,10 @@ impl CraftApp {
     ) {
         let zoom = self.zoom;
         for n in nodes {
-            if n.kind == NodeKind::Text && !clipped_out {
+            if n.kind == NodeKind::Text
+                && !clipped_out
+                && self.text_edit.as_ref().map(|s| s.id) != Some(n.id)
+            {
                 let (sx, sy) = self.world_to_screen(n.x, n.y);
                 let text_el = div()
                     .w(px((n.w * zoom).max(1.0)))
@@ -410,7 +455,9 @@ impl CraftApp {
         let mut items: Vec<PaintItem> = Vec::new();
         Self::collect_paint_items(&self.doc.nodes, None, false, &mut items);
         let preview = match &self.drag {
-            Drag::Create { kind, start, cur } => Some((*kind, normalize(*start, *cur))),
+            Drag::Create {
+                kind, start, cur, ..
+            } => Some((*kind, normalize(*start, *cur))),
             _ => None,
         };
         let marquee = match &self.drag {
@@ -502,6 +549,7 @@ impl CraftApp {
             }))
             .child(canvas_el)
             .children(text_overlays)
+            .children(self.render_text_editor())
             .test_support()
     }
 }

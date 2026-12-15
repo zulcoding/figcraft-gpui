@@ -503,3 +503,157 @@ fn ctrl_shift_e_exports_png_file(cx: &mut TestAppContext) {
     let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
     assert!(width > 0 && height > 0, "dimensions {width}x{height}");
 }
+
+// --- PR #9 inline text editing -------------------------------------------
+
+fn char_key(text: &str) -> KeyDownEvent {
+    KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: Modifiers::default(),
+            key: text.to_string(),
+            key_char: Some(text.to_string()),
+        },
+        is_held: false,
+        prefer_character_input: false,
+    }
+}
+
+fn type_text(app: &mut CraftApp, window: &mut Window, cx: &mut Context<CraftApp>, text: &str) {
+    for ch in text.chars() {
+        app.on_key_down(&char_key(&ch.to_string()), window, cx);
+    }
+}
+
+#[gpui::test]
+fn text_tool_click_creates_edits_types_and_commits_one_undo(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.set_tool(Tool::Text, cx);
+        // Click (no drag) on empty canvas right of the starter frame.
+        app.canvas_mouse_down(&down(800.0, 100.0), window, cx);
+        app.canvas_mouse_up(&up(800.0, 100.0), window, cx);
+        assert_eq!(app.doc.node_count(), 5);
+        assert!(app.text_edit.is_some(), "editing starts on create");
+        assert_eq!(app.tool, Tool::Select);
+        // Tool shortcut letters type instead of switching tools.
+        type_text(app, window, cx, "Vrft");
+        assert_eq!(app.tool, Tool::Select, "typing must not switch tool");
+        let id = app.selection[0];
+        assert_eq!(app.doc.find(id).unwrap().text, "", "doc untouched mid-edit");
+        // Click outside commits.
+        app.canvas_mouse_down(&down(60.0, 60.0), window, cx);
+        app.canvas_mouse_up(&up(60.0, 60.0), window, cx);
+        assert!(app.text_edit.is_none());
+        assert_eq!(app.doc.find(id).unwrap().text, "Vrft");
+        assert_eq!(app.history.undo_depth(), 1, "create+edit = one undo entry");
+        // Save/load + SVG/PNG reflect committed text.
+        let json = app.doc.to_json().unwrap();
+        let loaded = Document::from_json(&json).unwrap();
+        assert_eq!(loaded.find(id).unwrap().text, "Vrft");
+        assert!(app.doc.to_svg().contains("Vrft"));
+        let png = figcraft_export::export_png(&app.doc, figcraft_export::PngOptions::default())
+            .expect("png export");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        // Single undo removes the created node entirely.
+        app.undo(cx);
+        assert_eq!(app.doc.node_count(), 4);
+        assert!(app.doc.find(id).is_none());
+        app.redo(cx);
+        assert_eq!(app.doc.find(id).unwrap().text, "Vrft");
+    });
+}
+
+#[gpui::test]
+fn double_click_existing_text_edits_without_duplicating(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let text = id_of_kind(app, NodeKind::Text); // (140,320,320,40)
+        let mut dbl = down(200.0, 335.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        assert!(app.text_edit.is_some());
+        assert_eq!(app.doc.node_count(), 4, "no duplicate node");
+        type_text(app, window, cx, "!");
+        app.on_key_down(&key("enter"), window, cx);
+        assert!(app.text_edit.is_none());
+        assert_eq!(app.doc.find(text).unwrap().text, "Hello, Figcraft GPUI!");
+        assert_eq!(app.history.undo_depth(), 1);
+        app.undo(cx);
+        assert_eq!(app.doc.find(text).unwrap().text, "Hello, Figcraft GPUI");
+    });
+}
+
+#[gpui::test]
+fn escape_cancels_existing_and_new_without_undo(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let text = id_of_kind(app, NodeKind::Text);
+        let mut dbl = down(200.0, 335.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        type_text(app, window, cx, "XYZ");
+        app.on_key_down(&key("escape"), window, cx);
+        assert!(app.text_edit.is_none());
+        assert_eq!(app.doc.find(text).unwrap().text, "Hello, Figcraft GPUI");
+        assert_eq!(app.history.undo_depth(), 0, "cancel records no undo");
+        // New node cancelled: removed, no empty node, no undo.
+        app.set_tool(Tool::Text, cx);
+        app.canvas_mouse_down(&down(800.0, 100.0), window, cx);
+        app.canvas_mouse_up(&up(800.0, 100.0), window, cx);
+        assert_eq!(app.doc.node_count(), 5);
+        type_text(app, window, cx, "draft");
+        app.on_key_down(&key("escape"), window, cx);
+        assert_eq!(app.doc.node_count(), 4, "cancelled new node removed");
+        assert_eq!(app.history.undo_depth(), 0);
+        // New node committed empty: also removed, no undo.
+        app.set_tool(Tool::Text, cx);
+        app.canvas_mouse_down(&down(800.0, 100.0), window, cx);
+        app.canvas_mouse_up(&up(800.0, 100.0), window, cx);
+        app.on_key_down(&key("enter"), window, cx);
+        assert_eq!(app.doc.node_count(), 4);
+        assert_eq!(app.history.undo_depth(), 0);
+    });
+}
+
+#[gpui::test]
+fn text_editor_cursor_selection_and_zoom_rect(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let text = id_of_kind(app, NodeKind::Text); // (140,320,320,40)
+        let mut dbl = down(200.0, 335.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        // Editor rect follows zoom 50/100/200%.
+        for (zoom, expect) in [
+            (0.5, (70.0, 160.0, 160.0, 20.0)),
+            (1.0, (140.0, 320.0, 320.0, 40.0)),
+            (2.0, (280.0, 640.0, 640.0, 80.0)),
+        ] {
+            app.zoom = zoom;
+            assert_eq!(app.text_editor_rect(), Some(expect), "zoom {zoom}");
+        }
+        app.zoom = 1.0;
+        // Ctrl+A select all, typing replaces; backspace/delete work.
+        app.on_key_down(&ctrl_key("a"), window, cx);
+        type_text(app, window, cx, "Hi");
+        app.on_key_down(&key("backspace"), window, cx);
+        type_text(app, window, cx, "ey");
+        // Shift+Left selects "y", typing replaces it.
+        let mut shift_left = key("left");
+        shift_left.keystroke.modifiers.shift = true;
+        app.on_key_down(&shift_left, window, cx);
+        type_text(app, window, cx, "llo");
+        // Home + Delete removes first char; End appends.
+        app.on_key_down(&key("home"), window, cx);
+        app.on_key_down(&key("delete"), window, cx);
+        app.on_key_down(&key("end"), window, cx);
+        type_text(app, window, cx, "!");
+        app.on_key_down(&key("enter"), window, cx);
+        assert_eq!(app.doc.find(text).unwrap().text, "ello!");
+        assert_eq!(app.history.undo_depth(), 1);
+    });
+}

@@ -10,6 +10,7 @@ mod interaction_tests;
 mod io;
 mod panels;
 mod state;
+mod text_edit;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -32,6 +33,7 @@ pub(crate) use panels::toolbar::ActionKind;
 #[allow(unused_imports)]
 pub(crate) use state::TextField;
 pub(crate) use state::{CraftApp, Drag, FieldId, Tool};
+pub(crate) use text_edit::TextEditSession;
 
 // ---------------------------------------------------------------------------
 // Colours (dark Figma-like theme)

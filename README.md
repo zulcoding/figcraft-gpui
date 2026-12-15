@@ -111,6 +111,12 @@ packages are wiped — re-install them with `./restore-deps.sh`
   single undo step.
 - Properties panel edits name, x, y, w, h, fill colour (swatches + hex
   field), and text content for text nodes.
+- **Inline text editing**: click with the Text tool (or drag a box) to
+  create a text node and type immediately; double-click a text node to
+  edit it in place. Cursor/selection (arrows, Shift, Home/End, Ctrl+A),
+  Enter or click-outside commits, Escape cancels; one editing session
+  (creation included) is a single undo step, and cancelling a new node
+  leaves nothing behind. Tool shortcut letters type while editing.
 - Export: **SVG** (`document.svg`, Ctrl+E / toolbar button), with frame
   children clipped via `<clipPath>`; **PNG** (`document.png`,
   Ctrl+Shift+E / toolbar button) at **2x scale, transparent
@@ -135,9 +141,8 @@ packages are wiped — re-install them with `./restore-deps.sh`
 - Prototyping / interactions
 - Multiplayer / collaboration / CRDT sync
 - `.fig` import (or any Figma file import)
-- Text editing on-canvas with IME (text content is edited via the
-  Properties panel; the mini text fields support basic Latin typing,
-  Backspace, Enter to commit, Escape to cancel — no IME/composition)
+- IME/composition and OS clipboard for text (inline editing uses
+  platform character input only; native IME is the next step)
 
 ## Performance
 
