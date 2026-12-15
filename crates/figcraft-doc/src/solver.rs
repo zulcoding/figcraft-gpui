@@ -6,7 +6,7 @@
 //! `f32` cache domain happens only when writing `x/y/w/h` (§6).
 
 use crate::layout::{AutoLayout, Axis, AxisSizing, CrossAlign, MainAlign, SizeMode};
-use crate::{Document, Node, NodeKind, Point, RectAxis, RectEdit};
+use crate::{Document, Node, NodeKind, Point};
 
 /// Intrinsic single-line text size source (RFC §7). The app injects a
 /// GPUI-backed measurer in PR22; tests inject a deterministic fake.
@@ -605,7 +605,7 @@ impl Document {
 mod tests {
     use super::*;
     use crate::layout::{AutoLayout, AxisSizing, Insets, LayoutSizing};
-    use crate::Point;
+    use crate::{Point, RectAxis, RectEdit};
 
     fn rect(id: u64, w: f32, h: f32) -> Node {
         Node::new(id, NodeKind::Rectangle, format!("R{id}"), 0.0, 0.0, w, h)
