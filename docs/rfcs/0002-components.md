@@ -187,6 +187,9 @@ pub struct ComponentDef {
     pub axes: Vec<VariantAxis>,     // may be empty (single-variant)
     pub variants: Vec<Variant>,     // >= 1, always
     pub default_variant: u64,       // a Variant::id in `variants`
+    /// Persistent template-key allocator for the whole variant family
+    /// (§6.1). Monotonic, never reused, survives save/load.
+    pub next_key: u64,
 }
 
 pub struct VariantAxis {
@@ -248,27 +251,38 @@ pub components: Vec<ComponentDef>,
 
 ### 5.1 Invariants
 
-- `instance: Some(..)` is only valid on `NodeKind::Frame`, and such a
-  node must have `layout: None` (its internal layout is the master
-  root's) and `key == 0` in the canvas tree. Its `children` are cache.
+- `instance: Some(..)` is only valid on `NodeKind::Frame` with
+  `key == 0` in the canvas tree. Its `children` are cache. Its `fill`
+  and `layout` are **resolved projections of the master root's**
+  fill/layout (§8.4): cache, overwritten by every resolve pass, never
+  edited as intent. This makes the static degradation of §4.2.4 real:
+  an old binary paints the root background and runs its layout solver
+  over the cache children exactly as authored.
 - A variant `root` is a `Frame` with `instance: None`, `offset: None`;
   its descendants may contain instances (nested components, §6.2).
-  Every node in a variant tree has `key != 0`, unique within that
-  variant tree.
+  Every **authored** node in a variant tree has `key != 0`, unique
+  within that variant tree. Authored traversal **stops at an instance
+  node**: a nested instance stored in a master has `children: []`
+  (its expansion cache is materialized only in canvas copies, never
+  stored in a definition), so cache descendants never enter key
+  allocation, uniqueness checks, or authored equality. `flatten()`
+  (canvas + cache, for consumers) and authored traversal (definitions,
+  validation, clipboard equality) are distinct operations.
 - Component, variant, node, and cache ids all come from the single
   `next_id` allocator: no id collisions across namespaces, ever.
-  Keys are *not* ids (§6.1) and come from a per-variant counter
-  derived as `max(existing keys) + 1` at edit time — no persisted
-  counter needed because keys are never reused within a variant's
-  lifetime in a way that matters: if the max-key node is deleted and a
-  new node later reuses its key, stale overrides for the deleted node
-  were already pruned at deletion time (§7.4), so reuse cannot
-  resurrect them. This argument must be covered by a regression test.
+  Keys are *not* ids (§6.1). They come from the component's persisted
+  `next_key` allocator, shared by the whole variant family and
+  **never reused** — not after deletion, not in a sibling variant.
+  (A derived `max+1` counter is explicitly rejected: delete the
+  max-key node in variant B, add an unrelated node, it inherits the
+  key, and an override authored against variant A silently transfers
+  on switch. Regression test required.)
 - Instance placement intent is the instance node's own fields: `x/y`
   or `offset` (parent-context rules from RFC 0001 §5.2 unchanged),
   `sizing` (Fixed/Hug/Fill per axis, §8.2), and `name` (instance name,
-  independent of component name). `fill`/`text`/`font_size` on the
-  instance node itself are meaningless and canonicalized to defaults.
+  independent of component name). `text`/`font_size` on the instance
+  node are meaningless and canonicalized to defaults; `fill`/`layout`
+  are root projections (above), not intent.
 - Definitions are not canvas nodes: they do not appear in `flatten()`,
   hit-testing, align/snap targets, or export except through instance
   expansion. `node_count()` counts canvas + cache nodes (documented;
@@ -286,27 +300,36 @@ index (reorder). They key on **template keys**.
 - When a frame becomes a component, every node in its tree is assigned
   a key (depth-first, from 1). The root gets a key too, for uniformity,
   though overrides never target it.
-- Editing a master: new nodes get fresh keys; duplicated nodes get
-  fresh keys (a copy is a new template node — overrides on the
-  original do not apply to it); moved/reordered/renamed/restyled nodes
-  keep their key.
+- Editing a master: new nodes get fresh keys from `next_key`;
+  duplicated nodes get fresh keys (a copy is a new template node —
+  overrides on the original do not apply to it);
+  moved/reordered/renamed/restyled nodes keep their key. Keys are
+  never recycled (§5.1), so a key denotes one template lineage for
+  the component's whole life, across all variants.
 - Duplicating a variant to create a new variant **preserves keys**:
   variants of one component are the same template in different
   configurations, which is exactly what makes override-preserving
   variant switches (§7.5) work. Creating a variant from scratch
   (empty root) assigns fresh keys and switches to it drop overrides —
   surfaced in UI copy, not silent.
-- Keys are meaningful only inside their variant tree. The same key in
-  two components, or two variants created independently, denotes
-  unrelated nodes.
+- Keys are meaningful only inside their component family. The same
+  numeric key in two different components denotes unrelated nodes —
+  which is why cross-component swap drops all overrides (§7.5):
+  numeric coincidence is not correspondence.
 
 ### 6.2 Nested instances and override paths
 
 A master tree may contain instances of other components. An override
-targeting a node inside a nested instance is addressed by the full
-key path: `[nested_instance_key, …, target_key]`, where all but the
-last segment identify instance nodes in successive masters, and the
-last identifies the target in the innermost master. Expansion applies
+path is a list of **instance-boundary keys plus a final target key**:
+`[nested_instance_key, …, target_key]`. Ordinary frames between
+instance boundaries do not appear in the path. Resolution: in the
+current variant's authored tree, find the node with the segment key
+(keys are unique per variant, so lookup is by key, not by tree
+position); every segment except the last must resolve to an instance
+node, and resolution descends into that instance's referenced
+variant; the last segment resolves to the target authored node. A
+path resolving to a variant root (its key) is invalid — roots are
+never override targets (§7.1), however it is spelled. Expansion applies
 overrides at the level where the target lives: when expanding a
 nested instance, the outer instance's overrides with that path prefix
 are merged over the nested instance's own stored overrides (outer
@@ -318,24 +341,38 @@ outer override; merging happens only in the expanded cache.
 defs instantiated inside any of its variants) must be acyclic.
 Create-component, paste, swap, and master-edit operations that would
 close a cycle are rejected atomically with a status message; load
-validation rejects a cyclic file (§10.2). Expansion additionally
-enforces a hard depth cap (32) and expanded-node cap (100_000) as
-defense in depth: exceeding either is a validation error, never a
-hang or stack overflow. Recursive expansion is implemented
-iteratively or with explicit depth accounting — no unbounded recursion
-on untrusted input (load path included: tree depth in files is
-already a concern today and this RFC does not make it worse; PR29
-adds a document tree-depth validation bound of 512 for all trees).
+validation rejects a cyclic file (§10.2).
+
+**Bounds are a transactional document invariant, not an expansion
+error.** Caps: component-reference depth 32; composed tree depth
+(authored depth + expansion nesting) 512; document-wide expanded
+node count (canvas nodes + all cache nodes) 100_000; authored nodes
+across all definitions 100_000; any single text payload (node text
+or override) 1 MiB. Every mutation that can grow expansion — master
+edit, insert/duplicate/paste instance, variant switch, swap — first
+computes the prospective expanded count/depth with checked
+arithmetic and bounded traversal (counting stops at the cap; no
+allocation proportional to the excess), and is **rejected atomically**
+before commit if a cap would break: document, allocator, selection,
+and history are exactly as before, status line explains. Unused
+definitions count toward authored caps, not expanded caps. Load
+validation enforces the same caps. Expansion itself therefore never
+fails on a committed document; it is iterative or depth-accounted,
+never unbounded recursion on untrusted input.
 
 ### 6.3 Cache node ids and selection identity
 
 Expanded children need ids because consumers (`find`, selection,
 layers) address nodes by id. Rules:
 
-- On expansion, a cache node that existed in the previous cache at the
-  same key path keeps its id; new cache nodes allocate fresh ids from
-  `next_id`. Ids of vanished cache nodes are retired, never reused
-  (allocator monotonicity already guarantees this).
+- On expansion, a cache node keeps its previous id only if its
+  **semantic identity** is unchanged: same instance, same component
+  and variant lineage, same key path, same target kind. Variant
+  switch within a family preserves ids for surviving keys (same
+  lineage, §6.1); component swap, detach, or a master edit replacing
+  a node with a different kind retires the affected cache ids and
+  selection on them resets to the instance. New cache nodes allocate
+  fresh ids from `next_id`; retired ids are never reused.
 - Cache ids are serialized (they are ordinary `Node::id`s in
   `children`), so selection survives save/load. On load they are
   validated for global uniqueness like all ids; `next_id` is raised
@@ -392,13 +429,20 @@ fills invites exactly the ambiguity §4 exists to prevent.)
 - **Set/reset** from Properties when a cache node is selected (§9):
   one undo step; resetting the last override returns the instance to
   pure master tracking.
-- **Master edit removes/renames-kind of a target:** overrides pointing
-  at a removed key are pruned in the same undo step as the master
-  edit, across all instances of that component (and, transitively,
-  outer overrides whose path passes through a removed nested
-  instance). The count pruned is surfaced in the status line. Pruning
-  is part of the master-edit operation, never a silent side effect of
-  expansion or load.
+- **Transactional revalidation closure (the invariant):** after every
+  committed mutation, *every* stored override in the document —
+  canvas instances, instances inside definitions, and transitive
+  outer overrides — resolves to an eligible target (§7.1 kind rules,
+  §6.2 path rules). Any mutation that can invalidate overrides
+  (master structural edit, disabling auto-layout on a `Layout`
+  override target, changing a nested instance's component/variant,
+  variant removal/reassignment, swap, detach, delete-component)
+  revalidates the whole affected closure inside the same undo
+  transaction: still-valid overrides are preserved untouched, invalid
+  ones are pruned, and the pruned count is surfaced in the status
+  line. Expansion and load never prune. A document our writer saves
+  therefore always reopens — save→load is a required regression test
+  for each invalidation trigger above, including layout-disable.
 - **Load:** an override whose path does not resolve in the referenced
   variant is a validation error (§10.2), not silently pruned — a file
   our own writer produced can never contain one (pruning above), so
@@ -413,13 +457,17 @@ fills invites exactly the ambiguity §4 exists to prevent.)
   in the new variant (same keys, §6.1) and whose value kind is valid
   for the target kind there are kept; the rest are dropped and the
   count surfaced. One undo step.
-- Swapping to a different component: same remap rule by key path —
-  in practice most overrides drop unless the components were built
-  from a common ancestor. Dropped count surfaced; never silent.
-- Axis UI: Properties shows one selector per axis; choosing a value
-  resolves the exact prop combination. If that combination has no
-  variant, the switch is a no-op with a status message (v1 does not
-  synthesize missing variants or nearest-match).
+- Swapping to a different component: **all overrides drop** (count
+  surfaced, one undo step). Numeric key coincidence across components
+  is not correspondence (§6.1); v1 has no explicit correspondence
+  mapping, so it does not guess.
+- Axis UI: Properties shows one selector per axis **and** a direct
+  list of existing variants (prop combinations). Axis changes resolve
+  the exact combination; if it does not exist, that axis change is a
+  no-op with a status message (v1 does not synthesize missing
+  variants or nearest-match), but every existing variant remains
+  reachable in one action via the direct list — sparse combinations
+  (Primary/Small + Secondary/Large) are never a trap.
 
 ## 8. Expansion and auto-layout interaction
 
@@ -436,13 +484,17 @@ save. PR30 replaces that call with one `resolve(measurer)` in
 2. **Layout**: existing solver over the expanded tree, treating each
    instance node as a frame whose internal layout is its master
    root's `layout` and whose children are the cache.
-3. Repeat 1–2 only if step 2 changed an instance's size in a way that
-   affects its internal arrangement — in practice the solver already
-   arranges cache children when it arranges the instance, because
-   cache children are ordinary children by then. The pass must be
-   idempotent (debug-asserted, like relayout today) and PR30 must
-   prove idempotence with nested Hug/Fill instances in tests rather
-   than assume it.
+There is no iterate-until-stable loop. Step 1 is structural
+(measurer-independent) and step 2 is the existing solver, which
+arranges cache children as ordinary children of the instance frame
+(whose projected `layout` is the root's, §8.4) once the instance's
+own size is assigned by its parent context. Hug intrinsic size of an
+instance is computed from the authored master tree + overrides, never
+seeded from previous cache geometry: resolve from an empty cache and
+resolve from a corrupted cache must produce identical authoritative
+geometry (required test). The pass is idempotent (debug-asserted,
+like relayout today); PR30 proves it with nested Hug/Fill instances,
+cold vs. warm cache, and parent-resize cases.
 
 Expansion writes cache `x/y/w/h` as *relative-to-instance-origin
 resolved geometry* translated to world coordinates, consistent with
@@ -480,6 +532,19 @@ text stack is introduced. Expansion itself (structure + overrides)
 is measurer-independent; only geometry depends on the measurer, as
 today.
 
+### 8.4 Master-root projection
+
+The instance node materializes the master root's appearance:
+`fill := root.fill`, `layout := root.layout` (both cache, refreshed
+every resolve and before save). Root `sizing` is *not* projected —
+instance sizing is instance intent (§8.2); root sizing contributes
+only to Hug intrinsic measurement. Canvas, SVG, and PNG therefore
+paint the root background through the ordinary frame path, and an old
+binary (§10.3) shows the same static result. Parity tests with a
+non-default root fill + auto-layout root are required in PR30
+(canvas screenshot, SVG, PNG, and a simulated legacy read that drops
+unknown fields).
+
 ## 9. Behavior matrix
 
 Every existing operation, specified against instances. "Cache node"
@@ -500,8 +565,10 @@ means a node inside an instance's expanded children.
 | Inline text edit | n/a | Edits via override: session commits one `Text` override, one undo; Escape cancels; empty text is a valid override |
 | Create child into it | Rejected (structure is master's) | Rejected |
 | Enable auto-layout on it | Rejected (root layout is master's; override via descendant rule does not apply to root) | n/a |
-| Detach | → plain frame, overrides baked, fresh ids for cache subtree, keys cleared, layout/sizing from root | n/a |
+| Detach | → plain frame per §9.3 (appearance + instance sizing preserved) | n/a |
 | Edit master | Enters master-edit mode (§9.1) | Same |
+| Paste / reparent / drop **into** it | Rejected (structure is master's); paste targets the instance's parent instead, with status hint | Rejected |
+| Mixed multi-selection (plain + instance + cache) | Operations apply per-node under this matrix; cache nodes in a selection are normalized to their instance for move/delete/duplicate, and rejected operations report how many were skipped — never partially applied silently | Same |
 
 ### 9.1 Master-edit mode
 
@@ -514,32 +581,71 @@ re-expand on the next resolve pass — including while still in master
 mode if the canvas shows a preview, but v1 simply re-expands on exit
 and on undo/redo. Exiting with an empty root is allowed (instances
 expand to empty frames). Deleting the component is only possible
-from the components list, not from inside master mode.
+from the components list, not from inside master mode. **Editor
+reconciliation:** if undo/redo removes or replaces the definition or
+variant being edited, master mode exits to the canvas with a status
+message — it never holds a stale target, and no pending inline edit
+survives a variant switch, detach, delete, or undo that invalidates
+its target (the edit session is cancelled, document unchanged by it).
+Cache-node selection inside nested instances is owned by the
+outermost canvas instance: overrides and resets are stored there
+with the full boundary path (§6.2).
 
 ### 9.2 Component lifecycle operations
 
 - **Create component** (frame selected): definition created (one
-  variant, no axes, root = frame tree with keys assigned), frame
-  replaced in place by an instance preserving id, placement, sizing,
-  offset, and name. One undo step. Creating from a frame that
-  contains instances is allowed (nesting); creating from an instance
-  itself is rejected (it already is one; detach first).
+  variant, no axes, root = frame tree with keys assigned from a fresh
+  `next_key`, root given a **fresh node id** distinct from the
+  instance's and its placement `offset` cleared — the root is
+  authored intent, not placed), frame replaced in place by an
+  instance preserving the original id, placement, sizing, offset, and
+  name. Nested instances inside keep their refs; their caches are
+  stripped to `children: []` in the authored tree (§5.1). One undo
+  step. Creating from an instance itself is rejected (detach first).
 - **Insert instance**: from components list; placed at canvas center
   (or drop point), default variant, no overrides, sizing per §8.2.
 - **Rename component**: definition name only; instance names
   untouched. Name uniqueness enforced (§10.2) with suffixing on
   create/paste import, rejection on explicit rename collision.
-- **Delete component**: if instances exist, the operation requires
-  choosing *detach all instances* or cancel — never leaves dangling
-  references. One undo step including detaches.
+- **Delete component**: if instances exist anywhere — canvas or
+  inside other masters — the operation requires choosing *detach all
+  instances* or cancel; never leaves dangling references. Detaching
+  inside a master replaces the nested instance with its expanded tree
+  as authored nodes: fresh keys from that component's `next_key`,
+  and outer overrides that targeted the nested subtree are remapped
+  to the new keys (path collapses to the new target key), so two
+  instances of the outer component with different overrides keep
+  their different values. One undo step including all detaches and
+  remaps; §6.2 caps revalidated transactionally.
 - **Add axis / add value / add variant**: adding an axis gives every
   existing variant the axis's first value; adding a value creates no
   variants by itself; "duplicate variant" copies a tree (keys
-  preserved) under a new prop combination, rejecting duplicate
-  combinations. Removing a variant that instances reference requires
-  reassigning them to the default variant in the same undo step, or
-  cancel. Removing the last variant is rejected (delete the
-  component instead).
+  preserved, fresh node ids) under a new prop combination, rejecting
+  duplicate combinations (combination identity is order-independent:
+  `props` canonicalized sorted by axis declaration order, compared as
+  a set). Removing a variant that instances reference requires
+  reassigning them in the same undo step, or cancel; if the removed
+  variant was the default, the earliest remaining variant in
+  `variants` order becomes default *before* reassignment, and
+  reassigned instances go to it with override filtering per §7.5.
+  Removing the last variant is rejected (delete the component
+  instead).
+
+### 9.3 Detach semantics
+
+Detach preserves resolved appearance and instance intent, exactly:
+the resulting plain frame keeps the instance's id, placement, offset,
+name, and **sizing** (a Fixed 240px instance of a Hug master stays
+240px after detach and after the next resolve — restoring master
+sizing is explicitly wrong); `fill`/`layout` become authored from
+the root projection; cache children become authored children with
+fresh ids, keys cleared, offsets recomputed from resolved geometry.
+Nested instances inside remain instances (still linked), and outer
+overrides targeting inside a nested instance convert into that
+nested instance's own overrides (outer wins on conflict, §6.2);
+overrides targeting other descendants bake into the authored nodes.
+Required proof: geometry + visual equality before/after detach,
+after another resolve, and across undo/redo.
 
 ## 10. Serialization
 
@@ -548,10 +654,15 @@ from the components list, not from inside master mode.
 `MAX_SCHEMA_VERSION` becomes 3. Derived version: 3 iff the document
 has any component payload (`components` non-empty or any
 `instance: Some(..)`), else 2/1 as today. Canonicalize-on-save
-extends: instance `layout` forced `None`, instance
-`fill/text/font_size` reset to defaults, cache refreshed by resolve
-before writing (so the static-degradation geometry is current),
-keys cleared outside variant trees and cache annotations.
+extends: instance `fill`/`layout` refreshed from the root projection
+(§8.4), instance `text/font_size` reset to defaults, cache refreshed
+by resolve before writing (so the static-degradation geometry is
+current), nested-instance caches stripped inside definitions (§5.1),
+`props` sorted by axis order, keys cleared outside variant trees and
+cache annotations. PR29 implements structural expansion
+(`expand_structure`, measurer-independent) as part of canonicalize,
+so the v3 writer can never emit a stale or invalid cache even before
+PR30's layout integration lands.
 
 ### 10.2 Load validation (reject with clear error, never panic)
 
@@ -565,12 +676,17 @@ keys cleared outside variant trees and cache annotations.
   values or duplicate values; variant props not matching axes exactly
   (missing/extra/unknown value); duplicate prop combinations.
 - Instance referencing unknown component/variant; instance on
-  non-Frame; instance with `layout: Some(..)`.
+  non-Frame. (Instance `fill`/`layout` in a file are projection
+  cache: accepted as-is, overwritten by resolve, never validated
+  against the root — stale cache is not corruption, §4.2.3.)
 - Variant root not a Frame, root with `instance: Some(..)` or
-  `offset: Some(..)`; any master-tree node with `key == 0` or
-  duplicate key within the variant.
-- Dependency cycle among components; expansion depth/node caps (§6.2)
-  exceeded; document tree depth > 512 anywhere.
+  `offset: Some(..)`; any authored master-tree node with `key == 0`,
+  duplicate key within the variant, or `key >= next_key`; nested
+  instance in a definition with non-empty `children` (cache stored
+  in a definition is invalid, §5.1).
+- Dependency cycle among components; any §6.2 cap exceeded
+  (reference depth, composed depth, expanded/authored node counts,
+  text payload size), computed with bounded traversal.
 - Override with empty path, unresolvable path, duplicate
   `(path, kind)`, kind invalid for target (e.g. `Text` on a
   rectangle, `Layout` on a non-auto frame), non-finite or
@@ -593,21 +709,30 @@ keys cleared outside variant trees and cache annotations.
 ## 11. Clipboard and duplicate
 
 `Clipboard` gains the transitive closure of definitions referenced by
-copied instances (nested included). Paste rules:
+copied instances (nested included). Paste semantics are **copy-time**:
+the pasted result reflects definitions as they were when copied,
+even if the document's definitions changed since. Paste rules,
+applied bottom-up over the definition DAG (dependencies first):
 
-- If a definition id already exists in the target document **and is
-  deep-equal** to the clipboard's, reuse it (same-document paste does
-  not fork definitions).
+- A clipboard definition is reused only if a definition with the same
+  id exists in the target **and** its authored content is deep-equal
+  (caches excluded, §5.1) **and** every dependency it references maps
+  to the reused/imported counterpart of the clipboard's dependency.
+  Shallow equality is explicitly insufficient: if A is unchanged but
+  its dependency B changed since copy, A is imported as A′ pointing
+  at imported B′, never reused pointing at current B.
 - Otherwise import as a new definition with fresh component/variant
-  ids, remapping instance refs inside the pasted nodes and inside
-  imported masters; name collision gets a numeric suffix.
+  ids and fresh authored node ids (keys and `next_key` preserved —
+  lineage travels), remapping instance refs inside the pasted nodes
+  and inside imported masters; name collision gets a numeric suffix.
 - Overrides travel with instances unchanged (keys are
   definition-local and the definition travels with them).
-- Paste remains one undo step; a paste that would create a cycle
-  (only possible via hand-crafted clipboard state) is rejected
-  atomically. Cross-document paste is out of scope until the app has
-  multiple documents; the closure design is what makes it possible
-  later without format change.
+- Paste remains one undo step and is rejected atomically if it would
+  create a cycle — including the ordinary case of pasting an instance
+  of A into master B while A depends on B — or break a §6.2 cap.
+  Cross-document paste is out of scope until the app has multiple
+  documents; the closure design makes it possible later without
+  format change.
 
 ## 12. Performance and history
 
@@ -616,12 +741,16 @@ copied instances (nested included). Paste rules:
   master, 10k instances of a 5-node master, nested depth 8, override
   count effect, Hug text-override remeasure. Report p50/p95 on CI
   hardware, no FPS claims.
-- History snapshots now contain definitions + every instance's cache:
-  worst case is many large instances. The 128 MiB retained cap (PR25)
-  already bounds this; PR34 measures snapshot size for the benchmark
-  documents and confirms eviction behavior (newest kept, inverse
-  preserved) under component load. No structural sharing in v1;
-  revisit only if measurements demand it.
+- History snapshots now contain definitions + every instance's cache.
+  The PR25 retained-size estimator is **extended in PR29** (with the
+  model, not deferred to benchmarks) to count definitions, variants,
+  axes, names, authored trees, override paths/payloads, nested refs,
+  and materialized caches, so the 128 MiB cap bounds real retention;
+  newest-entry and immediate-inverse guarantees hold even for a
+  single oversized snapshot. PR34 then measures snapshot size for
+  the benchmark documents and confirms eviction under component
+  load, including definition-heavy/canvas-light documents. No
+  structural sharing in v1; revisit only if measurements demand it.
 - No expansion caching across resolve passes in v1 beyond cache-id
   preservation; if benchmarks show resolve dominating frame time,
   dirty-tracking is a v2 optimization with this RFC's determinism
@@ -648,8 +777,8 @@ copied instances (nested included). Paste rules:
 
 | PR | Scope | Proof |
 |---|---|---|
-| PR29 | Model + serialization + validation (§5, §10), schema v3, fixture | Unit/round-trip/validation tests, CI |
-| PR30 | Expansion + resolve pass + layout integration (§6, §8), export parity | Idempotence, nested Hug/Fill, hit-test/SVG parity tests |
+| PR29 | Model + serialization + validation (§5, §10), schema v3, fixture, structural expansion in canonicalize, history estimator extension (§12) | Unit/round-trip/validation tests incl. key-reuse and layout-disable save→load oracles, CI |
+| PR30 | Resolve pass + layout integration (§6, §8), export + legacy-read parity | Idempotence cold/warm/corrupted cache, nested Hug/Fill, hit-test/SVG/PNG parity tests |
 | PR31 | Create/insert instance, master-edit mode, layers/properties basics (§9, §13) | Interaction tests + visual screenshot |
 | PR32 | Overrides UI + detach/swap/reset (§7, §9.2) | Interaction tests + visual |
 | PR33 | Variants: axes, duplicate variant, switch UI (§7.5, §9.2) | Interaction tests + visual |
@@ -668,11 +797,13 @@ Astra High final ≥ 90, merge on gate; publish remains Rizky's call.
 - **D3.** Override kinds v1 = Text / Fill / FontSize / Layout only;
   no structure, sizing, visibility, or root-fill overrides (§7).
 - **D4.** Variants are full master trees per prop combination, keys
-  preserved across duplicated variants (§6.1); missing combination =
-  no-op, never synthesized (§7.5).
+  from a persistent per-family allocator, never reused (§6.1);
+  missing combination = axis no-op, never synthesized, direct variant
+  list always available (§7.5); cross-component swap drops overrides.
 - **D5.** Delete component with instances = detach-all-or-cancel;
-  stale overrides pruned at master-edit time with count surfaced,
-  but rejected at load (§7.4, §9.2).
+  override validity revalidated transactionally on every mutation
+  with pruned count surfaced, but invalid overrides rejected at load
+  (§7.4, §9.2).
 - **D6.** Insert-instance default sizing Hug/Hug for auto/hug roots,
   else Fixed at root size (§8.2); PR29–PR35 sequence as §14.
 
