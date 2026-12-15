@@ -569,7 +569,20 @@ cold vs. warm cache, and parent-resize cases.
 
 Expansion writes cache `x/y/w/h` as *relative-to-instance-origin
 resolved geometry* translated to world coordinates, consistent with
-how frame children already store world-absolute rects. Moving an
+how frame children already store world-absolute rects. **Finite
+geometry is guaranteed by domain, not hoped for:** authored intent
+already lives in RFC 0001's validated domain (coords ±1e6, sizes
+1..=1e6, offsets ±2e6, gap/padding 0..=1e6 — `validate.rs`), measurer
+output is sanitized by the solver (non-finite → 1, clamped), and
+expansion translation arithmetic is `f64` with resolved origins
+clamped to ±2e6 and sizes to 1..=1e6 through the same solver
+sanitizers before narrowing to `f32`. Resolved geometry is therefore
+always finite and serializable (never JSON `null`); a mutation whose
+prospective resolved geometry would need clamping beyond authored
+intent is still deterministic and identical under any measurer
+because clamping bounds are constants. Overflow/atomic-rejection/
+save→load regressions required, including instance-at-boundary ×
+descendant-at-boundary. Moving an
 instance translates its cache subtree like any frame (existing
 subtree-translation code path), and the next resolve pass re-derives
 the same result — translation and expansion must agree, tested.
@@ -659,7 +672,13 @@ nodes (keys preserved per §6.1). All edits are ordinary document
 mutations of the definition, each its own undo step, and instances
 re-expand on the next resolve pass — including while still in master
 mode if the canvas shows a preview, but v1 simply re-expands on exit
-and on undo/redo. Exiting with an empty root is allowed (instances
+and on undo/redo. Cache-id retirement/allocation is nevertheless
+**logically transactional at every committed master edit**, even when
+visual materialization is deferred: switching a nested instance away
+and back inside one master session retires and reallocates exactly
+as if a resolve had run between the edits, so allocator consumption
+never depends on incidental resolve timing (regression required,
+including at allocator exhaustion). Exiting with an empty root is allowed (instances
 expand to empty frames). Deleting the component is only possible
 from the components list, not from inside master mode. **Editor
 reconciliation:** if undo/redo removes or replaces the definition or
