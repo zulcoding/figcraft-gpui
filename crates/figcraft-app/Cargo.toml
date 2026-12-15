@@ -1,6 +1,6 @@
 [package]
 name = "figcraft-app"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2021"
 description = "Figcraft-GPUI MVP: Figma-like canvas app in Rust-only GPUI"
 license = "MIT OR Apache-2.0"

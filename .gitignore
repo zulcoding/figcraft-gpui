@@ -21,3 +21,5 @@ figcraft-gpui-mvp.tar.gz
 # screenshots-mvp2/ and screenshots-split/ stay tracked; this only
 # stops new run folders. Golden fixtures belong in tests/fixtures/.
 screenshots-*/
+dist/
+!examples/*.craft.json

@@ -147,6 +147,10 @@ impl CraftApp {
             .unwrap();
         doc.set_text(text, "Hello, Figcraft GPUI");
 
+        Self::with_document(cx, doc, "Ready — drag on canvas to create, Ctrl+S to save")
+    }
+
+    pub(crate) fn with_document(cx: &mut App, doc: Document, status: &str) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             doc,
@@ -158,7 +162,7 @@ impl CraftApp {
             zoom: 1.0,
             drag: Drag::None,
             space_held: false,
-            status: "Ready — drag on canvas to create, Ctrl+S to save".to_string(),
+            status: status.to_string(),
             fields: std::array::from_fn(|_| TextField::new(cx)),
             active_field: None,
             text_edit: None,
