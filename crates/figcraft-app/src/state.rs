@@ -163,6 +163,8 @@ pub(crate) enum Drag {
 // Paint data (cloned into the canvas paint closure each frame)
 // ---------------------------------------------------------------------------
 
+pub(crate) type MeasureCache = Rc<RefCell<HashMap<(String, u32), (f32, f32)>>>;
+
 pub(crate) struct CraftApp {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) doc: Document,
@@ -186,7 +188,7 @@ pub(crate) struct CraftApp {
     /// Last known canvas rect in window coords: (origin_x, origin_y, w, h).
     pub(crate) canvas_rect: Rc<Cell<(f32, f32, f32, f32)>>,
     /// Shaped-text size cache for Hug measurement (text, font bits).
-    pub(crate) measure_cache: Rc<RefCell<HashMap<(String, u32), (f32, f32)>>>,
+    pub(crate) measure_cache: MeasureCache,
 }
 
 /// GPUI-backed text measurer (RFC §7): shaped line width with the
@@ -195,7 +197,7 @@ pub(crate) struct CraftApp {
 /// (text, font_size) so per-frame relayout does not reshape.
 pub(crate) struct GpuiMeasurer {
     text_system: WindowTextSystem,
-    cache: Rc<RefCell<HashMap<(String, u32), (f32, f32)>>>,
+    cache: MeasureCache,
 }
 
 impl TextMeasurer for GpuiMeasurer {
