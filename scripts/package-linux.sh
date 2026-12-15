@@ -28,7 +28,7 @@ cp README.md RELEASE.md LICENSE-MIT LICENSE-APACHE "dist/${NAME}/"
 cp examples/welcome.craft.json "dist/${NAME}/examples/"
 printf '%s\n' "figcraft-gpui ${VERSION} (${FIGCRAFT_GIT_SHA})" > "dist/${NAME}/VERSION"
 
-tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
+tar --owner=0 --group=0 --numeric-owner -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
 (cd dist && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
 ls -lh "dist/${NAME}.tar.gz" "dist/${NAME}/figcraft-gpui"
 cat "dist/${NAME}.tar.gz.sha256"
