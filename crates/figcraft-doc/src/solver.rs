@@ -830,7 +830,7 @@ mod tests {
         let mut d = doc(vec![frame]);
         d.relayout_with(&FakeTextMeasurer);
         assert_eq!(geom(&d, 1).0, 2e6);
-        assert_eq!(geom(&d, 2), (2e6 + 12.0, -2e6 + 8.0, 30.0, 20.0));
+        assert_eq!(geom(&d, 2), (2e6, -2e6 + 8.0, 30.0, 20.0)); // x saturates
         let once = d.clone();
         d.relayout_with(&FakeTextMeasurer);
         assert_eq!(d, once);
