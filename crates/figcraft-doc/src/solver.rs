@@ -436,7 +436,14 @@ impl Document {
         // keeps arrange from re-measuring subtrees (linear, §11).
         let measured: Vec<Measured> = self.nodes.iter().map(|n| measure(n, measurer)).collect();
         for (node, m) in self.nodes.iter_mut().zip(measured.iter()) {
-            let origin = (finite_or_zero(node.x), finite_or_zero(node.y));
+            // Clamp top-level working origin to materialization domain
+            // so relayout is idempotent even for out-of-range intent
+            // (valid intent is within ±1e6; Gemini PR21 P3). Descendant
+            // working origins remain unsaturated per RFC §6.
+            let origin = (
+                finite_or_zero(node.x).clamp(-MAX_ORIGIN, MAX_ORIGIN),
+                finite_or_zero(node.y).clamp(-MAX_ORIGIN, MAX_ORIGIN),
+            );
             let size = effective_size(node, m);
             arrange(node, m, origin, size, measurer);
         }
@@ -772,12 +779,12 @@ mod tests {
         d.relayout_with(&FakeTextMeasurer);
         assert_eq!((geom(&d, 2).2, geom(&d, 2).3), (1.0, 20.0));
 
-        // NaN/inf measurer output -> 1 / clamp 1e6, never non-finite.
+        // Non-finite measurer output -> 1 (RFC §6.1), never non-finite.
         let mut t = text(2, "x", 20.0);
         set_sizing(&mut t, AxisSizing::hug(), AxisSizing::hug());
         let mut d = doc(vec![t]);
         d.relayout_with(&|_: &str, _: f32| (f32::NAN, f32::INFINITY));
-        assert_eq!((geom(&d, 2).2, geom(&d, 2).3), (1.0, 1_000_000.0));
+        assert_eq!((geom(&d, 2).2, geom(&d, 2).3), (1.0, 1.0));
     }
 
     #[test]
@@ -815,6 +822,21 @@ mod tests {
     }
 
     #[test]
+    fn out_of_range_top_origin_idempotent() {
+        let mut child = rect(2, 30.0, 20.0);
+        child.offset = Some(Point { x: 12.0, y: 8.0 });
+        let mut frame = Node::new(1, NodeKind::Frame, "F".into(), 5e6, -5e6, 200.0, 100.0);
+        frame.children = vec![child];
+        let mut d = doc(vec![frame]);
+        d.relayout_with(&FakeTextMeasurer);
+        assert_eq!(geom(&d, 1).0, 2e6);
+        assert_eq!(geom(&d, 2), (2e6 + 12.0, -2e6 + 8.0, 30.0, 20.0));
+        let once = d.clone();
+        d.relayout_with(&FakeTextMeasurer);
+        assert_eq!(d, once);
+    }
+
+    #[test]
     fn solver_geometry_round_trip() {
         // Save -> load -> relayout reproduces identical geometry (§8.4).
         let mut a = rect(2, 10.0, 20.0);
@@ -829,6 +851,7 @@ mod tests {
         frame.layout.as_mut().unwrap().gap = 10.0;
         let mut d = doc(vec![frame]);
         d.relayout_with(&FakeTextMeasurer);
+        d.canonicalize(); // derived schema_version = 2 (layout payload)
         let json = d.to_json().unwrap();
         let mut back = Document::from_json(&json).unwrap();
         back.relayout_with(&FakeTextMeasurer);
