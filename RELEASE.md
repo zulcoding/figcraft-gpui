@@ -75,7 +75,11 @@ archive `VERSION` file. It does not publish anything.
 
 ## Known limitations (alpha)
 
-- No auto-layout, components/variants, vector pen, prototyping,
+- Auto-layout model/serialization (RFC 0001) is in the document format
+  (schema v2) but has no solver/UI yet. Forward compatibility is not
+  promised: pre-PR20 binaries show v2 geometry from cache but drop
+  layout intent if they re-save.
+- No components/variants, vector pen, prototyping,
   multiplayer, or `.fig` import.
 - PNG export is whole-document, fixed 2x transparent from the UI;
   no font installed ⇒ blank text in PNG.

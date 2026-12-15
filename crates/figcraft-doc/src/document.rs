@@ -1,14 +1,33 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Color, Node, NodeKind};
+use crate::{Color, Node, NodeKind, Point, SizeMode};
 
 /// The document: a tree of nodes. Top-level nodes are in `nodes`;
 /// frames hold their own `children`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+fn legacy_schema_version() -> u32 {
+    1
+}
+fn is_legacy_schema_version(v: &u32) -> bool {
+    *v == 1
+}
+pub const MAX_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     pub nodes: Vec<Node>,
     /// Monotonic id counter; always greater than every id in the tree.
     pub next_id: u64,
+    /// Derived from content (RFC 0001 §8.1); absent/omitted = 1.
+    #[serde(
+        default = "legacy_schema_version",
+        skip_serializing_if = "is_legacy_schema_version"
+    )]
+    pub schema_version: u32,
+}
+impl Default for Document {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Document {
@@ -16,6 +35,7 @@ impl Document {
         Self {
             nodes: Vec::new(),
             next_id: 1,
+            schema_version: 1,
         }
     }
 
@@ -55,7 +75,14 @@ impl Document {
         if parent.kind != NodeKind::Frame {
             return None;
         }
-        parent.children.push(Node::new(id, kind, name, x, y, w, h));
+        let mut node = Node::new(id, kind, name, x, y, w, h);
+        if parent.layout.is_none() {
+            node.offset = Some(Point {
+                x: x - parent.x,
+                y: y - parent.y,
+            });
+        }
+        parent.children.push(node);
         Some(id)
     }
 
@@ -266,17 +293,57 @@ impl Document {
         }
     }
 
-    /// Serialize the document to pretty JSON (`.craft.json` format).
+    /// Serialize to pretty JSON. Canonicalizes a clone first (offset
+    /// sync from current geometry, basis cleanup, derived schema
+    /// version) so stale offsets can never be written (RFC §8.1).
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string_pretty(self)
+        let mut doc = self.clone();
+        doc.canonicalize();
+        serde_json::to_string_pretty(&doc)
     }
 
-    pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
-        let mut doc: Self = serde_json::from_str(s)?;
-        // Keep the id counter ahead of any id present in the file.
+    pub fn from_json(s: &str) -> Result<Self, String> {
+        let mut doc: Self = serde_json::from_str(s).map_err(|e| e.to_string())?;
+        crate::validate::validate_and_migrate(&mut doc)?;
         let max = doc.flatten().iter().map(|n| n.id).max().unwrap_or(0);
         doc.next_id = doc.next_id.max(max + 1);
         Ok(doc)
+    }
+
+    /// Sync derived state with current geometry/intent: freeform-child
+    /// offsets from x/y, clear offsets elsewhere, clear non-Fill basis,
+    /// derive schema_version from content.
+    pub fn canonicalize(&mut self) {
+        fn walk(nodes: &mut [Node], parent: Option<(bool, f32, f32)>) {
+            for n in nodes {
+                match parent {
+                    None => n.offset = None,
+                    Some((true, px, py)) => {
+                        n.offset = Some(Point {
+                            x: (f64::from(n.x) - f64::from(px)) as f32,
+                            y: (f64::from(n.y) - f64::from(py)) as f32,
+                        })
+                    }
+                    Some((false, _, _)) => n.offset = None,
+                }
+                for axis in [&mut n.sizing.width, &mut n.sizing.height] {
+                    if axis.mode != SizeMode::Fill {
+                        axis.basis = 0.0;
+                    }
+                }
+                let freeform = n.layout.is_none();
+                let (x, y) = (n.x, n.y);
+                walk(&mut n.children, Some((freeform, x, y)));
+            }
+        }
+        walk(&mut self.nodes, None);
+        self.schema_version = if self.has_layout_payload() { 2 } else { 1 };
+    }
+
+    pub fn has_layout_payload(&self) -> bool {
+        self.flatten()
+            .iter()
+            .any(|n| n.layout.is_some() || !n.sizing.is_default() || n.offset.is_some())
     }
 
     pub fn save(&self, path: &std::path::Path) -> Result<(), std::io::Error> {
