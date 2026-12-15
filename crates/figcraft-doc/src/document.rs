@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Color, Node, NodeKind, Point, SizeMode};
+use crate::{AxisSizing, Color, Node, NodeKind, Point, SizeMode};
 
 fn legacy_schema_version() -> u32 {
     1
@@ -166,31 +166,95 @@ impl Document {
         walk(&mut self.nodes, id)
     }
 
-    /// Move a node by a delta; children of a frame move with it.
-    pub fn move_node(&mut self, id: u64, dx: f32, dy: f32) {
-        if let Some(n) = self.find_mut(id) {
-            Self::move_subtree(n, dx, dy);
+    /// Move a free node by a delta, updating position *intent*
+    /// (top-level x/y or freeform-child offset, RFC §5.4) plus the
+    /// resolved cache of its subtree. Managed children are owned by
+    /// their parent layout: rejected (false, no mutation).
+    pub fn move_node(&mut self, id: u64, dx: f32, dy: f32) -> bool {
+        if !dx.is_finite() || !dy.is_finite() || self.is_managed(id) {
+            return false;
         }
+        let parent = self
+            .parent_id(id)
+            .and_then(|pid| self.find(pid))
+            .map(|p| (p.x, p.y));
+        let Some(n) = self.find_mut(id) else {
+            return false;
+        };
+        match parent {
+            Some((px, py)) => {
+                let mut offset = n.offset.unwrap_or(Point {
+                    x: n.x - px,
+                    y: n.y - py,
+                });
+                offset.x += dx;
+                offset.y += dy;
+                if offset.x.abs() > 2e6 || offset.y.abs() > 2e6 {
+                    return false;
+                }
+                n.offset = Some(offset);
+            }
+            None => {
+                if (n.x + dx).abs() > 1e6 || (n.y + dy).abs() > 1e6 {
+                    return false;
+                }
+            }
+        }
+        Self::move_subtree(n, dx, dy);
+        true
     }
 
-    /// Move many subtrees in ONE tree walk (align/distribute hot path).
+    /// Move many free subtrees in ONE tree walk (align/distribute
+    /// hot path), updating position intent for each delta root.
+    /// Managed roots are skipped (align/distribute reject earlier).
     pub fn move_nodes(&mut self, deltas: &std::collections::HashMap<u64, (f32, f32)>) {
+        if deltas.is_empty() {
+            return;
+        }
+        // Parent layout/origin index for intent updates.
+        let mut parents: std::collections::HashMap<u64, Option<(bool, f32, f32)>> =
+            Default::default();
+        fn index(
+            nodes: &[Node],
+            parent: Option<(bool, f32, f32)>,
+            m: &mut std::collections::HashMap<u64, Option<(bool, f32, f32)>>,
+        ) {
+            for n in nodes {
+                m.insert(n.id, parent);
+                index(&n.children, Some((n.layout.is_some(), n.x, n.y)), m);
+            }
+        }
+        index(&self.nodes, None, &mut parents);
         fn walk(
             nodes: &mut [Node],
             d: &std::collections::HashMap<u64, (f32, f32)>,
+            parents: &std::collections::HashMap<u64, Option<(bool, f32, f32)>>,
             inherited: (f32, f32),
         ) {
             for n in nodes {
-                let own = d.get(&n.id).copied().unwrap_or((0.0, 0.0));
+                let mut own = d.get(&n.id).copied().unwrap_or((0.0, 0.0));
+                if own != (0.0, 0.0) {
+                    match parents.get(&n.id).copied().flatten() {
+                        Some((true, _, _)) => own = (0.0, 0.0), // managed
+                        Some((false, px, py)) => {
+                            let mut offset = n.offset.unwrap_or(Point {
+                                x: n.x - px,
+                                y: n.y - py,
+                            });
+                            offset.x += own.0;
+                            offset.y += own.1;
+                            n.offset = Some(offset);
+                        }
+                        None => {}
+                    }
+                }
                 let total = (inherited.0 + own.0, inherited.1 + own.1);
                 n.x += total.0;
                 n.y += total.1;
-                walk(&mut n.children, d, total);
+                walk(&mut n.children, d, parents, total);
             }
         }
-        if !deltas.is_empty() {
-            walk(&mut self.nodes, deltas, (0.0, 0.0));
-        }
+        walk(&mut self.nodes, deltas, &parents, (0.0, 0.0));
     }
     fn move_subtree(n: &mut Node, dx: f32, dy: f32) {
         n.x += dx;
@@ -208,6 +272,85 @@ impl Document {
             n.w = w.max(1.0);
             n.h = h.max(1.0);
         }
+    }
+
+    /// Handle-drag resize translated into intent (RFC §9): each
+    /// axis whose size changed converts Hug/Fill -> Fixed at the
+    /// dragged size (other axis untouched); position intent follows
+    /// the dragged origin for free nodes and is layout-owned for
+    /// managed children. `orig_offset` is the freeform-child offset
+    /// captured at gesture start so repeated calls are absolute, not
+    /// accumulating. Domain-preflighted atomically.
+    pub fn resize_node(
+        &mut self,
+        id: u64,
+        orig: (f32, f32, f32, f32),
+        target: (f32, f32, f32, f32),
+        orig_offset: Option<Point>,
+    ) -> bool {
+        let (x, y, w, h) = target;
+        if ![x, y, w, h].iter().all(|v| v.is_finite())
+            || !(1.0..=1e6).contains(&w)
+            || !(1.0..=1e6).contains(&h)
+        {
+            return false;
+        }
+        let managed = self.is_managed(id);
+        let parent = self
+            .parent_id(id)
+            .and_then(|pid| self.find(pid))
+            .map(|p| (p.x, p.y));
+        if !managed {
+            match parent {
+                Some(_) => {
+                    let base = orig_offset.unwrap_or(Point {
+                        x: orig.0 - parent.unwrap().0,
+                        y: orig.1 - parent.unwrap().1,
+                    });
+                    let derived = (base.x + (x - orig.0), base.y + (y - orig.1));
+                    if derived.0.abs() > 2e6 || derived.1.abs() > 2e6 {
+                        return false;
+                    }
+                }
+                None => {
+                    if x.abs() > 1e6 || y.abs() > 1e6 {
+                        return false;
+                    }
+                }
+            }
+        }
+        let Some(n) = self.find_mut(id) else {
+            return false;
+        };
+        if w != orig.2 {
+            n.sizing.width = AxisSizing::fixed();
+            n.w = w;
+        }
+        if h != orig.3 {
+            n.sizing.height = AxisSizing::fixed();
+            n.h = h;
+        }
+        if !managed {
+            match parent {
+                Some((px, py)) => {
+                    let base = orig_offset.unwrap_or(Point {
+                        x: orig.0 - px,
+                        y: orig.1 - py,
+                    });
+                    n.offset = Some(Point {
+                        x: base.x + (x - orig.0),
+                        y: base.y + (y - orig.1),
+                    });
+                    n.x = x;
+                    n.y = y;
+                }
+                None => {
+                    n.x = x;
+                    n.y = y;
+                }
+            }
+        }
+        true
     }
 
     /// Axis-specific Properties rect edit translated into intent

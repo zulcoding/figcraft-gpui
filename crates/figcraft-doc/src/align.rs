@@ -55,6 +55,11 @@ impl Document {
     /// Align top-level `ids`. Returns true if anything moved.
     pub fn align(&mut self, ids: &[u64], align: Align) -> bool {
         let roots = self.top_level_ids(ids);
+        // RFC §9: selection containing a managed child is rejected
+        // as a whole, never partially applied to the free subset.
+        if roots.iter().any(|&id| self.is_managed(id)) {
+            return false;
+        }
         let rect_index: std::collections::HashMap<u64, Rect> = self
             .flatten()
             .iter()
@@ -100,6 +105,9 @@ impl Document {
     /// Equalise gaps between >=3 top-level nodes; outer edges fixed.
     pub fn distribute(&mut self, ids: &[u64], dir: Distribute) -> bool {
         let roots = self.top_level_ids(ids);
+        if roots.iter().any(|&id| self.is_managed(id)) {
+            return false;
+        }
         if roots.len() < 3 {
             return false;
         }
