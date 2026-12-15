@@ -19,7 +19,7 @@ impl CraftApp {
         id: FieldId,
         display: String,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> impl IntoElement {
         let f = &self.fields[id.idx()];
         let focus = f.focus.clone();
         let bounds_cell = f.bounds.clone();

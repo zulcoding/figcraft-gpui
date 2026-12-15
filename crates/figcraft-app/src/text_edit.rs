@@ -92,8 +92,8 @@ impl CraftApp {
             self.prune_selection();
             self.status = "Text cancelled (empty)".to_string();
         } else if session.buffer != session.original || session.is_new {
+            self.doc.set_text(session.id, &session.input.buffer.clone());
             self.history.push_snapshot(session.snapshot);
-            self.doc.set_text(session.id, &session.buffer);
             self.status = "Text committed".to_string();
         } else {
             self.status = "Text unchanged".to_string();
@@ -258,14 +258,7 @@ impl CraftApp {
             }
             "backspace" => {
                 if let Some(s) = &mut self.text_edit {
-                    s.push_undo();
-                    if !s.delete_selection() && s.cursor > 0 {
-                        let prev = s.prev_boundary(s.cursor);
-                        s.buffer.replace_range(prev..s.cursor, "");
-                        s.cursor = prev;
-                        s.anchor = prev;
-                    }
-                    s.marked = None;
+                    s.input.backspace();
                 }
                 cx.stop_propagation();
                 cx.notify();
@@ -273,12 +266,7 @@ impl CraftApp {
             // Delete edits text, never deletes the node mid-edit.
             "delete" => {
                 if let Some(s) = &mut self.text_edit {
-                    s.push_undo();
-                    if !s.delete_selection() && s.cursor < s.buffer.len() {
-                        let next = s.next_boundary(s.cursor);
-                        s.buffer.replace_range(s.cursor..next, "");
-                    }
-                    s.marked = None;
+                    s.input.delete_forward();
                 }
                 cx.stop_propagation();
                 cx.notify();
