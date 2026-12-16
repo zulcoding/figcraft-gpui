@@ -340,7 +340,7 @@ pub(crate) struct CraftApp {
     /// Paint text system, captured at construction so coordinate
     /// commands without a cx (field commit) solve geometry with
     /// the same measurer as paint (Dot PR31 P2).
-    pub(crate) text_system: WindowTextSystem,
+    pub(crate) text_system: std::sync::Arc<gpui::TextSystem>,
     /// Master-edit stack (RFC 0002 §9.1): editor state, never
     /// document state. Empty = canvas mode. Nested Edit-master
     /// pushes; Exit pops back to the previous master or canvas.
@@ -407,7 +407,7 @@ impl CraftApp {
     /// and coordinate commands bake the geometry the user sees.
     pub(crate) fn paint_measurer(&self) -> GpuiMeasurer {
         GpuiMeasurer {
-            text_system: self.text_system.clone(),
+            text_system: WindowTextSystem::new(self.text_system.clone()),
             cache: self.measure_cache.clone(),
         }
     }
@@ -483,7 +483,7 @@ impl CraftApp {
             guides: Vec::new(),
             canvas_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
             measure_cache: Rc::new(RefCell::new(MeasureCacheInner::new())),
-            text_system: WindowTextSystem::new(cx.text_system().clone()),
+            text_system: cx.text_system().clone(),
             master_stack: Vec::new(),
             master_selection: Vec::new(),
             picker_open: true,
