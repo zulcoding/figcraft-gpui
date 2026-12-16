@@ -14,7 +14,7 @@ impl CraftApp {
         label: &str,
         cx: &mut Context<Self>,
         action: impl Fn(&mut CraftApp, &mut Window, &mut Context<CraftApp>) + 'static,
-    ) -> Stateful<Div> {
+    ) -> impl IntoElement {
         div()
             .id(id)
             .px_1()

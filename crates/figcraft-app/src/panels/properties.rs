@@ -671,7 +671,11 @@ impl CraftApp {
     /// Properties inside master-edit: authored intent fields for the
     /// selected master node, nested-instance Edit master entry, and
     /// the same sizing/layout/fill controls routed to master ops.
-    pub(crate) fn render_properties_master(&self, mut panel: Div, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_properties_master(
+        &self,
+        mut panel: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let Some((component, variant)) = self.master_target() else {
             return panel;
         };
