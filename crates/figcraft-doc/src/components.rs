@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::solver::TextMeasurer;
-use crate::{ApproxTextMeasurer, AutoLayout, Color, Document, Node, NodeKind, SizeMode};
+use crate::{ApproxTextMeasurer, AutoLayout, Color, Document, Node, NodeKind, Rect, SizeMode};
 
 // ---------------------------------------------------------------------------
 // §6.2 caps (transactional document invariant, enforced at load and
@@ -1459,6 +1459,63 @@ impl Document {
             None
         }
         walk(&self.nodes, id, None)
+    }
+
+    /// Marquee selection (§9): authored ids intersecting `rect`, in
+    /// preorder hit order. One traversal carries the outermost
+    /// instance owner as context — cache hits are represented by
+    /// that owner, deduplicated through a `HashSet` (never a linear
+    /// scan of the growing result, and no per-hit document lookup).
+    /// Once an owner is represented its whole cache subtree is
+    /// pruned: every descendant would map to the same id.
+    pub fn marquee_selection(&self, rect: Rect) -> Vec<u64> {
+        fn walk(
+            nodes: &[Node],
+            owner: Option<u64>,
+            rect: Rect,
+            seen: &mut HashSet<u64>,
+            out: &mut Vec<u64>,
+        ) {
+            let (x, y, w, h) = rect;
+            for node in nodes {
+                if owner.is_some_and(|owner| seen.contains(&owner)) {
+                    return;
+                }
+                let id = owner.unwrap_or(node.id);
+                if node.x < x + w
+                    && node.right() > x
+                    && node.y < y + h
+                    && node.bottom() > y
+                    && seen.insert(id)
+                {
+                    out.push(id);
+                }
+                let child_owner = owner.or_else(|| node.instance.as_ref().map(|_| node.id));
+                walk(&node.children, child_owner, rect, seen, out);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        walk(&self.nodes, None, rect, &mut seen, &mut out);
+        out
+    }
+
+    /// Select-all authored ids (Ctrl+A, §9): preorder, with cache
+    /// subtrees skipped entirely — an instance represents its
+    /// cache, so the traversal never descends into one (no
+    /// per-id cache-ancestry check).
+    pub fn authored_selection_ids(&self) -> Vec<u64> {
+        fn walk(nodes: &[Node], out: &mut Vec<u64>) {
+            for node in nodes {
+                out.push(node.id);
+                if node.instance.is_none() {
+                    walk(&node.children, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.nodes, &mut out);
+        out
     }
 
     pub fn is_instance(&self, id: u64) -> bool {
@@ -3107,6 +3164,112 @@ mod tests {
         // Plain nodes in a component document still duplicate.
         let plain = doc.create(NodeKind::Rectangle, 500.0, 0.0, 10.0, 10.0);
         assert_eq!(doc.duplicate(&[plain]).len(), 1);
+    }
+
+    #[test]
+    fn marquee_and_select_all_authored_only_one_traversal() {
+        // Sol PR32 P2: bulk selection carries the owner context and
+        // dedupes by set, preserving preorder hit order; Ctrl+A
+        // skips cache subtrees. Nested cache maps to the outermost
+        // instance, never the nested one.
+        let mut doc = button_doc();
+        assert!(doc.resolve());
+        // Plain siblings after the instance, one with a child.
+        let mut frame = Node::new(
+            301,
+            NodeKind::Frame,
+            "plain frame".into(),
+            400.0,
+            80.0,
+            100.0,
+            60.0,
+        );
+        frame.children.push(Node::new(
+            302,
+            NodeKind::Rectangle,
+            "plain child".into(),
+            410.0,
+            90.0,
+            20.0,
+            20.0,
+        ));
+        doc.nodes.push(Node::new(
+            300,
+            NodeKind::Rectangle,
+            "plain".into(),
+            300.0,
+            80.0,
+            40.0,
+            40.0,
+        ));
+        doc.nodes.push(frame);
+        // Whole canvas: instance once (cache deduped), then plain
+        // nodes in preorder.
+        assert_eq!(
+            doc.marquee_selection((0.0, 0.0, 1000.0, 1000.0)),
+            vec![1, 300, 301, 302]
+        );
+        assert_eq!(doc.authored_selection_ids(), vec![1, 300, 301, 302]);
+        // Cache-only hit (child moved outside the instance rect):
+        // the owner is still discovered from traversal context.
+        doc.nodes[0].children[1].x = 2000.0;
+        doc.nodes[0].children[1].y = 2000.0;
+        assert_eq!(
+            doc.marquee_selection((1990.0, 1990.0, 200.0, 200.0)),
+            vec![1]
+        );
+        // Empty region selects nothing.
+        assert!(doc
+            .marquee_selection((5000.0, 5000.0, 10.0, 10.0))
+            .is_empty());
+
+        // Hand-built nested cache: outer instance > nested instance
+        // > cache rect, plus a plain sibling.
+        let mut nested = Node::new(11, NodeKind::Frame, "nested".into(), 10.0, 10.0, 80.0, 30.0);
+        nested.instance = Some(InstanceRef {
+            component: 100,
+            variant: 101,
+            overrides: Vec::new(),
+        });
+        nested.children.push(Node::new(
+            12,
+            NodeKind::Rectangle,
+            "nested cache".into(),
+            15.0,
+            15.0,
+            10.0,
+            10.0,
+        ));
+        let mut outer = Node::new(10, NodeKind::Frame, "outer".into(), 0.0, 0.0, 100.0, 50.0);
+        outer.instance = Some(InstanceRef {
+            component: 200,
+            variant: 201,
+            overrides: Vec::new(),
+        });
+        outer.children.push(nested);
+        let mut doc = Document::new();
+        doc.nodes = vec![
+            outer,
+            Node::new(
+                13,
+                NodeKind::Rectangle,
+                "plain".into(),
+                200.0,
+                0.0,
+                20.0,
+                20.0,
+            ),
+        ];
+        assert_eq!(
+            doc.marquee_selection((0.0, 0.0, 500.0, 500.0)),
+            vec![10, 13]
+        );
+        // Hit only the deepest cache rect (moved outside both
+        // instance rects): outermost owner wins.
+        doc.nodes[0].children[0].children[0].x = 500.0;
+        doc.nodes[0].children[0].children[0].y = 500.0;
+        assert_eq!(doc.marquee_selection((499.0, 499.0, 20.0, 20.0)), vec![10]);
+        assert_eq!(doc.authored_selection_ids(), vec![10, 13]);
     }
 
     #[test]

@@ -11,13 +11,13 @@ use std::collections::HashMap;
 
 use crate::components::{
     authored_by_key, find_component, find_variant, override_eligible, override_value_domain,
-    resolve_override, validate_component_document, Expander,
+    resolve_override, validate_component_document, Expander, MAX_REF_DEPTH,
 };
 use crate::edit::reorder_siblings;
 use crate::{
-    Align, ApproxTextMeasurer, AutoLayout, AxisSizing, Color, Distribute, Document, LayoutSizing,
-    Node, NodeKind, Override, OverrideKind, OverrideSegment, OverrideValue, Point, Rect, RectAxis,
-    SizeMode, TextMeasurer, ZOrder,
+    Align, ApproxTextMeasurer, AutoLayout, AxisSizing, Color, ComponentDef, Distribute, Document,
+    LayoutSizing, Node, NodeKind, Override, OverrideKind, OverrideSegment, OverrideValue, Point,
+    Rect, RectAxis, SizeMode, TextMeasurer, ZOrder,
 };
 
 /// Outcome of [`Document::rename_component`].
@@ -2121,58 +2121,155 @@ impl Document {
             return out;
         }
         let (owner_component, owner_variant) = (inst.component, inst.variant);
-        fn walk(
-            doc: &Document,
-            owner_component: u64,
-            owner_variant: u64,
+        // Indexed master-key lookup (Sol PR32 P2): each variant
+        // family the cache actually reaches gets ONE authored
+        // key -> node index, built lazily and reused for every
+        // endpoint/boundary in it — never a fresh authored-tree
+        // scan (resolve_override) per cache endpoint. Semantics
+        // match resolve_override exactly: first preorder match per
+        // key (authored_by_key order), roots/instance nodes are
+        // never endpoints, boundary lineage comes from the
+        // authored nested ref, stale cache is skipped, and paths
+        // past MAX_REF_DEPTH never resolve.
+        struct MasterIndex<'a> {
+            root_key: u64,
+            by_key: HashMap<u64, &'a Node>,
+        }
+        type IndexCache<'a> = HashMap<(u64, u64), Option<MasterIndex<'a>>>;
+        fn master_index<'a, 'c>(
+            components: &'a [ComponentDef],
+            cache: &'c mut IndexCache<'a>,
+            family: u64,
+            variant: u64,
+        ) -> Option<&'c MasterIndex<'a>> {
+            if !cache.contains_key(&(family, variant)) {
+                let index = find_component(components, family)
+                    .and_then(|def| find_variant(def, variant))
+                    .map(|variant| {
+                        let mut by_key = HashMap::new();
+                        fn collect<'a>(node: &'a Node, by_key: &mut HashMap<u64, &'a Node>) {
+                            // First preorder match wins, exactly
+                            // like authored_by_key; instance
+                            // boundaries are leaves.
+                            by_key.entry(node.key).or_insert(node);
+                            if node.instance.is_none() {
+                                for child in &node.children {
+                                    collect(child, by_key);
+                                }
+                            }
+                        }
+                        collect(&variant.root, &mut by_key);
+                        MasterIndex {
+                            root_key: variant.root.key,
+                            by_key,
+                        }
+                    });
+                cache.insert((family, variant), index);
+            }
+            cache
+                .get(&(family, variant))
+                .and_then(|index| index.as_ref())
+        }
+        fn walk<'a>(
+            components: &'a [ComponentDef],
+            cache: &mut IndexCache<'a>,
             nodes: &[Node],
             family: u64,
+            variant: u64,
             prefix: &[OverrideSegment],
             out: &mut Vec<OverrideTarget>,
         ) {
+            if prefix.len() as u32 >= MAX_REF_DEPTH {
+                return;
+            }
             for node in nodes {
-                let mut path = prefix.to_vec();
-                path.push(OverrideSegment {
-                    key: node.key,
-                    component: family,
-                });
                 match &node.instance {
-                    Some(nested) => walk(
-                        doc,
-                        owner_component,
-                        owner_variant,
-                        &node.children,
-                        nested.component,
-                        &path,
-                        out,
-                    ),
+                    Some(nested) => {
+                        // Boundary: the authored nested ref is the
+                        // lineage authority (family AND variant for
+                        // master lookup, as in resolve_override).
+                        // A cache boundary whose authored
+                        // counterpart is missing, plain, or in
+                        // another component family is stale — every
+                        // path below it would fail resolve_override
+                        // on segment lineage, so skip the subtree.
+                        let authored_ref = master_index(components, cache, family, variant)
+                            .and_then(|index| index.by_key.get(&node.key).copied())
+                            .and_then(|authored| authored.instance.as_ref())
+                            .map(|inst| (inst.component, inst.variant));
+                        let Some((next_family, next_variant)) = authored_ref else {
+                            continue;
+                        };
+                        if next_family != nested.component {
+                            continue;
+                        }
+                        let mut path = prefix.to_vec();
+                        path.push(OverrideSegment {
+                            key: node.key,
+                            component: family,
+                        });
+                        walk(
+                            components,
+                            cache,
+                            &node.children,
+                            next_family,
+                            next_variant,
+                            &path,
+                            out,
+                        );
+                    }
                     None => {
                         // Master values from the authored tree, not
                         // the cache (which already has overrides
-                        // applied). A path that no longer resolves
-                        // is stale cache; skip it rather than offer
-                        // an edit set_override would refuse.
-                        if let Some((authored, _, _)) =
-                            resolve_override(&doc.components, owner_component, owner_variant, &path)
+                        // applied). A key that no longer resolves
+                        // (missing, root, or now an instance) is
+                        // stale cache; skip the endpoint rather
+                        // than offer an edit set_override would
+                        // refuse — plain descendants keep their
+                        // own single-segment paths, so still walk.
+                        let master = master_index(components, cache, family, variant)
+                            .and_then(|index| {
+                                if node.key == index.root_key {
+                                    None
+                                } else {
+                                    index.by_key.get(&node.key).copied()
+                                }
+                            })
+                            .filter(|authored| authored.instance.is_none())
+                            .map(|authored| {
+                                (
+                                    authored.text.clone(),
+                                    authored.fill,
+                                    authored.font_size,
+                                    authored.layout,
+                                )
+                            });
+                        if let Some((master_text, master_fill, master_font_size, master_layout)) =
+                            master
                         {
+                            let mut path = prefix.to_vec();
+                            path.push(OverrideSegment {
+                                key: node.key,
+                                component: family,
+                            });
                             out.push(OverrideTarget {
                                 cache_id: node.id,
                                 depth: path.len(),
                                 path,
                                 kind: node.kind,
                                 name: node.name.clone(),
-                                master_text: authored.text.clone(),
-                                master_fill: authored.fill,
-                                master_font_size: authored.font_size,
-                                master_layout: authored.layout,
+                                master_text,
+                                master_fill,
+                                master_font_size,
+                                master_layout,
                             });
                         }
                         walk(
-                            doc,
-                            owner_component,
-                            owner_variant,
+                            components,
+                            cache,
                             &node.children,
                             family,
+                            variant,
                             prefix,
                             out,
                         );
@@ -2180,12 +2277,13 @@ impl Document {
                 }
             }
         }
+        let mut cache = IndexCache::new();
         walk(
-            self,
-            owner_component,
-            owner_variant,
+            &self.components,
+            &mut cache,
             &node.children,
             owner_component,
+            owner_variant,
             &[],
             &mut out,
         );
@@ -3585,6 +3683,51 @@ mod master_tests {
         // Non-instance and cache ids list nothing.
         assert!(doc.override_targets(999).is_empty());
         assert!(doc.override_targets(label.cache_id).is_empty());
+    }
+
+    #[test]
+    fn override_targets_indexed_lookup_skips_stale_cache() {
+        // Sol PR32 P2: enumeration resolves master values through
+        // a per-variant key index; stale-cache semantics must stay
+        // identical to per-path resolve_override.
+        // Unknown key on a plain cache frame: endpoint skipped,
+        // its plain descendant (own single-segment path) remains.
+        let mut doc = override_doc();
+        doc.nodes[0].children[2].key = 999;
+        let names: Vec<String> = doc
+            .override_targets(1)
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        assert_eq!(names, ["Icon", "Label", "Dot"]);
+        // Root key / instance-authored key are never endpoints.
+        let mut doc = override_doc();
+        doc.nodes[0].children[0].key = 1;
+        let names: Vec<String> = doc
+            .override_targets(1)
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        assert_eq!(names, ["Label", "Stack", "Dot"]);
+        // Boundary whose cache ref disagrees with the authored
+        // nested ref: whole nested subtree is stale, skipped.
+        let mut doc = override_doc();
+        doc.nodes[2].children[0]
+            .instance
+            .as_mut()
+            .unwrap()
+            .component = 200;
+        assert!(doc.override_targets(3).is_empty());
+        // Boundary key unknown in the outer master: also skipped,
+        // while the sibling canvas instance still enumerates with
+        // correct master values through the shared index.
+        let mut doc = override_doc();
+        doc.nodes[2].children[0].key = 999;
+        assert!(doc.override_targets(3).is_empty());
+        let targets = doc.override_targets(1);
+        assert_eq!(targets.len(), 4);
+        assert_eq!(targets[1].master_text, "Button");
+        assert!(targets[2].master_layout.is_some());
     }
 
     #[test]

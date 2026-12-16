@@ -2478,14 +2478,10 @@ impl CraftApp {
                     } else {
                         // Cache descendants are not selectable en
                         // masse (§9 mixed-selection normalization:
-                        // their instance represents them).
-                        self.selection = self
-                            .doc
-                            .flatten()
-                            .iter()
-                            .map(|n| n.id)
-                            .filter(|&id| !self.doc.is_cache_descendant(id))
-                            .collect();
+                        // their instance represents them). One
+                        // traversal skipping cache subtrees
+                        // entirely (Sol PR32 P2).
+                        self.selection = self.doc.authored_selection_ids();
                         self.status = format!("Selected {} nodes", self.selection.len());
                     }
                     cx.notify();

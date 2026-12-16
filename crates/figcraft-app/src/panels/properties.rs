@@ -446,16 +446,47 @@ impl CraftApp {
             )
     }
 
-    /// Stored overrides of an instance with per-override reset
-    /// (§13), labelled by target name + value summary.
-    pub(crate) fn render_override_list(&self, owner: u64, cx: &mut Context<Self>) -> Div {
-        let mut section = div().flex().flex_col().gap_1();
-        let overrides = self
+    /// Override list + targets for one instance, built ONCE per
+    /// render (Sol PR32 P2): the target enumeration and the stored
+    /// overrides are shared by both sections through path indexes
+    /// (`name_by_path`, `overridden_paths`) — no repeated target
+    /// builds and no per-row list scans while editing a field.
+    pub(crate) fn append_override_sections(
+        &self,
+        panel: Div,
+        owner: u64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let targets = self.doc.override_targets(owner);
+        let overrides: &[Override] = self
             .doc
             .find(owner)
             .and_then(|n| n.instance.as_ref())
-            .map(|inst| inst.overrides.clone())
-            .unwrap_or_default();
+            .map(|inst| inst.overrides.as_slice())
+            .unwrap_or(&[]);
+        let name_by_path: HashMap<&[OverrideSegment], &str> = targets
+            .iter()
+            .map(|t| (t.path.as_slice(), t.name.as_str()))
+            .collect();
+        let overridden_paths: HashSet<&[OverrideSegment]> =
+            overrides.iter().map(|ov| ov.path.as_slice()).collect();
+        panel
+            .child(self.render_override_list(owner, overrides, &name_by_path, cx))
+            .child(self.render_override_targets(&targets, &overridden_paths, cx))
+    }
+
+    /// Stored overrides of an instance with per-override reset
+    /// (§13), labelled by target name + value summary. Data and
+    /// the path index are built once by
+    /// [`Self::append_override_sections`].
+    pub(crate) fn render_override_list(
+        &self,
+        owner: u64,
+        overrides: &[Override],
+        name_by_path: &HashMap<&[OverrideSegment], &str>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut section = div().flex().flex_col().gap_1();
         if overrides.is_empty() {
             return section.child(
                 div()
@@ -464,13 +495,8 @@ impl CraftApp {
                     .child("No overrides — instance follows master".to_string()),
             );
         }
-        let targets = self.doc.override_targets(owner);
         for ov in overrides {
-            let target_name = targets
-                .iter()
-                .find(|t| t.path == ov.path)
-                .map(|t| t.name.clone())
-                .unwrap_or_else(|| "?".to_string());
+            let target_name = name_by_path.get(ov.path.as_slice()).copied().unwrap_or("?");
             let (kind, summary) = match &ov.value {
                 OverrideValue::Text(s) => {
                     let shown: String = s.chars().take(24).collect();
@@ -523,22 +549,22 @@ impl CraftApp {
     /// Overridable descendants of an instance (§7.1): clicking one
     /// selects its cache node (instance context) so the fields
     /// above edit overrides. Indented by boundary depth, dotted
-    /// when already overridden.
-    pub(crate) fn render_override_targets(&self, owner: u64, cx: &mut Context<Self>) -> Div {
+    /// when already overridden. Targets and the overridden-path
+    /// set are built once by [`Self::append_override_sections`].
+    pub(crate) fn render_override_targets(
+        &self,
+        targets: &[OverrideTarget],
+        overridden_paths: &HashSet<&[OverrideSegment]>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut section = div()
             .flex()
             .flex_col()
             .gap_1()
             .child(self.section_label("Override targets (click to edit inside)"));
-        let overrides = self
-            .doc
-            .find(owner)
-            .and_then(|n| n.instance.as_ref())
-            .map(|inst| inst.overrides.clone())
-            .unwrap_or_default();
-        for target in self.doc.override_targets(owner) {
+        for target in targets {
             let cache_id = target.cache_id;
-            let overridden = overrides.iter().any(|ov| ov.path == target.path);
+            let overridden = overridden_paths.contains(target.path.as_slice());
             let selected = self.selection == vec![cache_id];
             section = section.child(
                 div()
@@ -801,14 +827,33 @@ impl CraftApp {
                                         cx.notify();
                                     },
                                 )),
-                            )
-                            .child(self.render_override_list(owner, cx))
-                            .child(self.render_override_targets(owner, cx));
+                            );
+                        panel = self.append_override_sections(panel, owner, cx);
                     }
-                    if node.instance.is_some() {
-                        panel = panel.child(self.section_label(
-                            "Nested instance: override its children, not the instance itself",
-                        ));
+                    if let Some(inst) = &node.instance {
+                        // Nested instance (Sol PR32 P3): the canvas
+                        // status advertises Edit master from
+                        // Properties — render that action for the
+                        // NESTED component/variant here, not only
+                        // the outer instance's.
+                        let nested_name = self.component_name(inst.component);
+                        panel = panel
+                            .child(self.section_label(
+                                "Nested instance: override its children, not the instance itself",
+                            ))
+                            .child(
+                                self.segmented(
+                                    "edit-nested-master".to_string(),
+                                    &format!("Edit master ({nested_name})"),
+                                    false,
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.edit_nested_instance_master(cx);
+                                    },
+                                )),
+                            );
                     }
                 } else if let Some(inst) = &node.instance {
                     let comp_name = self.component_name(inst.component);
@@ -822,9 +867,8 @@ impl CraftApp {
                             inst.variant,
                             inst.overrides.len(),
                             cx,
-                        ))
-                        .child(self.render_override_list(sel, cx))
-                        .child(self.render_override_targets(sel, cx));
+                        ));
+                    panel = self.append_override_sections(panel, sel, cx);
                 } else if node.kind == NodeKind::Frame {
                     panel = panel.child(self.action_button(
                         "Create component",

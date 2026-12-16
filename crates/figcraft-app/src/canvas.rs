@@ -1138,19 +1138,11 @@ impl CraftApp {
                     return;
                 }
                 if w >= 4.0 && h >= 4.0 {
-                    // §9 mixed-selection normalization: cache hits
-                    // are represented by their owning instance,
-                    // deduplicated in hit order.
-                    let mut hits: Vec<u64> = Vec::new();
-                    for n in self.doc.flatten() {
-                        if n.x < x + w && n.right() > x && n.y < y + h && n.bottom() > y {
-                            let id = self.doc.outermost_instance_ancestor(n.id).unwrap_or(n.id);
-                            if !hits.contains(&id) {
-                                hits.push(id);
-                            }
-                        }
-                    }
-                    self.selection = hits;
+                    // §9 mixed-selection normalization: one
+                    // traversal carrying the instance owner, cache
+                    // hits represented by it, HashSet-deduped in
+                    // hit order (Sol PR32 P2).
+                    self.selection = self.doc.marquee_selection((x, y, w, h));
                     self.status = format!("Selected {} nodes", self.selection.len());
                 }
             }

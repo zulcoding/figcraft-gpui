@@ -2720,3 +2720,62 @@ fn pin_current_text_override_survives_master_edit(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui::test]
+fn nested_instance_edit_master_opens_nested_component(cx: &mut TestAppContext) {
+    // Sol PR32 P3: double-clicking a nested instance's padding
+    // advertises "Edit master from Properties"; that action must
+    // open the NESTED component/variant, not the outer owner's.
+    let json = include_str!("../../../examples/components.craft.json");
+    let doc = Document::from_json(json).expect("components fixture loads");
+    let outer = doc.nodes[1].id;
+    let nested_node = doc.nodes[1].children[1].clone();
+    let nested = nested_node.id;
+    let nested_inst = nested_node.instance.clone().expect("nested instance");
+    let outer_inst = doc.nodes[1].instance.clone().expect("outer instance");
+    assert_ne!(nested_inst.component, outer_inst.component);
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        // Guards: outer instance and plain cache node are no-ops.
+        app.selection = vec![outer];
+        app.edit_nested_instance_master(cx);
+        assert!(!app.in_master(), "outer instance is not nested");
+        let plain_cache = app.doc.find(outer).unwrap().children[0].id;
+        app.selection = vec![plain_cache];
+        app.edit_nested_instance_master(cx);
+        assert!(!app.in_master(), "plain cache node has no master");
+
+        // Double-click nested padding selects the nested instance
+        // and advertises the Properties action.
+        let mut dbl = down(nested_node.x + 4.0, nested_node.y + 4.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        assert_eq!(app.selection, vec![nested]);
+        assert!(
+            app.status.contains("Edit master from Properties"),
+            "status: {}",
+            app.status
+        );
+
+        // The advertised action opens the nested master.
+        app.edit_nested_instance_master(cx);
+        assert!(app.in_master());
+        assert_eq!(
+            app.master_target(),
+            Some((nested_inst.component, nested_inst.variant)),
+            "nested component/variant, not the outer owner's"
+        );
+        assert!(
+            app.status
+                .contains(&app.component_name(nested_inst.component)),
+            "status: {}",
+            app.status
+        );
+
+        // Esc returns to the canvas with the nested selection.
+        app.on_key_down(&key("escape"), window, cx);
+        assert!(!app.in_master());
+        assert_eq!(app.selection, vec![nested]);
+    });
+}

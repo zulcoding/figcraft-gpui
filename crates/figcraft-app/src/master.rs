@@ -226,6 +226,31 @@ impl CraftApp {
         cx.notify();
     }
 
+    /// Properties "Edit master" for a nested instance selected
+    /// inside another instance's cache (Sol PR32 P3): enters the
+    /// NESTED component/variant's master, not the outer owner's.
+    /// Guarded to a single cache-descendant instance selection;
+    /// anything else is a status-only no-op.
+    pub(crate) fn edit_nested_instance_master(&mut self, cx: &mut Context<Self>) {
+        let target = self.single_selection().and_then(|sel| {
+            if self.doc.is_cache_descendant(sel) {
+                self.doc
+                    .find(sel)
+                    .and_then(|n| n.instance.as_ref())
+                    .map(|inst| (inst.component, inst.variant))
+            } else {
+                None
+            }
+        });
+        match target {
+            Some((component, variant)) => self.enter_master(component, variant, cx),
+            None => {
+                self.status = "Select a nested instance to edit its master".to_string();
+                cx.notify();
+            }
+        }
+    }
+
     /// Exit one master level, restoring the previous view.
     pub(crate) fn exit_master(&mut self, cx: &mut Context<Self>) {
         if self.text_edit.is_some() && !self.commit_text_edit(cx) {
