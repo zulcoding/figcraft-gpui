@@ -3144,8 +3144,8 @@ mod tests {
         assert_eq!(inst.children.len(), 1);
         assert_eq!(inst.children[0].text, "Hello");
         // Instance/cache refused as new master.
-        assert_eq!(doc.create_component_from_frame(frame), None);
         let cache_id = inst.children[0].id;
+        assert_eq!(doc.create_component_from_frame(frame), None);
         assert_eq!(doc.create_component_from_frame(cache_id), None);
 
         // Insert a second instance: Hug/Hug (auto root), resolved.
