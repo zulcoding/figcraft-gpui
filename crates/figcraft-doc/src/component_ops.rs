@@ -3259,7 +3259,7 @@ mod tests {
         Variant,
     };
 
-    fn authored(
+    pub(super) fn authored(
         id: u64,
         kind: NodeKind,
         name: &str,
@@ -3654,6 +3654,7 @@ mod tests {
 
 #[cfg(test)]
 mod master_tests {
+    use super::tests::authored;
     use super::*;
     use crate::{Axis, History, Insets, Override, OverrideValue};
 
