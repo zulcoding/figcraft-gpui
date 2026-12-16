@@ -2033,7 +2033,7 @@ fn picker_insert_rename_delete_detach_all_ui(cx: &mut TestAppContext) {
         // Confirm: both instances detach, definition gone, one undo.
         app.request_delete_component(comp, cx);
         app.delete_component_action(comp, true, cx);
-        assert!(app.doc.components.is_empty());
+        assert!(app.doc.components.is_empty(), "status: {}", app.status);
         assert!(!app.doc.is_instance(frame));
         assert!(!app.doc.is_instance(second));
         assert_eq!(app.doc.find(frame).unwrap().children[0].text, "Hello");

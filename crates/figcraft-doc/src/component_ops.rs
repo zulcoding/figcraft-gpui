@@ -2463,6 +2463,24 @@ mod master_tests {
     }
 
     #[test]
+    fn delete_component_after_insert_and_rename() {
+        let (mut doc, comp, _variant, _inst, _root, _icon, _label) = card_doc();
+        assert!(doc.insert_instance(comp, 400.0, 300.0).is_some());
+        assert_eq!(
+            doc.rename_component(comp, "Panel"),
+            RenameComponentOutcome::Renamed
+        );
+        assert_eq!(
+            doc.delete_component(comp, true),
+            DeleteComponentOutcome::Deleted {
+                detached: 2,
+                pruned: 0
+            }
+        );
+        assert!(doc.components.is_empty());
+    }
+
+    #[test]
     fn master_noop_resize_and_reparent_record_no_change() {
         // Gemini pre-push P2 regressions: zero-delta resize and
         // reparenting the last child into its own auto-layout frame
