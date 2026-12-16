@@ -772,9 +772,10 @@ impl CraftApp {
                             cx.notify();
                             return;
                         };
-                        let (outcome, created) = self
-                            .doc
-                            .master_add_child(component, variant, parent, kind, x, y, w, h);
+                        let measurer = self.paint_measurer();
+                        let (outcome, created) = self.doc.master_add_child_with(
+                            component, variant, parent, kind, x, y, w, h, &measurer,
+                        );
                         if outcome.is_changed() {
                             self.history.push_snapshot(snapshot);
                             self.relayout(cx);

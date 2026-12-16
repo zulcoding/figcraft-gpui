@@ -337,6 +337,10 @@ pub(crate) struct CraftApp {
     pub(crate) canvas_rect: Rc<Cell<(f32, f32, f32, f32)>>,
     /// Shaped-text size cache for Hug measurement (text, font bits).
     pub(crate) measure_cache: MeasureCache,
+    /// Paint text system, captured at construction so coordinate
+    /// commands without a cx (field commit) solve geometry with
+    /// the same measurer as paint (Dot PR31 P2).
+    pub(crate) text_system: WindowTextSystem,
     /// Master-edit stack (RFC 0002 §9.1): editor state, never
     /// document state. Empty = canvas mode. Nested Edit-master
     /// pushes; Exit pops back to the previous master or canvas.
@@ -395,9 +399,15 @@ impl TextMeasurer for GpuiMeasurer {
 }
 
 impl CraftApp {
-    pub(crate) fn measurer(&self, cx: &App) -> GpuiMeasurer {
+    pub(crate) fn measurer(&self, _cx: &App) -> GpuiMeasurer {
+        self.paint_measurer()
+    }
+
+    /// The paint measurer, available without a cx so field commits
+    /// and coordinate commands bake the geometry the user sees.
+    pub(crate) fn paint_measurer(&self) -> GpuiMeasurer {
         GpuiMeasurer {
-            text_system: WindowTextSystem::new(cx.text_system().clone()),
+            text_system: self.text_system.clone(),
             cache: self.measure_cache.clone(),
         }
     }
@@ -473,6 +483,7 @@ impl CraftApp {
             guides: Vec::new(),
             canvas_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
             measure_cache: Rc::new(RefCell::new(MeasureCacheInner::new())),
+            text_system: WindowTextSystem::new(cx.text_system().clone()),
             master_stack: Vec::new(),
             master_selection: Vec::new(),
             picker_open: true,
@@ -798,16 +809,17 @@ impl CraftApp {
     ) -> usize {
         if let Some((component, variant)) = self.master_target() {
             let snapshot = self.doc.clone();
-            let mut moved = 0;
-            for id in self.master_top_level_selection() {
-                if self
-                    .doc
-                    .master_reparent_node(component, variant, id, new_parent)
-                    .is_changed()
-                {
-                    moved += 1;
-                }
-            }
+            // Batch against one rect snapshot: sibling moves cannot
+            // reflow the source stack mid-operation (Dot PR31 P2).
+            let moves: Vec<(u64, Option<u64>)> = self
+                .master_top_level_selection()
+                .into_iter()
+                .map(|id| (id, new_parent))
+                .collect();
+            let measurer = self.paint_measurer();
+            let (_outcome, moved) = self
+                .doc
+                .master_reparent_nodes_with(component, variant, &moves, &measurer);
             if moved > 0 {
                 self.history.push_snapshot(snapshot);
                 self.relayout(cx);
@@ -914,7 +926,9 @@ impl CraftApp {
     pub(crate) fn reparent_selection_out(&mut self, cx: &mut Context<Self>) {
         if let Some((component, variant)) = self.master_target() {
             let snapshot = self.doc.clone();
-            let mut moved = 0;
+            // Resolve every destination first, then batch against
+            // one rect snapshot (Dot PR31 P2).
+            let mut moves: Vec<(u64, Option<u64>)> = Vec::new();
             for id in self.master_top_level_selection() {
                 let Some(parent) = self.master_parent_id(id) else {
                     continue;
@@ -922,15 +936,12 @@ impl CraftApp {
                 if Some(parent) == self.master_root_id() {
                     continue;
                 }
-                let grandparent = self.master_parent_id(parent);
-                if self
-                    .doc
-                    .master_reparent_node(component, variant, id, grandparent)
-                    .is_changed()
-                {
-                    moved += 1;
-                }
+                moves.push((id, self.master_parent_id(parent)));
             }
+            let measurer = self.paint_measurer();
+            let (_outcome, moved) = self
+                .doc
+                .master_reparent_nodes_with(component, variant, &moves, &measurer);
             if moved > 0 {
                 self.history.push_snapshot(snapshot);
                 self.relayout(cx);
@@ -966,7 +977,10 @@ impl CraftApp {
         if let Some((component, variant)) = self.master_target() {
             let snapshot = self.doc.clone();
             let ids = self.master_selection.clone();
-            let outcome = self.doc.master_align(component, variant, &ids, align);
+            let measurer = self.paint_measurer();
+            let outcome = self
+                .doc
+                .master_align_with(component, variant, &ids, align, &measurer);
             if outcome == MasterEditOutcome::Refused {
                 self.status =
                     "Align rejected: master selection contains a managed child or the root"
@@ -1006,7 +1020,10 @@ impl CraftApp {
         if let Some((component, variant)) = self.master_target() {
             let snapshot = self.doc.clone();
             let ids = self.master_selection.clone();
-            let outcome = self.doc.master_distribute(component, variant, &ids, dir);
+            let measurer = self.paint_measurer();
+            let outcome = self
+                .doc
+                .master_distribute_with(component, variant, &ids, dir, &measurer);
             if outcome == MasterEditOutcome::Refused {
                 self.status = "Distribute needs 3+ freeform master nodes".to_string();
             } else {
@@ -1051,7 +1068,8 @@ impl CraftApp {
                 .map(|n| n.layout.is_some())
                 .unwrap_or(false);
             let snapshot = self.doc.clone();
-            let outcome = self.doc.master_set_layout(
+            let measurer = self.paint_measurer();
+            let outcome = self.doc.master_set_layout_with(
                 component,
                 variant,
                 sel,
@@ -1060,6 +1078,7 @@ impl CraftApp {
                 } else {
                     Some(AutoLayout::default())
                 },
+                &measurer,
             );
             self.commit_master_outcome(
                 snapshot,
@@ -1130,9 +1149,10 @@ impl CraftApp {
             };
             edit(&mut layout);
             let snapshot = self.doc.clone();
-            let outcome = self
-                .doc
-                .master_set_layout(component, variant, sel, Some(layout));
+            let measurer = self.paint_measurer();
+            let outcome =
+                self.doc
+                    .master_set_layout_with(component, variant, sel, Some(layout), &measurer);
             self.commit_master_outcome(snapshot, outcome, label, cx);
             cx.notify();
             return;
@@ -1163,9 +1183,10 @@ impl CraftApp {
                 return;
             };
             let snapshot = self.doc.clone();
+            let measurer = self.paint_measurer();
             let outcome = self
                 .doc
-                .master_set_sizing(component, variant, sel, width_axis, mode);
+                .master_set_sizing_with(component, variant, sel, width_axis, mode, &measurer);
             self.commit_master_outcome(
                 snapshot,
                 outcome,
@@ -1429,7 +1450,7 @@ impl CraftApp {
             // origin); intent fields show authored values.
             let rect = if matches!(id, FieldId::X | FieldId::Y | FieldId::W | FieldId::H) {
                 self.doc
-                    .master_preview(component, variant)
+                    .master_preview_with(component, variant, &self.paint_measurer())
                     .and_then(|preview| {
                         fn find(node: &Node, id: u64) -> Option<Rect> {
                             if node.id == id {
@@ -1918,8 +1939,9 @@ impl CraftApp {
                     FieldId::PadBottom => layout.padding.bottom = v,
                     _ => unreachable!(),
                 }
+                let measurer = self.paint_measurer();
                 self.doc
-                    .master_set_layout(component, variant, sel, Some(layout))
+                    .master_set_layout_with(component, variant, sel, Some(layout), &measurer)
             }
             FieldId::X | FieldId::Y | FieldId::W | FieldId::H => {
                 let Some(v) = parse_field_number(&buffer) else {
@@ -1935,8 +1957,9 @@ impl CraftApp {
                     FieldId::H => RectAxis::H,
                     _ => unreachable!(),
                 };
+                let measurer = self.paint_measurer();
                 self.doc
-                    .master_set_rect_axis(component, variant, sel, axis, v)
+                    .master_set_rect_axis_with(component, variant, sel, axis, v, &measurer)
             }
             FieldId::ComponentName => unreachable!("handled above"),
         };

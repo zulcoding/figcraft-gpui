@@ -331,9 +331,14 @@ impl Document {
 
     /// Resolved preview rects by authored id (approximate measurer;
     /// internal intent-capture for sizing/layout transitions).
-    fn master_preview_rects(&self, component: u64, variant: u64) -> HashMap<u64, Rect> {
+    fn master_preview_rects_with(
+        &self,
+        component: u64,
+        variant: u64,
+        measurer: &dyn TextMeasurer,
+    ) -> HashMap<u64, Rect> {
         let mut map = HashMap::new();
-        if let Some(preview) = self.master_preview(component, variant) {
+        if let Some(preview) = self.master_preview_with(component, variant, measurer) {
             fn walk(node: &Node, map: &mut HashMap<u64, Rect>) {
                 if node.id != 0 {
                     map.insert(node.id, (node.x, node.y, node.w, node.h));
@@ -475,10 +480,25 @@ impl Document {
         axis: RectAxis,
         value: f32,
     ) -> MasterEditOutcome {
+        self.master_set_rect_axis_with(component, variant, id, axis, value, &ApproxTextMeasurer)
+    }
+
+    /// Same as `master_set_rect_axis` but solved geometry uses the caller's
+    /// text measurer (the app's paint measurer), so baked
+    /// coordinates match what the user sees (Dot PR31 P2).
+    pub fn master_set_rect_axis_with(
+        &mut self,
+        component: u64,
+        variant: u64,
+        id: u64,
+        axis: RectAxis,
+        value: f32,
+        measurer: &dyn TextMeasurer,
+    ) -> MasterEditOutcome {
         if !value.is_finite() {
             return MasterEditOutcome::Refused;
         }
-        let rects = self.master_preview_rects(component, variant);
+        let rects = self.master_preview_rects_with(component, variant, measurer);
         let Some(node) = self.master_node(component, variant, id) else {
             return MasterEditOutcome::Refused;
         };
@@ -688,7 +708,29 @@ impl Document {
         width_axis: bool,
         mode: SizeMode,
     ) -> MasterEditOutcome {
-        let rects = self.master_preview_rects(component, variant);
+        self.master_set_sizing_with(
+            component,
+            variant,
+            id,
+            width_axis,
+            mode,
+            &ApproxTextMeasurer,
+        )
+    }
+
+    /// Same as `master_set_sizing` but solved geometry uses the caller's
+    /// text measurer (the app's paint measurer), so baked
+    /// coordinates match what the user sees (Dot PR31 P2).
+    pub fn master_set_sizing_with(
+        &mut self,
+        component: u64,
+        variant: u64,
+        id: u64,
+        width_axis: bool,
+        mode: SizeMode,
+        measurer: &dyn TextMeasurer,
+    ) -> MasterEditOutcome {
+        let rects = self.master_preview_rects_with(component, variant, measurer);
         let root_id = find_component(&self.components, component)
             .and_then(|d| find_variant(d, variant))
             .map(|v| v.root.id);
@@ -741,6 +783,20 @@ impl Document {
         id: u64,
         layout: Option<AutoLayout>,
     ) -> MasterEditOutcome {
+        self.master_set_layout_with(component, variant, id, layout, &ApproxTextMeasurer)
+    }
+
+    /// Same as `master_set_layout` but solved geometry uses the caller's
+    /// text measurer (the app's paint measurer), so baked
+    /// coordinates match what the user sees (Dot PR31 P2).
+    pub fn master_set_layout_with(
+        &mut self,
+        component: u64,
+        variant: u64,
+        id: u64,
+        layout: Option<AutoLayout>,
+        measurer: &dyn TextMeasurer,
+    ) -> MasterEditOutcome {
         if let Some(l) = layout {
             let values = [
                 l.gap,
@@ -756,7 +812,7 @@ impl Document {
                 return MasterEditOutcome::Refused;
             }
         }
-        let rects = self.master_preview_rects(component, variant);
+        let rects = self.master_preview_rects_with(component, variant, measurer);
         self.master_edit(component, variant, |root, _, _| {
             let node = find_tree_mut(root, id)?;
             if node.kind != NodeKind::Frame || node.instance.is_some() {
@@ -861,13 +917,41 @@ impl Document {
         w: f32,
         h: f32,
     ) -> (MasterEditOutcome, Option<u64>) {
+        self.master_add_child_with(
+            component,
+            variant,
+            parent_id,
+            kind,
+            x,
+            y,
+            w,
+            h,
+            &ApproxTextMeasurer,
+        )
+    }
+
+    /// Same as `master_add_child` but solved geometry uses the caller's
+    /// text measurer (the app's paint measurer), so baked
+    /// coordinates match what the user sees (Dot PR31 P2).
+    pub fn master_add_child_with(
+        &mut self,
+        component: u64,
+        variant: u64,
+        parent_id: u64,
+        kind: NodeKind,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        measurer: &dyn TextMeasurer,
+    ) -> (MasterEditOutcome, Option<u64>) {
         if ![x, y, w, h].iter().all(|v| v.is_finite())
             || !(1.0..=1e6).contains(&w)
             || !(1.0..=1e6).contains(&h)
         {
             return (MasterEditOutcome::Refused, None);
         }
-        let rects = self.master_preview_rects(component, variant);
+        let rects = self.master_preview_rects_with(component, variant, measurer);
         let mut created = None;
         let outcome = self.master_edit(component, variant, |root, next_key, next_id| {
             // Default name counted over the authored tree.
@@ -1075,78 +1159,50 @@ impl Document {
         id: u64,
         new_parent: Option<u64>,
     ) -> MasterEditOutcome {
-        let rects = self.master_preview_rects(component, variant);
-        self.master_edit(component, variant, |root, _, _| {
-            if root.id == id {
-                return None;
-            }
-            let dest_id = new_parent.unwrap_or(root.id);
-            if dest_id == id {
-                return None;
-            }
-            let node_rect = rects.get(&id).copied()?;
-            let dest_rect = rects.get(&dest_id).copied()?;
-            // Destination must be a plain frame outside the subtree.
-            fn is_descendant(node: &Node, id: u64) -> bool {
-                node.instance.is_none()
-                    && node
-                        .children
-                        .iter()
-                        .any(|c| c.id == id || is_descendant(c, id))
-            }
-            let source = find_tree(root, id)?;
-            if is_descendant(source, dest_id) {
-                return None;
-            }
-            let dest = find_tree(root, dest_id)?;
-            if dest.kind != NodeKind::Frame || dest.instance.is_some() {
-                return None;
-            }
-            let dest_auto = dest.layout.is_some();
-            if parent_tree(root, id).map(|p| p.id) == Some(dest_id)
-                && (!dest_auto || dest.children.last().map(|c| c.id) == Some(id))
-            {
-                return Some(false);
-            }
-            let mut node = remove_tree(root, id)?;
-            if dest_auto {
-                node.offset = None;
-            } else {
-                let o = Point {
-                    x: node_rect.0 - dest_rect.0,
-                    y: node_rect.1 - dest_rect.1,
-                };
-                if o.x.abs() > 2e6 || o.y.abs() > 2e6 {
-                    return None;
-                }
-                node.offset = Some(o);
-                // Fill -> Fixed at resolved size, unsupported Hug
-                // -> Fixed, mirroring canvas freeform conversion.
-                let hug_supported = (node.kind == NodeKind::Frame && node.layout.is_some())
-                    || node.kind == NodeKind::Text
-                    || node.instance.is_some();
-                for (axis, size) in [
-                    (&mut node.sizing.width, node_rect.2),
-                    (&mut node.sizing.height, node_rect.3),
-                ] {
-                    match axis.mode {
-                        SizeMode::Fill => *axis = AxisSizing::fixed(),
-                        SizeMode::Hug if !hug_supported => *axis = AxisSizing::fixed(),
-                        _ => axis.basis = 0.0,
+        self.master_reparent_nodes_with(
+            component,
+            variant,
+            &[(id, new_parent)],
+            &ApproxTextMeasurer,
+        )
+        .0
+    }
+
+    /// Batch reparent (Dot PR31 P2): all source/destination rects
+    /// are captured once, solved with the caller's measurer, before
+    /// any node moves — moving siblings out of an auto stack cannot
+    /// reflow the source and shift later siblings' baked positions.
+    /// One transaction; returns (outcome, nodes actually moved).
+    /// A refused move rejects the whole batch (rollback).
+    pub fn master_reparent_nodes_with(
+        &mut self,
+        component: u64,
+        variant: u64,
+        moves: &[(u64, Option<u64>)],
+        measurer: &dyn TextMeasurer,
+    ) -> (MasterEditOutcome, usize) {
+        let rects = self.master_preview_rects_with(component, variant, measurer);
+        let moves: Vec<(u64, Option<u64>)> = moves.to_vec();
+        let mut moved = 0usize;
+        let outcome = self.master_edit(component, variant, |root, _, _| {
+            let mut any = false;
+            for &(id, new_parent) in &moves {
+                match reparent_in_tree(root, id, new_parent, &rects) {
+                    Some(true) => {
+                        any = true;
+                        moved += 1;
                     }
-                    let _ = size;
-                }
-                if node.sizing.width.mode == SizeMode::Fixed {
-                    node.w = node_rect.2.clamp(1.0, 1e6);
-                }
-                if node.sizing.height.mode == SizeMode::Fixed {
-                    node.h = node_rect.3.clamp(1.0, 1e6);
+                    Some(false) => {}
+                    None => return None,
                 }
             }
-            let dest = find_tree_mut(root, dest_id)?;
-            dest.children.push(node);
-            Some(true)
-        })
+            Some(any)
+        });
+        if outcome.is_changed() {
+            (outcome, moved)
+        } else {
+            (outcome, 0)
+        }
     }
 
     /// Align freeform master nodes (selection bbox for 2+, parent
@@ -1159,7 +1215,21 @@ impl Document {
         ids: &[u64],
         align: Align,
     ) -> MasterEditOutcome {
-        let rects = self.master_preview_rects(component, variant);
+        self.master_align_with(component, variant, ids, align, &ApproxTextMeasurer)
+    }
+
+    /// Same as `master_align` but solved geometry uses the caller's
+    /// text measurer (the app's paint measurer), so baked
+    /// coordinates match what the user sees (Dot PR31 P2).
+    pub fn master_align_with(
+        &mut self,
+        component: u64,
+        variant: u64,
+        ids: &[u64],
+        align: Align,
+        measurer: &dyn TextMeasurer,
+    ) -> MasterEditOutcome {
+        let rects = self.master_preview_rects_with(component, variant, measurer);
         let ids: Vec<u64> = ids.to_vec();
         self.master_edit(component, variant, |root, _, _| {
             let roots = master_top_level(root, &ids);
@@ -1220,7 +1290,21 @@ impl Document {
         ids: &[u64],
         dir: Distribute,
     ) -> MasterEditOutcome {
-        let rects = self.master_preview_rects(component, variant);
+        self.master_distribute_with(component, variant, ids, dir, &ApproxTextMeasurer)
+    }
+
+    /// Same as `master_distribute` but solved geometry uses the caller's
+    /// text measurer (the app's paint measurer), so baked
+    /// coordinates match what the user sees (Dot PR31 P2).
+    pub fn master_distribute_with(
+        &mut self,
+        component: u64,
+        variant: u64,
+        ids: &[u64],
+        dir: Distribute,
+        measurer: &dyn TextMeasurer,
+    ) -> MasterEditOutcome {
+        let rects = self.master_preview_rects_with(component, variant, measurer);
         let ids: Vec<u64> = ids.to_vec();
         self.master_edit(component, variant, |root, _, _| {
             let roots = master_top_level(root, &ids);
@@ -1295,6 +1379,84 @@ impl Document {
 
 /// Selected ids present in the tree, de-duplicated, with no selected
 /// ancestor (so a frame + its child move only once).
+/// One reparent against pre-captured preview rects (batch snapshot).
+fn reparent_in_tree(
+    root: &mut Node,
+    id: u64,
+    new_parent: Option<u64>,
+    rects: &HashMap<u64, Rect>,
+) -> Option<bool> {
+    if root.id == id {
+        return None;
+    }
+    let dest_id = new_parent.unwrap_or(root.id);
+    if dest_id == id {
+        return None;
+    }
+    let node_rect = rects.get(&id).copied()?;
+    let dest_rect = rects.get(&dest_id).copied()?;
+    // Destination must be a plain frame outside the subtree.
+    fn is_descendant(node: &Node, id: u64) -> bool {
+        node.instance.is_none()
+            && node
+                .children
+                .iter()
+                .any(|c| c.id == id || is_descendant(c, id))
+    }
+    let source = find_tree(root, id)?;
+    if is_descendant(source, dest_id) {
+        return None;
+    }
+    let dest = find_tree(root, dest_id)?;
+    if dest.kind != NodeKind::Frame || dest.instance.is_some() {
+        return None;
+    }
+    let dest_auto = dest.layout.is_some();
+    if parent_tree(root, id).map(|p| p.id) == Some(dest_id)
+        && (!dest_auto || dest.children.last().map(|c| c.id) == Some(id))
+    {
+        return Some(false);
+    }
+    let mut node = remove_tree(root, id)?;
+    if dest_auto {
+        node.offset = None;
+    } else {
+        let o = Point {
+            x: node_rect.0 - dest_rect.0,
+            y: node_rect.1 - dest_rect.1,
+        };
+        if o.x.abs() > 2e6 || o.y.abs() > 2e6 {
+            return None;
+        }
+        node.offset = Some(o);
+        // Fill -> Fixed at resolved size, unsupported Hug
+        // -> Fixed, mirroring canvas freeform conversion.
+        let hug_supported = (node.kind == NodeKind::Frame && node.layout.is_some())
+            || node.kind == NodeKind::Text
+            || node.instance.is_some();
+        for (axis, size) in [
+            (&mut node.sizing.width, node_rect.2),
+            (&mut node.sizing.height, node_rect.3),
+        ] {
+            match axis.mode {
+                SizeMode::Fill => *axis = AxisSizing::fixed(),
+                SizeMode::Hug if !hug_supported => *axis = AxisSizing::fixed(),
+                _ => axis.basis = 0.0,
+            }
+            let _ = size;
+        }
+        if node.sizing.width.mode == SizeMode::Fixed {
+            node.w = node_rect.2.clamp(1.0, 1e6);
+        }
+        if node.sizing.height.mode == SizeMode::Fixed {
+            node.h = node_rect.3.clamp(1.0, 1e6);
+        }
+    }
+    let dest = find_tree_mut(root, dest_id)?;
+    dest.children.push(node);
+    Some(true)
+}
+
 fn master_top_level(root: &Node, ids: &[u64]) -> Vec<u64> {
     fn is_descendant(node: &Node, id: u64) -> bool {
         node.instance.is_none()
@@ -2538,5 +2700,64 @@ mod master_tests {
             .is_changed());
         let children = &doc.components[0].variants[0].root.children;
         assert_eq!(children.last().map(|c| c.id), Some(icon));
+    }
+
+    #[test]
+    fn master_batch_reparent_snapshot_and_measurer() {
+        // Dot PR31 P2s: batch moves capture rects once (sibling
+        // removal cannot reflow later siblings), solved with the
+        // caller's measurer (paint geometry, not Approx).
+        let (mut doc, comp, variant, _inst, root, icon, label) = card_doc();
+        let layout = AutoLayout {
+            axis: Axis::Horizontal,
+            gap: 8.0,
+            padding: Insets::uniform(12.0),
+            ..Default::default()
+        };
+        assert!(doc
+            .master_set_layout(comp, variant, root, Some(layout))
+            .is_changed());
+        let (_, dest) =
+            doc.master_add_child(comp, variant, root, NodeKind::Frame, 0.0, 0.0, 200.0, 40.0);
+        let dest = dest.unwrap();
+
+        let wide = |text: &str, fs: f32| (text.chars().count() as f32 * 20.0, fs * 2.0);
+        let rect_of = |doc: &Document, id: u64| {
+            let preview = doc.master_preview_with(comp, variant, &wide).unwrap();
+            fn find(node: &Node, id: u64) -> Option<Rect> {
+                if node.id == id {
+                    return Some((node.x, node.y, node.w, node.h));
+                }
+                node.children.iter().find_map(|c| find(c, id))
+            }
+            find(&preview.root, id).unwrap()
+        };
+        let icon_before = rect_of(&doc, icon);
+        let label_before = rect_of(&doc, label);
+        // Wide measurer: label is 100 wide, dest sits after it.
+        assert_eq!(label_before.2, 100.0);
+
+        let mut history = History::new();
+        history.commit(&doc);
+        let (outcome, moved) = doc.master_reparent_nodes_with(
+            comp,
+            variant,
+            &[(icon, Some(dest)), (label, Some(dest))],
+            &wide,
+        );
+        assert!(outcome.is_changed());
+        assert_eq!(moved, 2);
+        // Exact original positions preserved for BOTH siblings
+        // (second sibling not shifted by first removal reflow).
+        assert_eq!(rect_of(&doc, icon), icon_before);
+        assert_eq!(rect_of(&doc, label), label_before);
+        // One transaction: one undo restores both siblings.
+        assert!(history.undo(&mut doc));
+        assert_eq!(rect_of(&doc, icon), icon_before);
+        assert_eq!(
+            doc.components[0].variants[0].root.children.len(),
+            3,
+            "icon+label+dest back under root"
+        );
     }
 }
