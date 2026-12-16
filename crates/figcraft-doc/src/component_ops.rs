@@ -1716,7 +1716,8 @@ impl Document {
         if instances > 0 && !detach_all {
             return DeleteComponentOutcome::NeedsChoice { instances };
         }
-        if validate_component_document(self).is_err() {
+        if let Err(e) = validate_component_document(self) {
+            eprintln!("delete_component validate-before refused: {e}");
             return DeleteComponentOutcome::Refused;
         }
         let backup = self.clone();
@@ -1759,6 +1760,7 @@ impl Document {
                 break;
             };
             if !self.detach_canvas_instance(node_id) {
+                eprintln!("delete_component canvas detach refused: {node_id}");
                 *self = backup;
                 return DeleteComponentOutcome::Refused;
             }
@@ -1771,9 +1773,11 @@ impl Document {
         } else {
             true
         };
-        if valid && self.resolve() {
+        let resolved = self.resolve();
+        if valid && resolved {
             DeleteComponentOutcome::Deleted { detached, pruned }
         } else {
+            eprintln!("delete_component final refused: valid={valid} resolved={resolved}");
             *self = backup;
             DeleteComponentOutcome::Refused
         }
