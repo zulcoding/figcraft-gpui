@@ -3874,3 +3874,124 @@ fn normalize_selection_empty_and_early_stop_work_bounded(cx: &mut TestAppContext
         );
     });
 }
+
+#[gpui::test]
+fn shift_double_click_cache_toggles_authored_canvas_and_layers(cx: &mut TestAppContext) {
+    // Sol PR32: Shift-double-click a cache text node with an
+    // unrelated rectangle selected. Click one adds the owner;
+    // click two must toggle it back off — never discard the
+    // multi-selection for inline editing (Canvas) or instance
+    // context (Layers).
+    let (mut doc, frame, _label) = component_doc();
+    let rect = doc.create(NodeKind::Rectangle, 400.0, 80.0, 60.0, 40.0);
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let label_cache = app.doc.find(frame).unwrap().children[0].id;
+        let before = app.doc.clone();
+        let depth = app.history.undo_depth();
+
+        // Canvas two-click sequence on the cache label
+        // (112..192, 92..112), away from any resize handle.
+        app.selection = vec![rect];
+        app.canvas_mouse_down(&down_shift(120.0, 100.0), window, cx);
+        app.canvas_mouse_up(&up(120.0, 100.0), window, cx);
+        assert_eq!(app.selection, vec![rect, frame], "click one adds owner");
+        assert!(app.text_edit.is_none());
+        let mut shift_dbl = down_shift(120.0, 100.0);
+        shift_dbl.click_count = 2;
+        app.canvas_mouse_down(&shift_dbl, window, cx);
+        assert_eq!(
+            app.selection,
+            vec![rect],
+            "click two toggles owner off, multi-selection kept"
+        );
+        assert!(app.text_edit.is_none(), "no inline cache editing");
+        assert!(!app.in_master(), "no master-edit entry");
+        app.canvas_mouse_up(&up(120.0, 100.0), window, cx);
+        assert_eq!(app.doc, before, "shift toggles mutate nothing");
+        assert_eq!(app.history.undo_depth(), depth);
+
+        // Layers two-click sequence on the cache row.
+        app.selection = vec![rect];
+        app.layer_row_click(label_cache, true, 1, window, cx);
+        assert_eq!(app.selection, vec![rect, frame], "click one adds owner");
+        app.layer_row_click(label_cache, true, 2, window, cx);
+        assert_eq!(
+            app.selection,
+            vec![rect],
+            "click two toggles owner off, not instance context"
+        );
+        assert_eq!(app.active_field, None, "no rename activation");
+        assert_eq!(app.doc, before);
+        assert_eq!(app.history.undo_depth(), depth);
+
+        // Positive controls: plain double-click still enters
+        // instance context in Layers and inline editing on
+        // Canvas.
+        app.layer_row_click(label_cache, false, 2, window, cx);
+        assert_eq!(app.selection, vec![label_cache], "plain dbl enters context");
+        app.selection = vec![rect];
+        let mut dbl = down(120.0, 100.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        assert!(app.text_edit.is_some(), "plain dbl edits cache text");
+        app.on_key_down(&key("escape"), window, cx);
+        assert!(app.text_edit.is_none());
+        assert_eq!(app.doc, before);
+        assert_eq!(app.history.undo_depth(), depth);
+    });
+}
+
+#[gpui::test]
+fn override_targets_last_page_reuses_retained_index_across_renders(cx: &mut TestAppContext) {
+    // Sol PR32: repeated Properties renders of the last
+    // override-target page reuse the retained authored index
+    // (same authored revision) instead of rebuilding it.
+    let mut doc = Document::new();
+    let frame = doc.create(NodeKind::Frame, 100.0, 80.0, 400.0, 400.0);
+    doc.find_mut(frame).unwrap().name = "Grid".into();
+    for i in 0..120 {
+        let x = 110.0 + (i % 10) as f32 * 30.0;
+        let y = 90.0 + (i / 10) as f32 * 30.0;
+        doc.create_child(frame, NodeKind::Rectangle, x, y, 20.0, 20.0)
+            .unwrap();
+    }
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, _window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        app.selection = vec![frame];
+        let _ = app.render_properties(cx);
+        app.step_override_page(frame, true, true, 0, cx);
+        app.step_override_page(frame, true, true, 1, cx);
+        let (page, has_more, page_idx) = app.override_targets_page(frame);
+        assert_eq!(
+            (page.len(), has_more, page_idx),
+            (20, false, 2),
+            "last page"
+        );
+        let page_ids: Vec<u64> = page.iter().map(|t| t.cache_id).collect();
+        let built = app.override_target_index.authored_work();
+        assert!(built > 0, "first last-page fetch built the index");
+
+        for render in 0..3 {
+            let _ = app.render_properties(cx);
+            let (again, has_more, page_idx) = app.override_targets_page(frame);
+            assert_eq!((again.len(), has_more, page_idx), (20, false, 2));
+            assert_eq!(
+                again.iter().map(|t| t.cache_id).collect::<Vec<_>>(),
+                page_ids,
+                "render {render}: same last page"
+            );
+            assert_eq!(
+                app.override_target_index.authored_work(),
+                built,
+                "render {render}: retained index reused, no authored rebuild"
+            );
+        }
+    });
+}

@@ -219,7 +219,9 @@ impl CraftApp {
             } else {
                 self.master_selection = vec![id];
             }
-            if click_count == 2 {
+            // Shift-double-click is two toggles (Sol PR32),
+            // never a rename discarding the multi-selection.
+            if click_count == 2 && !shift {
                 self.master_selection = vec![id];
                 self.activate_field(FieldId::Name, window, cx);
             }
@@ -232,7 +234,11 @@ impl CraftApp {
         // override editing (PR32).
         let outermost = self.doc.outermost_instance_ancestor(id);
         let select_id = outermost.unwrap_or(id);
-        if click_count == 2 && outermost.is_some() {
+        // Shift takes precedence over cache entry (Sol PR32):
+        // a Shift-double-click on a cache row toggles its
+        // authored owner twice instead of replacing the
+        // multi-selection with the cache row on click two.
+        if click_count == 2 && !shift && outermost.is_some() {
             self.selection = vec![id];
             self.status = "Inside instance — edit Properties fields to set overrides".to_string();
             cx.notify();
@@ -258,7 +264,7 @@ impl CraftApp {
         // so keystrokes never reached the field (MVP-2 live
         // test found this; field showed active but typing and
         // Backspace/Return had no effect).
-        if click_count == 2 {
+        if click_count == 2 && !shift {
             self.selection = vec![select_id];
             self.activate_field(FieldId::Name, window, cx);
         }

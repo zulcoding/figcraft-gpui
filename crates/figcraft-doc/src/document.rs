@@ -28,9 +28,22 @@ pub enum RectEdit {
     Rejected,
 }
 
+/// Process-unique authored-revision stamps (Sol PR32): every
+/// registry mutation through the document API takes a fresh
+/// stamp, so a retained authored index keyed by stamp can never
+/// alias a different registry state — not after undo-then-edit
+/// branching, and not across two loaded documents. Clones copy
+/// the stamp (same registry content, so a retained index stays
+/// valid for a history snapshot of the same state).
+fn fresh_authored_revision() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// The document: a tree of nodes. Top-level nodes are in `nodes`;
 /// frames hold their own `children`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Document {
     pub nodes: Vec<Node>,
     /// Monotonic id counter; always greater than every id in the tree.
@@ -46,6 +59,28 @@ pub struct Document {
     /// to pre-PR29 output.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<ComponentDef>,
+    /// Editor-local stamp of the component registry's authored
+    /// state (Sol PR32): retained authored indexes (override
+    /// targets) are keyed by it and reused across renders while
+    /// it is unchanged. Canvas/cache/override edits do not move
+    /// it; registry mutations through the document API
+    /// (master edit, create/delete/rename component) take a
+    /// fresh stamp, as does loading. Never serialized, and
+    /// excluded from equality: it identifies a state, it is not
+    /// document content. Direct writes to `components` bypass
+    /// the API and must call
+    /// [`Document::invalidate_authored_revision`] afterwards.
+    #[serde(skip)]
+    authored_revision: u64,
+}
+
+impl PartialEq for Document {
+    fn eq(&self, other: &Self) -> bool {
+        self.nodes == other.nodes
+            && self.next_id == other.next_id
+            && self.schema_version == other.schema_version
+            && self.components == other.components
+    }
 }
 impl Default for Document {
     fn default() -> Self {
@@ -142,7 +177,24 @@ impl Document {
             next_id: 1,
             schema_version: 1,
             components: Vec::new(),
+            authored_revision: fresh_authored_revision(),
         }
+    }
+
+    /// Stamp of the current authored registry state (Sol PR32);
+    /// see the field documentation. Retained authored indexes
+    /// are valid exactly while this value is unchanged.
+    pub fn authored_revision(&self) -> u64 {
+        self.authored_revision
+    }
+
+    /// Take a fresh authored-revision stamp (Sol PR32): called
+    /// by every registry mutation through the document API, and
+    /// required after direct writes to `components` that bypass
+    /// it, so retained authored indexes rebuild instead of
+    /// serving the previous registry state.
+    pub fn invalidate_authored_revision(&mut self) {
+        self.authored_revision = fresh_authored_revision();
     }
 
     /// Largest id anywhere in the document (canvas incl. cache,
@@ -943,6 +995,9 @@ impl Document {
         }
         let mut doc: Self = serde_json::from_str(s).map_err(|e| e.to_string())?;
         crate::validate::validate_and_migrate(&mut doc)?;
+        // A loaded registry is a new authored state (Sol PR32):
+        // never alias a retained index from another document.
+        doc.invalidate_authored_revision();
         let max = doc.flatten().iter().map(|n| n.id).max().unwrap_or(0);
         doc.next_id = doc.next_id.max(max.saturating_add(1));
         Ok(doc)

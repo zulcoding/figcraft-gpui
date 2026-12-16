@@ -371,6 +371,16 @@ pub(crate) struct CraftApp {
     pub(crate) override_targets_page_idx: usize,
     /// Stored-override page index for `override_page_key`.
     pub(crate) override_list_page_idx: usize,
+    /// Retained authored index for override-target pages
+    /// (Sol PR32): reused across Properties renders of the
+    /// same authored revision, so a repeated deep/last page
+    /// does not rebuild a near-full master index per render.
+    /// Dropped when the pagination context changes (selection
+    /// / component / variant / master-edit) in
+    /// `sync_override_pagination`; a changed authored revision
+    /// (master edit, undo/redo, load) resets it inside the
+    /// doc fetch.
+    pub(crate) override_target_index: OverrideTargetIndex,
     /// Properties Swap chooser (Sol PR32): closed by default so
     /// rendering an instance builds ONE toggle control, never a
     /// button + cloned name per other component family. Open,
@@ -522,6 +532,7 @@ impl CraftApp {
             override_page_key: None,
             override_targets_page_idx: 0,
             override_list_page_idx: 0,
+            override_target_index: OverrideTargetIndex::new(),
             swap_picker_open: false,
             swap_page_idx: 0,
         }

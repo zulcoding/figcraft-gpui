@@ -229,6 +229,7 @@ impl Document {
             *self = backup;
             return RenameComponentOutcome::Refused;
         }
+        self.invalidate_authored_revision();
         RenameComponentOutcome::Renamed
     }
 }
@@ -394,6 +395,7 @@ impl Document {
             Some(true) => {
                 let pruned = self.revalidate_overrides();
                 if validate_component_document(self).is_ok() && self.resolve() {
+                    self.invalidate_authored_revision();
                     MasterEditOutcome::Changed { pruned }
                 } else {
                     *self = backup;
@@ -1957,6 +1959,7 @@ impl Document {
             true
         };
         if valid && self.resolve() {
+            self.invalidate_authored_revision();
             DeleteComponentOutcome::Deleted { detached, pruned }
         } else {
             *self = backup;
@@ -2061,6 +2064,212 @@ pub struct OverrideTargetMaster {
     pub font_size: f32,
     /// Authored master layout; `Some` iff Layout-overridable.
     pub layout: Option<AutoLayout>,
+}
+
+/// What target enumeration needs to know about one authored
+/// node, by template key (Sol PR32): whether it is the variant
+/// root (never an override endpoint) and, for an authored
+/// nested instance, its `(component, variant)` lineage. Plain
+/// non-root nodes are the eligible endpoints.
+#[derive(Clone, Copy)]
+struct AuthoredRef {
+    root: bool,
+    lineage: Option<(u64, u64)>,
+}
+
+/// Incremental authored lookup for one `(family, variant)`
+/// (Sol PR32): an owned preorder cursor plus the keys memoized
+/// so far, retained across renders in an
+/// [`OverrideTargetIndex`] instead of rebuilt per fetch. The
+/// cursor is a stack of `(path to parent, next child index)`
+/// frames — child-index paths into the authored tree, never
+/// borrowed nodes — advancing ONE child at a time, so reaching
+/// the first child of a 60,000-child flat master costs O(1)
+/// scheduling and a repeated last-page fetch schedules/visits
+/// nothing new. Instance boundaries are leaves, exactly like
+/// `authored_by_key`; first preorder match per key wins.
+struct FamilyLookup {
+    /// Registry positions of this family/variant, resolved once
+    /// at creation and revalidated by id on every lookup (the
+    /// authored revision already guarantees they cannot move
+    /// under a retained index; the check keeps direct registry
+    /// writes from aliasing another family).
+    def_idx: usize,
+    var_idx: usize,
+    by_key: HashMap<u64, AuthoredRef>,
+    stack: Vec<(Vec<usize>, usize)>,
+    started: bool,
+}
+
+impl FamilyLookup {
+    /// Schedule and return the next preorder authored node as
+    /// `(key, authored ref, path, descend)`, touching at most
+    /// one new child. `descend` is true for a plain node with
+    /// children; the caller pushes its frame only after
+    /// consuming it, so no child is scheduled past the node a
+    /// lookup asked for.
+    fn advance(
+        &mut self,
+        root: &Node,
+        work: &mut usize,
+    ) -> Option<(u64, AuthoredRef, Vec<usize>, bool)> {
+        fn authored_ref(node: &Node, root: bool) -> AuthoredRef {
+            AuthoredRef {
+                root,
+                lineage: node
+                    .instance
+                    .as_ref()
+                    .map(|inst| (inst.component, inst.variant)),
+            }
+        }
+        if !self.started {
+            self.started = true;
+            *work += 1; // scheduling the root
+            return Some((
+                root.key,
+                authored_ref(root, true),
+                Vec::new(),
+                root.instance.is_none() && !root.children.is_empty(),
+            ));
+        }
+        loop {
+            let (path, next) = self.stack.last_mut()?;
+            let mut parent = root;
+            for &idx in path.iter() {
+                parent = parent.children.get(idx)?;
+            }
+            if *next < parent.children.len() {
+                let idx = *next;
+                *next += 1;
+                *work += 1; // scheduling this child
+                let child = &parent.children[idx];
+                let mut child_path = path.clone();
+                child_path.push(idx);
+                return Some((
+                    child.key,
+                    authored_ref(child, false),
+                    child_path,
+                    child.instance.is_none() && !child.children.is_empty(),
+                ));
+            }
+            self.stack.pop();
+        }
+    }
+}
+
+/// Retained authored index for override-target enumeration
+/// (Sol PR32): one incremental [`FamilyLookup`] per
+/// `(family, variant)` the enumeration actually reaches,
+/// keyed by the document's authored revision. The Properties
+/// panel keeps one across renders, so paging to the last page
+/// of a near-cap instance advances each family's cursor once
+/// and repeated renders of that page reuse the memoized keys
+/// instead of re-traversing ~60,000 authored nodes to display
+/// 50 rows. Any registry mutation through the document API
+/// takes a fresh revision stamp and the next fetch rebuilds;
+/// canvas, cache, and override edits leave the revision (and
+/// the index) untouched. Semantics match `resolve_override`
+/// exactly: first preorder match per key, roots/instance
+/// nodes are never endpoints, boundary lineage comes from the
+/// authored nested ref, stale cache is skipped, and paths
+/// past `MAX_REF_DEPTH` never resolve.
+pub struct OverrideTargetIndex {
+    revision: u64,
+    families: HashMap<(u64, u64), Option<FamilyLookup>>,
+    /// Cumulative authored schedule+visit work spent building
+    /// this index since the last reset, so callers/tests can
+    /// prove a repeated fetch reused it (delta zero) instead
+    /// of rebuilding.
+    work: usize,
+}
+
+impl Default for OverrideTargetIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OverrideTargetIndex {
+    pub fn new() -> Self {
+        Self {
+            revision: 0,
+            families: HashMap::new(),
+            work: 0,
+        }
+    }
+
+    /// Drop every retained family lookup; the next fetch
+    /// rebuilds from the current authored revision.
+    pub fn clear(&mut self) {
+        self.revision = 0;
+        self.families.clear();
+        self.work = 0;
+    }
+
+    /// Cumulative authored traversal work spent building this
+    /// index since creation/`clear` (Sol PR32): unchanged
+    /// across a repeated fetch at the same authored revision.
+    pub fn authored_work(&self) -> usize {
+        self.work
+    }
+
+    /// Authored ref for `key` in `(family, variant)`, advancing
+    /// that family's retained cursor only until the key is
+    /// found (a key that never resolves exhausts the scan once,
+    /// after which every later lookup is memoized). `work`
+    /// counts authored nodes scheduled plus visited by THIS
+    /// call, so a fully memoized lookup adds zero.
+    fn lookup(
+        &mut self,
+        components: &[ComponentDef],
+        family: u64,
+        variant: u64,
+        key: u64,
+        work: &mut usize,
+    ) -> Option<AuthoredRef> {
+        if !self.families.contains_key(&(family, variant)) {
+            let lookup = components
+                .iter()
+                .position(|def| def.id == family)
+                .and_then(|def_idx| {
+                    components[def_idx]
+                        .variants
+                        .iter()
+                        .position(|v| v.id == variant)
+                        .map(|var_idx| FamilyLookup {
+                            def_idx,
+                            var_idx,
+                            by_key: HashMap::new(),
+                            stack: Vec::new(),
+                            started: false,
+                        })
+                });
+            self.families.insert((family, variant), lookup);
+        }
+        let lookup = self.families.get_mut(&(family, variant))?.as_mut()?;
+        let root = components
+            .get(lookup.def_idx)
+            .filter(|def| def.id == family)?
+            .variants
+            .get(lookup.var_idx)
+            .filter(|v| v.id == variant)
+            .map(|v| &v.root)?;
+        loop {
+            if let Some(found) = lookup.by_key.get(&key) {
+                return Some(*found);
+            }
+            let (node_key, authored, path, descend) = lookup.advance(root, work)?;
+            *work += 1; // visiting
+            // First preorder match wins.
+            lookup.by_key.entry(node_key).or_insert(authored);
+            if descend {
+                lookup.stack.push((path, 0));
+            }
+            if node_key == key {
+                return Some(authored);
+            }
+        }
+    }
 }
 
 impl Document {
@@ -2277,6 +2486,28 @@ impl Document {
         (out, total)
     }
 
+    /// [`Document::override_targets_range_with_total`] through
+    /// a retained [`OverrideTargetIndex`] (Sol PR32): the
+    /// panel keeps the index across renders of the same
+    /// authored revision, so a repeated fetch of a deep page
+    /// reuses the memoized authored keys instead of rebuilding
+    /// a near-full master index to display one page. A changed
+    /// revision (master edit, create/delete/rename component,
+    /// undo/redo to another registry state, load) resets the
+    /// index before the fetch.
+    pub fn override_targets_range_with_total_indexed(
+        &self,
+        index: &mut OverrideTargetIndex,
+        instance_id: u64,
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<OverrideTarget>, Option<usize>) {
+        let (out, seen) =
+            self.override_targets_range_counted_indexed(index, instance_id, offset, limit, &mut 0);
+        let total = (out.len() < limit).then_some(seen);
+        (out, total)
+    }
+
     /// [`Document::override_targets_range`] plus the authored
     /// traversal work the lookup did — nodes scheduled (one
     /// child at a time) plus nodes visited — so tests can
@@ -2286,6 +2517,7 @@ impl Document {
     /// that queues every sibling up front. The second return
     /// is the targets counted past or returned (`seen`): the
     /// exact total iff the window came back short of `limit`.
+    /// One-shot form: a fresh index is built and discarded.
     fn override_targets_range_counted(
         &self,
         instance_id: u64,
@@ -2293,6 +2525,32 @@ impl Document {
         limit: usize,
         authored_work: &mut usize,
     ) -> (Vec<OverrideTarget>, usize) {
+        self.override_targets_range_counted_indexed(
+            &mut OverrideTargetIndex::new(),
+            instance_id,
+            offset,
+            limit,
+            authored_work,
+        )
+    }
+
+    /// [`Document::override_targets_range_counted`] through a
+    /// retained index: authored work is only the cursor
+    /// advance this fetch actually needed, so repeating the
+    /// same page at the same authored revision costs zero
+    /// authored schedule+visit work however deep the page is.
+    fn override_targets_range_counted_indexed(
+        &self,
+        index: &mut OverrideTargetIndex,
+        instance_id: u64,
+        offset: usize,
+        limit: usize,
+        authored_work: &mut usize,
+    ) -> (Vec<OverrideTarget>, usize) {
+        if index.revision != self.authored_revision() {
+            index.clear();
+            index.revision = self.authored_revision();
+        }
         let mut out = Vec::new();
         let Some(node) = self.find(instance_id) else {
             return (out, 0);
@@ -2304,118 +2562,9 @@ impl Document {
             return (out, 0);
         }
         let (owner_component, owner_variant) = (inst.component, inst.variant);
-        // Bounded master-key lookup (Sol PR32): each variant
-        // family the cache actually reaches gets ONE incremental
-        // authored scan, shared by every endpoint/boundary in
-        // it — never a fresh authored-tree scan
-        // (resolve_override) per cache endpoint, and never a
-        // full key index rebuilt per render. The scan advances
-        // in preorder only until the requested key is found,
-        // memoizing every node it passes, so the first page of
-        // a near-cap flat master schedules/visits ~page-size
-        // authored nodes, not the whole master; a key that never
-        // resolves (stale cache) necessarily exhausts the scan
-        // once, after which every later lookup is memoized.
-        // Semantics match resolve_override exactly: first
-        // preorder match per key (authored_by_key order),
-        // roots/instance nodes are never endpoints, boundary
-        // lineage comes from the authored nested ref, stale
-        // cache is skipped, and paths past MAX_REF_DEPTH never
-        // resolve.
-        struct MasterLookup<'a> {
-            root_key: u64,
-            by_key: HashMap<u64, &'a Node>,
-            // DFS cursor over the authored tree in preorder
-            // (instance boundaries are leaves, exactly like
-            // authored_by_key), advancing ONE child at a time
-            // (Sol PR32): a frame is a borrowed child slice plus
-            // the next index to schedule in it, so reaching the
-            // first child of a 60,000-child flat master costs
-            // O(1) scheduling, never a 60,000-entry pending vec.
-            // `next` is the one scheduled-but-unvisited node;
-            // `successor_of` is the last visited node whose
-            // preorder successor has not been computed yet (set
-            // when a lookup returns its match, so resuming never
-            // schedules past the node the caller asked for).
-            stack: Vec<(&'a [Node], usize)>,
-            next: Option<&'a Node>,
-            successor_of: Option<&'a Node>,
-            // Traversal work: every node scheduled PLUS every
-            // node visited, so the count includes scheduling
-            // children, not just popping them.
-            work: usize,
-        }
-        impl<'a> MasterLookup<'a> {
-            /// Schedule and return the next preorder node, if
-            /// any, touching at most one new child reference.
-            fn advance(&mut self) -> Option<&'a Node> {
-                if let Some(node) = self.next.take() {
-                    return Some(node);
-                }
-                if let Some(node) = self.successor_of.take() {
-                    if node.instance.is_none() && !node.children.is_empty() {
-                        self.stack.push((&node.children, 1));
-                        self.work += 1; // scheduling child 0
-                        return node.children.first();
-                    }
-                }
-                loop {
-                    let frame = self.stack.last_mut()?;
-                    if frame.1 < frame.0.len() {
-                        let children: &'a [Node] = frame.0;
-                        let child = &children[frame.1];
-                        frame.1 += 1;
-                        self.work += 1; // scheduling this child
-                        return Some(child);
-                    }
-                    self.stack.pop();
-                }
-            }
-
-            fn lookup(&mut self, key: u64) -> Option<&'a Node> {
-                loop {
-                    if let Some(node) = self.by_key.get(&key).copied() {
-                        return Some(node);
-                    }
-                    let node = self.advance()?;
-                    self.work += 1; // visiting
-                                    // First preorder match wins.
-                    self.by_key.entry(node.key).or_insert(node);
-                    self.successor_of = Some(node);
-                    if node.key == key {
-                        return Some(node);
-                    }
-                }
-            }
-        }
-        type LookupCache<'a> = HashMap<(u64, u64), Option<MasterLookup<'a>>>;
-        fn master_lookup<'a, 'c>(
-            components: &'a [ComponentDef],
-            cache: &'c mut LookupCache<'a>,
-            family: u64,
-            variant: u64,
-        ) -> Option<&'c mut MasterLookup<'a>> {
-            if !cache.contains_key(&(family, variant)) {
-                let lookup = find_component(components, family)
-                    .and_then(|def| find_variant(def, variant))
-                    .map(|variant| MasterLookup {
-                        root_key: variant.root.key,
-                        by_key: HashMap::new(),
-                        stack: Vec::new(),
-                        next: Some(&variant.root),
-                        successor_of: None,
-                        work: 1, // scheduling the root
-                    });
-                cache.insert((family, variant), lookup);
-            }
-            cache
-                .get_mut(&(family, variant))
-                .and_then(|lookup| lookup.as_mut())
-        }
         #[allow(clippy::too_many_arguments)]
-        fn walk<'a>(
-            components: &'a [ComponentDef],
-            cache: &mut LookupCache<'a>,
+        fn walk(
+            lookup: &mut dyn FnMut(u64, u64, u64) -> Option<AuthoredRef>,
             nodes: &[Node],
             family: u64,
             variant: u64,
@@ -2442,10 +2591,8 @@ impl Document {
                         // another component family is stale — every
                         // path below it would fail resolve_override
                         // on segment lineage, so skip the subtree.
-                        let authored_ref = master_lookup(components, cache, family, variant)
-                            .and_then(|lookup| lookup.lookup(node.key))
-                            .and_then(|authored| authored.instance.as_ref())
-                            .map(|inst| (inst.component, inst.variant));
+                        let authored_ref =
+                            lookup(family, variant, node.key).and_then(|r| r.lineage);
                         let Some((next_family, next_variant)) = authored_ref else {
                             continue;
                         };
@@ -2458,8 +2605,7 @@ impl Document {
                             component: family,
                         });
                         walk(
-                            components,
-                            cache,
+                            lookup,
                             &node.children,
                             next_family,
                             next_variant,
@@ -2480,20 +2626,12 @@ impl Document {
                         // refuse — plain descendants keep their
                         // own single-segment paths, so still walk.
                         // Existence only (Sol PR32): the authored
-                        // node is borrowed to check it resolves;
-                        // its text/values are never cloned into
-                        // the projection, so enumerating N nested
-                        // instances of one component costs no
-                        // per-target copy of the master text.
-                        let resolves = master_lookup(components, cache, family, variant)
-                            .and_then(|lookup| {
-                                if node.key == lookup.root_key {
-                                    None
-                                } else {
-                                    lookup.lookup(node.key)
-                                }
-                            })
-                            .is_some_and(|authored| authored.instance.is_none());
+                        // ref carries no text/values, so
+                        // enumerating N nested instances of one
+                        // component costs no per-target copy of
+                        // the master text.
+                        let resolves = lookup(family, variant, node.key)
+                            .is_some_and(|r| !r.root && r.lineage.is_none());
                         if resolves {
                             // Count past targets before the
                             // window without cloning their
@@ -2515,8 +2653,7 @@ impl Document {
                             *seen += 1;
                         }
                         walk(
-                            components,
-                            cache,
+                            lookup,
                             &node.children,
                             family,
                             variant,
@@ -2530,25 +2667,27 @@ impl Document {
                 }
             }
         }
-        let mut cache = LookupCache::new();
+        let components = &self.components;
+        let mut work = 0usize;
         let mut seen = 0usize;
-        walk(
-            &self.components,
-            &mut cache,
-            &node.children,
-            owner_component,
-            owner_variant,
-            &[],
-            &mut out,
-            offset,
-            &mut seen,
-            limit,
-        );
-        *authored_work = cache
-            .values()
-            .filter_map(|lookup| lookup.as_ref())
-            .map(|lookup| lookup.work)
-            .sum();
+        {
+            let mut lookup = |family: u64, variant: u64, key: u64| {
+                index.lookup(components, family, variant, key, &mut work)
+            };
+            walk(
+                &mut lookup,
+                &node.children,
+                owner_component,
+                owner_variant,
+                &[],
+                &mut out,
+                offset,
+                &mut seen,
+                limit,
+            );
+        }
+        index.work += work;
+        *authored_work = work;
         (out, seen)
     }
 
@@ -2755,8 +2894,28 @@ impl Document {
         value: OverrideValue,
         measurer: &dyn TextMeasurer,
     ) -> SetOverrideOutcome {
+        self.set_override_with_snapshot(instance_id, path, value, measurer)
+            .0
+    }
+
+    /// [`Document::set_override_with`] returning the ONE
+    /// transaction snapshot (Sol PR32): the pre-edit document
+    /// clone that rollback would restore, handed to the caller
+    /// on `Set` so it becomes the history entry instead of the
+    /// caller cloning the expanded document a second time
+    /// before the aggregate caps are even checked. `Unchanged`
+    /// and `Refused` return `None` — no snapshot is retained,
+    /// and a refused edit has already consumed its snapshot as
+    /// the rollback, so retries pay for one copy, never two.
+    pub fn set_override_with_snapshot(
+        &mut self,
+        instance_id: u64,
+        path: &[OverrideSegment],
+        value: OverrideValue,
+        measurer: &dyn TextMeasurer,
+    ) -> (SetOverrideOutcome, Option<Document>) {
         if self.is_cache_descendant(instance_id) {
-            return SetOverrideOutcome::Refused;
+            return (SetOverrideOutcome::Refused, None);
         }
         // Borrowed scalars + unchanged probe only: cloning the
         // InstanceRef would copy every stored override.
@@ -2773,20 +2932,20 @@ impl Document {
                 )
             })
         else {
-            return SetOverrideOutcome::Refused;
+            return (SetOverrideOutcome::Refused, None);
         };
         if override_value_domain(&value).is_err() {
-            return SetOverrideOutcome::Refused;
+            return (SetOverrideOutcome::Refused, None);
         }
         let Some((target, _, _)) = resolve_override(&self.components, component, variant, path)
         else {
-            return SetOverrideOutcome::Refused;
+            return (SetOverrideOutcome::Refused, None);
         };
         if !override_eligible(target, &value) {
-            return SetOverrideOutcome::Refused;
+            return (SetOverrideOutcome::Refused, None);
         }
         if unchanged {
-            return SetOverrideOutcome::Unchanged;
+            return (SetOverrideOutcome::Unchanged, None);
         }
         let backup = self.clone();
         if let Some(node) = self.find_mut(instance_id) {
@@ -2806,10 +2965,10 @@ impl Document {
             }
         }
         if validate_component_document(self).is_ok() && self.resolve_with(measurer) {
-            SetOverrideOutcome::Set
+            (SetOverrideOutcome::Set, Some(backup))
         } else {
             *self = backup;
-            SetOverrideOutcome::Refused
+            (SetOverrideOutcome::Refused, None)
         }
     }
 
@@ -2840,8 +2999,25 @@ impl Document {
         kind: OverrideKind,
         measurer: &dyn TextMeasurer,
     ) -> bool {
+        self.reset_override_with_snapshot(instance_id, path, kind, measurer)
+            .0
+    }
+
+    /// [`Document::reset_override_with`] returning the ONE
+    /// transaction snapshot on success (Sol PR32), for the
+    /// caller's history entry — see
+    /// [`Document::set_override_with_snapshot`]. `None` when
+    /// nothing was reset (the snapshot, if taken, was the
+    /// rollback).
+    pub fn reset_override_with_snapshot(
+        &mut self,
+        instance_id: u64,
+        path: &[OverrideSegment],
+        kind: OverrideKind,
+        measurer: &dyn TextMeasurer,
+    ) -> (bool, Option<Document>) {
         if self.is_cache_descendant(instance_id) {
-            return false;
+            return (false, None);
         }
         let present = self
             .find(instance_id)
@@ -2853,7 +3029,7 @@ impl Document {
             })
             .unwrap_or(false);
         if !present {
-            return false;
+            return (false, None);
         }
         let backup = self.clone();
         if let Some(node) = self.find_mut(instance_id) {
@@ -2866,10 +3042,10 @@ impl Document {
         // refuse at allocator exhaustion if cache ids churn; roll
         // back rather than leave stale cache (§6.3).
         if validate_component_document(self).is_ok() && self.resolve_with(measurer) {
-            true
+            (true, Some(backup))
         } else {
             *self = backup;
-            false
+            (false, None)
         }
     }
 
@@ -2890,8 +3066,23 @@ impl Document {
         instance_id: u64,
         measurer: &dyn TextMeasurer,
     ) -> usize {
+        self.reset_all_overrides_with_snapshot(instance_id, measurer)
+            .0
+    }
+
+    /// [`Document::reset_all_overrides_with`] returning the
+    /// ONE transaction snapshot when overrides were dropped
+    /// (Sol PR32), for the caller's history entry — see
+    /// [`Document::set_override_with_snapshot`]. Zero dropped
+    /// returns `None` and, when there was nothing to drop,
+    /// never clones at all.
+    pub fn reset_all_overrides_with_snapshot(
+        &mut self,
+        instance_id: u64,
+        measurer: &dyn TextMeasurer,
+    ) -> (usize, Option<Document>) {
         if self.is_cache_descendant(instance_id) {
-            return 0;
+            return (0, None);
         }
         let count = self
             .find(instance_id)
@@ -2899,7 +3090,7 @@ impl Document {
             .map(|inst| inst.overrides.len())
             .unwrap_or(0);
         if count == 0 {
-            return 0;
+            return (0, None);
         }
         let backup = self.clone();
         if let Some(node) = self.find_mut(instance_id) {
@@ -2908,10 +3099,10 @@ impl Document {
             }
         }
         if validate_component_document(self).is_ok() && self.resolve_with(measurer) {
-            count
+            (count, Some(backup))
         } else {
             *self = backup;
-            0
+            (0, None)
         }
     }
 
@@ -4571,6 +4762,60 @@ mod master_tests {
             "second page did {work} authored schedule+visit work, \
              must stay offset+page bounded"
         );
+
+        // Repeated LAST page through a retained index (Sol
+        // PR32): the first deep fetch necessarily advances the
+        // authored cursor across the master once, but repeated
+        // renders of the same page at the same authored
+        // revision reuse the memoized keys — zero new authored
+        // schedule+visit work to display the final 50 rows,
+        // instead of rebuilding a ~60,000-key index per render.
+        let mut index = OverrideTargetIndex::new();
+        let mut work = 0;
+        let (page, seen) =
+            doc.override_targets_range_counted_indexed(&mut index, 1, 59_950, 51, &mut work);
+        assert_eq!(seen, 60_000, "last page exhausts the targets");
+        assert_eq!(page.len(), 50, "final page rows");
+        assert_eq!(page[0].path, vec![seg(300, 59_952)]);
+        assert_eq!(page[49].path, vec![seg(300, 60_001)]);
+        assert!(
+            work > 100_000,
+            "first last-page fetch advances the cursor once: {work}"
+        );
+        let built = index.authored_work();
+        assert_eq!(built, work);
+        for render in 0..3 {
+            let mut work = 0;
+            let (again, seen) =
+                doc.override_targets_range_counted_indexed(&mut index, 1, 59_950, 51, &mut work);
+            assert_eq!(seen, 60_000);
+            assert_eq!(again, page, "render {render}: same last page");
+            assert_eq!(
+                work, 0,
+                "render {render}: repeated last page reuses the \
+                 retained index, no authored re-traversal"
+            );
+            assert_eq!(index.authored_work(), built, "no rebuild work");
+        }
+        // Earlier pages reuse the same retained cursor too.
+        let mut work = 0;
+        let (first, _) =
+            doc.override_targets_range_counted_indexed(&mut index, 1, 0, 51, &mut work);
+        assert_eq!(first.len(), 51);
+        assert_eq!(work, 0, "first page after last page is memoized");
+
+        // A registry mutation takes a fresh authored revision
+        // and the retained index rebuilds instead of serving
+        // the previous state.
+        assert_eq!(
+            doc.rename_component(300, "Bih"),
+            RenameComponentOutcome::Renamed
+        );
+        let mut work = 0;
+        let (page, seen) =
+            doc.override_targets_range_counted_indexed(&mut index, 1, 59_950, 51, &mut work);
+        assert_eq!((page.len(), seen), (50, 60_000));
+        assert!(work > 100_000, "revision change rebuilds the index: {work}");
     }
 
     #[test]
@@ -4722,6 +4967,86 @@ mod master_tests {
         assert_eq!(label_cache(&doc, 1).w, 240.0);
         assert_eq!(doc.reset_all_overrides_with(1, &wide), 1);
         assert_eq!(label_cache(&doc, 1).w, 120.0);
+    }
+
+    #[test]
+    fn override_commit_returns_one_transaction_snapshot() {
+        // Sol PR32: the rollback clone is the history snapshot.
+        // Set/reset/reset-all hand back the exact pre-edit
+        // document; Unchanged/Refused/no-op return None, so the
+        // app never clones the expanded document a second time
+        // before the aggregate caps refuse an edit.
+        let mut doc = override_doc();
+        let label_path = vec![seg(100, 3)];
+
+        let before = doc.clone();
+        let (outcome, snapshot) = doc.set_override_with_snapshot(
+            1,
+            &label_path,
+            OverrideValue::Text("Save".into()),
+            &ApproxTextMeasurer,
+        );
+        assert_eq!(outcome, SetOverrideOutcome::Set);
+        assert_eq!(snapshot.as_ref(), Some(&before), "pre-edit snapshot");
+        assert_eq!(label_cache(&doc, 1).text, "Save");
+
+        // Unchanged: no snapshot retained.
+        let (outcome, snapshot) = doc.set_override_with_snapshot(
+            1,
+            &label_path,
+            OverrideValue::Text("Save".into()),
+            &ApproxTextMeasurer,
+        );
+        assert_eq!(outcome, SetOverrideOutcome::Unchanged);
+        assert!(snapshot.is_none());
+
+        // Refused (unknown path): snapshot consumed as rollback,
+        // document exactly as before, nothing handed back.
+        let before = doc.clone();
+        let (outcome, snapshot) = doc.set_override_with_snapshot(
+            1,
+            &[seg(100, 999)],
+            OverrideValue::Text("Nope".into()),
+            &ApproxTextMeasurer,
+        );
+        assert_eq!(outcome, SetOverrideOutcome::Refused);
+        assert!(snapshot.is_none());
+        assert_eq!(doc, before);
+
+        // Reset: snapshot is the with-override state.
+        let before = doc.clone();
+        let (reset, snapshot) = doc.reset_override_with_snapshot(
+            1,
+            &label_path,
+            OverrideKind::Text,
+            &ApproxTextMeasurer,
+        );
+        assert!(reset);
+        assert_eq!(snapshot.as_ref(), Some(&before));
+        assert_eq!(label_cache(&doc, 1).text, "Button");
+
+        // Reset of a missing override and reset-all with none:
+        // no snapshot, no clone.
+        let (reset, snapshot) = doc.reset_override_with_snapshot(
+            1,
+            &label_path,
+            OverrideKind::Text,
+            &ApproxTextMeasurer,
+        );
+        assert!(!reset && snapshot.is_none());
+        let (dropped, snapshot) = doc.reset_all_overrides_with_snapshot(1, &ApproxTextMeasurer);
+        assert_eq!(dropped, 0);
+        assert!(snapshot.is_none());
+
+        // Reset-all with overrides: one snapshot for the batch.
+        assert_eq!(
+            doc.set_override(1, &label_path, OverrideValue::Text("Save".into())),
+            SetOverrideOutcome::Set
+        );
+        let before = doc.clone();
+        let (dropped, snapshot) = doc.reset_all_overrides_with_snapshot(1, &ApproxTextMeasurer);
+        assert_eq!(dropped, 1);
+        assert_eq!(snapshot.as_ref(), Some(&before));
     }
 
     #[test]

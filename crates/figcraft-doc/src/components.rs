@@ -1672,6 +1672,7 @@ impl Document {
             *self = backup;
             return None;
         }
+        self.invalidate_authored_revision();
         Some(component_id)
     }
 

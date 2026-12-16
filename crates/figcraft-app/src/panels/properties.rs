@@ -493,6 +493,12 @@ impl CraftApp {
             self.override_page_key = key;
             self.override_targets_page_idx = 0;
             self.override_list_page_idx = 0;
+            // The retained authored index belongs to the same
+            // page context (Sol PR32): leaving the instance
+            // (or entering master-edit) frees it instead of
+            // retaining a near-cap master index indefinitely;
+            // renders within the context reuse it.
+            self.override_target_index.clear();
             // The Swap chooser belongs to the same page context
             // (Sol PR32): a selection/component change closes
             // it and resets its page, so it never resurrects
@@ -542,17 +548,30 @@ impl CraftApp {
     /// every target then), and only that stranded case
     /// refetches the last valid window. Prev/Next step from
     /// the effective page the pager was rendered with.
-    pub(crate) fn override_targets_page(&self, owner: u64) -> (Vec<OverrideTarget>, bool, usize) {
+    ///
+    /// Fetches go through the retained authored index (Sol
+    /// PR32): repeated renders of the same page at the same
+    /// authored revision reuse the memoized master keys, so
+    /// even the last page of a near-cap instance costs no new
+    /// authored traversal per render.
+    pub(crate) fn override_targets_page(
+        &mut self,
+        owner: u64,
+    ) -> (Vec<OverrideTarget>, bool, usize) {
         let page = self.override_page_idx(owner, true);
         let offset = page.saturating_mul(OVERRIDE_PAGE_SIZE);
-        let (mut fetched, total) =
-            self.doc
-                .override_targets_range_with_total(owner, offset, OVERRIDE_PAGE_SIZE + 1);
+        let (mut fetched, total) = self.doc.override_targets_range_with_total_indexed(
+            &mut self.override_target_index,
+            owner,
+            offset,
+            OVERRIDE_PAGE_SIZE + 1,
+        );
         if fetched.is_empty() && page > 0 {
             if let Some(total) = total {
                 let effective = total.saturating_sub(1) / OVERRIDE_PAGE_SIZE;
                 if effective < page {
-                    let (mut clamped, _) = self.doc.override_targets_range_with_total(
+                    let (mut clamped, _) = self.doc.override_targets_range_with_total_indexed(
+                        &mut self.override_target_index,
                         owner,
                         effective * OVERRIDE_PAGE_SIZE,
                         OVERRIDE_PAGE_SIZE + 1,
@@ -679,7 +698,7 @@ impl CraftApp {
     /// shown stored-override names are resolved in ONE batched
     /// doc lookup — never one authored-tree scan per row.
     pub(crate) fn append_override_sections(
-        &self,
+        &mut self,
         panel: Div,
         owner: u64,
         cx: &mut Context<Self>,

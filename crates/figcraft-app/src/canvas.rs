@@ -111,7 +111,13 @@ impl CraftApp {
                 // handle tolerance must not steal its resize, and
                 // a plain node's own double-click still resizes.
                 let raw_hit = self.doc.hit_test(wx, wy);
-                let cache_double_click = ev.click_count >= 2
+                // Shift takes precedence over every double-click
+                // entry (Sol PR32): a Shift-double-click is two
+                // authored toggles, never cache entry / inline
+                // editing / master-edit / plain-text editing
+                // discarding the multi-selection on click two.
+                let cache_double_click = !ev.modifiers.shift
+                    && ev.click_count >= 2
                     && self.selection.len() == 1
                     && raw_hit.is_some_and(|hit| {
                         self.doc.outermost_instance_ancestor(hit) == Some(self.selection[0])
@@ -155,7 +161,7 @@ impl CraftApp {
                     // Double-click on the instance frame itself (its
                     // border/padding, §13) enters master-edit.
                     let owner = self.doc.outermost_instance_ancestor(raw_hit);
-                    if ev.click_count >= 2 {
+                    if ev.click_count >= 2 && !ev.modifiers.shift {
                         if owner.is_some() {
                             // Borrowed kind/instance only (Sol
                             // PR32): cloning the hit node would
@@ -218,6 +224,7 @@ impl CraftApp {
                         owner.unwrap_or(raw_hit)
                     };
                     if ev.click_count >= 2
+                        && !ev.modifiers.shift
                         && hit == raw_hit
                         && owner.is_none()
                         && self.doc.find(hit).map(|n| n.kind) == Some(NodeKind::Text)
@@ -409,7 +416,10 @@ impl CraftApp {
                 }
                 let hit = self.master_hit(&preview.root, wx, wy);
                 if let Some(hit) = hit {
-                    if ev.click_count >= 2 {
+                    // Shift-double-click is two toggles (Sol
+                    // PR32), never nested-master entry or text
+                    // field activation discarding the selection.
+                    if ev.click_count >= 2 && !ev.modifiers.shift {
                         // Borrowed kind/instance scalars only:
                         // master_node() would deep-clone the
                         // authored subtree (and instance.clone()

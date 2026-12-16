@@ -569,20 +569,30 @@ impl CraftApp {
         value: OverrideValue,
         label: &str,
     ) -> bool {
-        let snapshot = self.doc.clone();
+        // One transaction snapshot (Sol PR32): the doc op's
+        // rollback clone becomes the history entry on commit,
+        // so a cap-refused edit never pays for two full copies
+        // of the expanded document.
         let measurer = self.paint_measurer();
-        match self.doc.set_override_with(owner, path, value, &measurer) {
-            SetOverrideOutcome::Set => {
+        match self
+            .doc
+            .set_override_with_snapshot(owner, path, value, &measurer)
+        {
+            (SetOverrideOutcome::Set, Some(snapshot)) => {
                 self.history.push_snapshot(snapshot);
                 self.prune_selection();
                 self.status = format!("Override set: {label}");
                 true
             }
-            SetOverrideOutcome::Unchanged => {
+            (SetOverrideOutcome::Unchanged, _) => {
                 self.status = "Unchanged".to_string();
                 true
             }
-            SetOverrideOutcome::Refused => {
+            // `Set` without its snapshot cannot happen (the doc
+            // transaction always returns it); treat it as a
+            // refusal rather than record no history for a
+            // committed edit.
+            (SetOverrideOutcome::Set, None) | (SetOverrideOutcome::Refused, _) => {
                 self.status = "Override refused: not overridable here, or component caps exceeded"
                     .to_string();
                 false
@@ -659,9 +669,11 @@ impl CraftApp {
             self.status = "No such override to reset".to_string();
             return;
         }
-        let snapshot = self.doc.clone();
         let measurer = self.paint_measurer();
-        if self.doc.reset_override_with(owner, path, kind, &measurer) {
+        let (reset, snapshot) = self
+            .doc
+            .reset_override_with_snapshot(owner, path, kind, &measurer);
+        if let (true, Some(snapshot)) = (reset, snapshot) {
             self.history.push_snapshot(snapshot);
             self.prune_selection();
             // Neutral wording (Sol PR32): removing the owner's
@@ -711,11 +723,12 @@ impl CraftApp {
             .and_then(|n| n.instance.as_ref())
             .map(|inst| inst.overrides.len())
             .unwrap_or(0);
-        let snapshot = self.doc.clone();
         let measurer = self.paint_measurer();
-        let dropped = self.doc.reset_all_overrides_with(owner, &measurer);
+        let (dropped, snapshot) = self.doc.reset_all_overrides_with_snapshot(owner, &measurer);
         if dropped > 0 {
-            self.history.push_snapshot(snapshot);
+            if let Some(snapshot) = snapshot {
+                self.history.push_snapshot(snapshot);
+            }
             self.prune_selection();
             // As above: nested authored overrides may remain.
             self.status = format!("Reset {dropped} override(s) from this instance");
