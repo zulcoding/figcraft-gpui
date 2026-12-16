@@ -440,6 +440,7 @@ impl<'a> Accountant<'a> {
         // expand within caps as a single instance, used or not.
         if summary.nodes > MAX_EXPANDED_NODES
             || summary.bytes > MAX_EXPANDED_BYTES
+            || summary.serialized > MAX_SERIALIZED_BYTES
             || summary.depth > MAX_COMPOSED_DEPTH
         {
             return Err(format!(
@@ -557,12 +558,20 @@ impl<'a> Accountant<'a> {
             if let OverrideValue::Text(new_text) = &ov.value {
                 let replaced = self.effective_text(owner, &ov.path);
                 let (new_raw, old_raw) = (new_text.len() as i128, replaced.len() as i128);
-                out.bytes = (out.bytes as i128 + (new_raw - old_raw))
-                    .clamp(0, (MAX_EXPANDED_BYTES + 1) as i128) as u64;
-                let delta = escaped_len(new_text) as i128 - escaped_len(replaced) as i128;
-                out.serialized = (out.serialized as i128 + delta)
-                    .clamp(0, (MAX_SERIALIZED_BYTES + 1) as i128)
-                    as u64;
+                // Never decrement a saturated (over-cap) total: the
+                // true value is unknown above the cap, so a text
+                // delta must not admit it back under the cap.
+                if out.bytes <= MAX_EXPANDED_BYTES {
+                    out.bytes = (out.bytes as i128 + (new_raw - old_raw))
+                        .clamp(0, (MAX_EXPANDED_BYTES + 1) as i128)
+                        as u64;
+                }
+                if out.serialized <= MAX_SERIALIZED_BYTES {
+                    let delta = escaped_len(new_text) as i128 - escaped_len(replaced) as i128;
+                    out.serialized = (out.serialized as i128 + delta)
+                        .clamp(0, (MAX_SERIALIZED_BYTES + 1) as i128)
+                        as u64;
+                }
             }
         }
         out
@@ -1002,6 +1011,7 @@ impl<'a> Validator<'a> {
                 return Err(format!("composed depth exceeds {MAX_COMPOSED_DEPTH}"));
             }
             self.register_id(node.id, "canvas node")?;
+            self.authored_nodes = sat_add(self.authored_nodes, 1, MAX_AUTHORED_NODES);
             self.add_authored(
                 NODE_OVERHEAD
                     .saturating_add(node.name.len() as u64)
@@ -2318,6 +2328,75 @@ mod tests {
             .collect();
         let err = doc.to_json().unwrap_err();
         assert!(err.contains("serialized"), "{err}");
+        assert!(!doc.resolve());
+    }
+
+    #[test]
+    fn canvas_nodes_count_toward_authored_cap() {
+        // 60k master + 60k canvas authored nodes > 100k cap, while
+        // expanded (canvas only) stays under its own cap.
+        let mut doc = button_doc();
+        let root = &mut doc.components[0].variants[0].root;
+        root.children = (0..60_000u64)
+            .map(|i| node(1_000 + i, NodeKind::Rectangle, "c", 1.0, 1.0, i + 2))
+            .collect();
+        doc.components[0].next_key = 60_002;
+        doc.nodes = (0..60_000u64)
+            .map(|i| {
+                Node::new(
+                    100_000 + i,
+                    NodeKind::Rectangle,
+                    "r".into(),
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                )
+            })
+            .collect();
+        doc.next_id = 200_000;
+        let err = validate_component_document(&doc).unwrap_err();
+        assert!(err.contains("authored node count"), "{err}");
+    }
+
+    #[test]
+    fn saturated_serialized_not_admitted_by_text_override() {
+        // Variant with 100 x 1MiB control-char texts: serialized
+        // ~600MiB saturated; an override shrinking one text must
+        // not bring the saturated total back under the cap.
+        let mut doc = branching_doc(0, "\u{1}".repeat(1024 * 1024));
+        let (component, variant) = {
+            let inst = doc.nodes[0].instance.as_ref().unwrap();
+            (inst.component, inst.variant)
+        };
+        // Grow the master to 100 such text children (keys 2..=101).
+        let def = doc
+            .components
+            .iter_mut()
+            .find(|d| d.id == component)
+            .unwrap();
+        let root = &mut def.variants[0].root;
+        let template = root.children[0].clone();
+        root.children = (0..100u64)
+            .map(|i| {
+                let mut n = template.clone();
+                n.id = 5_000 + i;
+                n.key = i + 2;
+                n
+            })
+            .collect();
+        def.next_key = 102;
+        doc.nodes = vec![instance_node(
+            1,
+            "inst",
+            0.0,
+            0.0,
+            component,
+            variant,
+            vec![text_override(vec![(component, 2)], "x")],
+        )];
+        doc.next_id = 10_000;
+        assert!(validate_component_document(&doc).is_err());
         assert!(!doc.resolve());
     }
 
