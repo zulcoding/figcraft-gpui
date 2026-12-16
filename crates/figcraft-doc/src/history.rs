@@ -178,7 +178,7 @@ pub fn estimated_bytes(doc: &Document) -> usize {
     fn overrides_bytes(overrides: &[crate::Override], total: &mut usize) {
         *total = total.saturating_add(
             overrides
-                .capacity()
+                .len()
                 .saturating_mul(std::mem::size_of::<crate::Override>()),
         );
         for ov in overrides {

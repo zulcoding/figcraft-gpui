@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::{AutoLayout, Color, InstanceRef, LayoutSizing, Point};
 
 /// What kind of node this is.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub enum NodeKind {
     Frame,
     Rectangle,
