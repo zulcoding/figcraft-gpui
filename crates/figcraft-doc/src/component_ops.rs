@@ -933,6 +933,7 @@ impl Document {
     /// Same as `master_add_child` but solved geometry uses the caller's
     /// text measurer (the app's paint measurer), so baked
     /// coordinates match what the user sees (Dot PR31 P2).
+    #[allow(clippy::too_many_arguments)] // placement + kind + measurer
     pub fn master_add_child_with(
         &mut self,
         component: u64,
