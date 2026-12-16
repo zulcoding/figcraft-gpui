@@ -3702,12 +3702,11 @@ fn numeric_reformat_unchanged_does_not_pin_layout_override(cx: &mut TestAppConte
         .create_child(inner, NodeKind::Text, 124.0, 104.0, 80.0, 20.0)
         .unwrap();
     doc.set_text(label, "Hello");
-    let mut layout = AutoLayout::default();
-    layout.gap = 8.0;
-    layout.padding.left = 4.0;
-    layout.padding.right = 4.0;
-    layout.padding.top = 4.0;
-    layout.padding.bottom = 4.0;
+    let layout = AutoLayout {
+        gap: 8.0,
+        padding: Insets::uniform(4.0),
+        ..Default::default()
+    };
     assert!(doc.set_auto_layout(inner, layout));
     assert!(doc.resolve());
     let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));

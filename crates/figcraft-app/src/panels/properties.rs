@@ -653,6 +653,7 @@ impl CraftApp {
     /// label states the rendered window. Rendered whenever
     /// either direction can move from the effective
     /// (clamped) page it was built with.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn override_pager(
         &self,
         id_prefix: &str,

@@ -5175,8 +5175,10 @@ mod master_tests {
     #[test]
     fn override_survives_save_load() {
         let mut doc = override_doc();
-        let mut layout = AutoLayout::default();
-        layout.gap = 20.0;
+        let layout = AutoLayout {
+            gap: 20.0,
+            ..Default::default()
+        };
         for (path, value) in [
             (vec![seg(100, 3)], OverrideValue::Text("Persisted".into())),
             (vec![seg(100, 3)], OverrideValue::FontSize(22.0)),
