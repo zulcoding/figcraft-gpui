@@ -3278,7 +3278,13 @@ mod tests {
         n
     }
 
-    fn def(id: u64, name: &str, variant: u64, root: Node, next_key: u64) -> ComponentDef {
+    pub(super) fn def(
+        id: u64,
+        name: &str,
+        variant: u64,
+        root: Node,
+        next_key: u64,
+    ) -> ComponentDef {
         ComponentDef {
             id,
             name: name.into(),
@@ -3293,7 +3299,7 @@ mod tests {
         }
     }
 
-    fn nested_instance(
+    pub(super) fn nested_instance(
         id: u64,
         name: &str,
         key: u64,
@@ -3426,7 +3432,7 @@ mod tests {
         doc
     }
 
-    fn cache_texts(doc: &Document, instance: u64) -> Vec<String> {
+    pub(super) fn cache_texts(doc: &Document, instance: u64) -> Vec<String> {
         fn walk(node: &Node, out: &mut Vec<String>) {
             if node.kind == NodeKind::Text {
                 out.push(node.text.clone());
@@ -3654,9 +3660,9 @@ mod tests {
 
 #[cfg(test)]
 mod master_tests {
-    use super::tests::authored;
+    use super::tests::{authored, cache_texts, def, nested_instance};
     use super::*;
-    use crate::{Axis, History, Insets, Override, OverrideValue};
+    use crate::{Axis, History, Insets, InstanceRef, Override, OverrideValue};
 
     /// Freeform Card master (root > icon rect + label text) with one
     /// canvas instance. Returns (doc, component, variant, instance,
