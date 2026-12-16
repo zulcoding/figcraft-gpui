@@ -11,7 +11,11 @@ impl CraftApp {
         let mut rows = Vec::new();
         for node in nodes {
             let id = node.id;
-            let selected = self.selection.contains(&id);
+            let selected = if self.in_master() {
+                self.master_selection.contains(&id)
+            } else {
+                self.selection.contains(&id)
+            };
             let kind_bg = match node.kind {
                 NodeKind::Frame => rgb(0x52525b),
                 NodeKind::Rectangle => rgb(0x3b82f6),
@@ -58,14 +62,47 @@ impl CraftApp {
                     // Commit/revert any Properties edit before the
                     // selection (its target) changes underneath it.
                     this.flush_active_field();
-                    if ev.modifiers().shift {
-                        if this.selection.contains(&id) {
-                            this.selection.retain(|&i| i != id);
+                    if this.in_master() {
+                        if ev.modifiers().shift {
+                            if this.master_selection.contains(&id) {
+                                this.master_selection.retain(|&i| i != id);
+                            } else {
+                                this.master_selection.push(id);
+                            }
                         } else {
-                            this.selection.push(id);
+                            this.master_selection = vec![id];
+                        }
+                        if ev.click_count() == 2 {
+                            this.master_selection = vec![id];
+                            this.activate_field(FieldId::Name, window, cx);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    // §9: cache rows are read-only expansion; clicking
+                    // one selects its instance, double-clicking enters
+                    // master-edit.
+                    let outermost = this.doc.outermost_instance_ancestor(id);
+                    let select_id = outermost.unwrap_or(id);
+                    if ev.click_count() == 2 {
+                        if let Some(instance_id) = outermost {
+                            if let Some(inst) =
+                                this.doc.find(instance_id).and_then(|n| n.instance.clone())
+                            {
+                                this.selection = vec![instance_id];
+                                this.enter_master(inst.component, inst.variant, cx);
+                                return;
+                            }
+                        }
+                    }
+                    if ev.modifiers().shift {
+                        if this.selection.contains(&select_id) {
+                            this.selection.retain(|&i| i != select_id);
+                        } else {
+                            this.selection.push(select_id);
                         }
                     } else {
-                        this.selection = vec![id];
+                        this.selection = vec![select_id];
                     }
                     // Double-click rename: activate the Name field on the
                     // completed click, not on mouse-down. Activating on
@@ -74,7 +111,7 @@ impl CraftApp {
                     // test found this; field showed active but typing and
                     // Backspace/Return had no effect).
                     if ev.click_count() == 2 {
-                        this.selection = vec![id];
+                        this.selection = vec![select_id];
                         this.activate_field(FieldId::Name, window, cx);
                     }
                     cx.notify();
@@ -165,7 +202,28 @@ impl CraftApp {
             )
     }
     pub(crate) fn render_layers(&self, cx: &mut Context<Self>) -> Div {
-        let rows = self.layer_rows(&self.doc.nodes.clone(), 0, cx);
+        let (rows, title, count) = if let Some((component, variant)) = self.master_target() {
+            let root = self
+                .doc
+                .components
+                .iter()
+                .find(|c| c.id == component)
+                .and_then(|d| d.variants.iter().find(|v| v.id == variant))
+                .map(|v| vec![v.root.clone()])
+                .unwrap_or_default();
+            let count = self.master_authored_nodes().len();
+            (
+                self.layer_rows(&root, 0, cx),
+                "Master layers".to_string(),
+                count,
+            )
+        } else {
+            (
+                self.layer_rows(&self.doc.nodes.clone(), 0, cx),
+                "Layers".to_string(),
+                self.doc.node_count(),
+            )
+        };
         div()
             .w(px(224.0))
             .flex_shrink_0()
@@ -184,8 +242,8 @@ impl CraftApp {
                     .py_2()
                     .text_sm()
                     .text_color(rgb(TEXT))
-                    .child("Layers".to_string())
-                    .child(format!("{}", self.doc.node_count())),
+                    .child(title)
+                    .child(format!("{count}")),
             )
             .child(self.render_layer_controls(cx))
             .child(
@@ -197,5 +255,6 @@ impl CraftApp {
                     .overflow_y_scroll()
                     .children(rows),
             )
+            .children(self.render_components_picker(cx))
     }
 }

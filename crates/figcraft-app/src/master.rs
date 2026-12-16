@@ -1,0 +1,461 @@
+//! Master-edit mode + component picker actions (RFC 0002 §9/§13,
+//! PR31). Editor state only: the document always holds the full
+//! canvas + registry, every committed master edit mutates the
+//! definition through figcraft-doc's transactional ops and records
+//! exactly one undo step, and instances re-expand via resolve.
+
+#[allow(unused_imports)]
+use crate::*;
+
+/// One level of the master-edit stack, with the view state to
+/// restore on exit (canvas selection/pan/zoom, or the parent
+/// master's selection when nested).
+pub(crate) struct MasterFrame {
+    pub(crate) component: u64,
+    pub(crate) variant: u64,
+    pub(crate) return_pan: (f32, f32),
+    pub(crate) return_zoom: f32,
+    pub(crate) return_canvas_selection: Vec<u64>,
+    pub(crate) return_master_selection: Vec<u64>,
+}
+
+impl CraftApp {
+    pub(crate) fn in_master(&self) -> bool {
+        !self.master_stack.is_empty()
+    }
+
+    /// Current master target `(component, variant)`, if editing.
+    pub(crate) fn master_target(&self) -> Option<(u64, u64)> {
+        self.master_stack.last().map(|f| (f.component, f.variant))
+    }
+
+    pub(crate) fn component_name(&self, component: u64) -> String {
+        self.doc
+            .components
+            .iter()
+            .find(|c| c.id == component)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "?".to_string())
+    }
+
+    /// Variant label for the banner: prop combination, or "Default"
+    /// for the single-variant/no-axes case.
+    pub(crate) fn variant_label(&self, component: u64, variant: u64) -> String {
+        let Some(def) = self.doc.components.iter().find(|c| c.id == component) else {
+            return "?".to_string();
+        };
+        let Some(v) = def.variants.iter().find(|v| v.id == variant) else {
+            return "?".to_string();
+        };
+        if v.props.is_empty() {
+            "Default".to_string()
+        } else {
+            v.props
+                .iter()
+                .map(|(axis, value)| format!("{axis}: {value}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    }
+
+    /// Authored nodes of the edited variant, preorder (instance
+    /// boundaries are leaves).
+    pub(crate) fn master_authored_nodes(&self) -> Vec<Node> {
+        let Some((component, variant)) = self.master_target() else {
+            return Vec::new();
+        };
+        let Some(root) = self
+            .doc
+            .components
+            .iter()
+            .find(|c| c.id == component)
+            .and_then(|d| d.variants.iter().find(|v| v.id == variant))
+            .map(|v| v.root.clone())
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        fn walk(node: &Node, out: &mut Vec<Node>) {
+            out.push(node.clone());
+            if node.instance.is_none() {
+                for child in &node.children {
+                    walk(child, out);
+                }
+            }
+        }
+        walk(&root, &mut out);
+        out
+    }
+
+    pub(crate) fn master_root_id(&self) -> Option<u64> {
+        let (component, variant) = self.master_target()?;
+        self.doc
+            .components
+            .iter()
+            .find(|c| c.id == component)
+            .and_then(|d| d.variants.iter().find(|v| v.id == variant))
+            .map(|v| v.root.id)
+    }
+
+    pub(crate) fn master_single_selection(&self) -> Option<u64> {
+        if self.master_selection.len() == 1 {
+            let id = self.master_selection[0];
+            let (component, variant) = self.master_target()?;
+            if self.doc.master_node(component, variant, id).is_some() {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Master selection with no selected ancestor (move/duplicate/
+    /// nudge/reparent act once per subtree).
+    pub(crate) fn master_top_level_selection(&self) -> Vec<u64> {
+        self.master_selection
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let mut cur = id;
+                while let Some(parent) = self.master_parent_id(cur) {
+                    if self.master_selection.contains(&parent) {
+                        return false;
+                    }
+                    cur = parent;
+                }
+                true
+            })
+            .collect()
+    }
+
+    pub(crate) fn master_parent_id(&self, id: u64) -> Option<u64> {
+        let (component, variant) = self.master_target()?;
+        let root = self
+            .doc
+            .components
+            .iter()
+            .find(|c| c.id == component)
+            .and_then(|d| d.variants.iter().find(|v| v.id == variant))
+            .map(|v| &v.root)?;
+        fn walk(node: &Node, id: u64) -> Option<u64> {
+            if node.instance.is_some() {
+                return None;
+            }
+            for child in &node.children {
+                if child.id == id {
+                    return Some(node.id);
+                }
+                if let Some(found) = walk(child, id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        walk(root, id)
+    }
+
+    /// Solved preview of the edited master for paint/hit-testing.
+    pub(crate) fn master_preview(&self, cx: &App) -> Option<figcraft_doc::MasterPreview> {
+        let (component, variant) = self.master_target()?;
+        let measurer = self.measurer(cx);
+        self.doc.master_preview_with(component, variant, &measurer)
+    }
+
+    /// Enter master-edit for a component/variant (picker Edit,
+    /// Properties Edit master, double-click instance, nested
+    /// instance inside a master). Pushes onto the stack so Exit
+    /// returns to the previous master or the canvas.
+    pub(crate) fn enter_master(&mut self, component: u64, variant: u64, cx: &mut Context<Self>) {
+        if self.text_edit.is_some() && !self.commit_text_edit(cx) {
+            cx.notify();
+            return;
+        }
+        self.flush_active_field();
+        let Some(root_id) = self
+            .doc
+            .components
+            .iter()
+            .find(|c| c.id == component)
+            .and_then(|d| d.variants.iter().find(|v| v.id == variant))
+            .map(|v| v.root.id)
+        else {
+            self.status = "Component no longer exists".to_string();
+            cx.notify();
+            return;
+        };
+        if self.master_target() == Some((component, variant)) {
+            self.status = "Already editing this master".to_string();
+            cx.notify();
+            return;
+        }
+        self.master_stack.push(MasterFrame {
+            component,
+            variant,
+            return_pan: self.pan,
+            return_zoom: self.zoom,
+            return_canvas_selection: self.selection.clone(),
+            return_master_selection: self.master_selection.clone(),
+        });
+        self.master_selection = vec![root_id];
+        self.tool = Tool::Select;
+        self.drag = Drag::None;
+        self.guides.clear();
+        self.pan = (80.0, 80.0);
+        self.zoom = 1.0;
+        self.status = format!(
+            "Editing master {} / {} — instances update on each edit, Esc exits",
+            self.component_name(component),
+            self.variant_label(component, variant)
+        );
+        cx.notify();
+    }
+
+    /// Exit one master level, restoring the previous view.
+    pub(crate) fn exit_master(&mut self, cx: &mut Context<Self>) {
+        if self.text_edit.is_some() && !self.commit_text_edit(cx) {
+            cx.notify();
+            return;
+        }
+        self.flush_active_field();
+        let Some(frame) = self.master_stack.pop() else {
+            return;
+        };
+        self.drag = Drag::None;
+        self.guides.clear();
+        self.pan = frame.return_pan;
+        self.zoom = frame.return_zoom;
+        if self.master_stack.is_empty() {
+            self.selection = frame.return_canvas_selection;
+            self.prune_selection();
+            self.master_selection.clear();
+            self.status = "Back to canvas — instances updated from master".to_string();
+        } else {
+            self.master_selection = frame.return_master_selection;
+            self.prune_master_selection();
+            let (component, variant) = self.master_target().unwrap();
+            self.status = format!(
+                "Back to master {} / {}",
+                self.component_name(component),
+                self.variant_label(component, variant)
+            );
+        }
+        // Instances already re-expanded on every committed edit;
+        // resolve once more so the canvas paint is current.
+        self.relayout(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn prune_master_selection(&mut self) {
+        let Some((component, variant)) = self.master_target() else {
+            self.master_selection.clear();
+            return;
+        };
+        self.master_selection
+            .retain(|id| self.doc.master_node(component, variant, *id).is_some());
+    }
+
+    /// Editor reconciliation (§9.1): after undo/redo/load/delete, a
+    /// master target that no longer exists exits master mode with a
+    /// status message instead of holding a stale target; pending
+    /// picker choices for vanished components are dropped.
+    pub(crate) fn reconcile_editor_state(&mut self) {
+        if let Some(component) = self.pending_delete_component {
+            if !self.doc.components.iter().any(|c| c.id == component) {
+                self.pending_delete_component = None;
+            }
+        }
+        if self.active_field == Some(FieldId::ComponentName) {
+            let target = self.fields[FieldId::ComponentName.idx()].target;
+            if target
+                .map(|id| !self.doc.components.iter().any(|c| c.id == id))
+                .unwrap_or(true)
+            {
+                let field = &mut self.fields[FieldId::ComponentName.idx()];
+                field.active = false;
+                field.target = None;
+                self.active_field = None;
+            }
+        }
+        // Drop stack levels whose definition/variant vanished; if
+        // any level is gone the whole stack is stale (a nested
+        // return path no longer exists), so exit to the canvas.
+        let stale = self.master_stack.iter().any(|frame| {
+            !self.doc.components.iter().any(|c| {
+                c.id == frame.component && c.variants.iter().any(|v| v.id == frame.variant)
+            })
+        });
+        if stale {
+            if let Some(first) = self.master_stack.first() {
+                self.pan = first.return_pan;
+                self.zoom = first.return_zoom;
+                self.selection = first.return_canvas_selection.clone();
+            }
+            self.master_stack.clear();
+            self.master_selection.clear();
+            self.drag = Drag::None;
+            self.prune_selection();
+            self.status =
+                "Master edit exited: component was removed (undo/redo/delete)".to_string();
+        } else {
+            self.prune_master_selection();
+        }
+    }
+
+    /// Record a committed master/picker operation: one history
+    /// entry from the pre-op snapshot, prune note in the status.
+    pub(crate) fn commit_master_outcome(
+        &mut self,
+        snapshot: Document,
+        outcome: MasterEditOutcome,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match outcome {
+            MasterEditOutcome::Changed { pruned } => {
+                self.history.push_snapshot(snapshot);
+                self.relayout(cx);
+                self.prune_master_selection();
+                self.status = if pruned > 0 {
+                    format!("{label} — {pruned} override(s) pruned")
+                } else {
+                    label.to_string()
+                };
+                true
+            }
+            MasterEditOutcome::Unchanged => {
+                self.status = "Unchanged".to_string();
+                false
+            }
+            MasterEditOutcome::Refused => {
+                self.status = format!("{label} refused: component caps or invalid target");
+                false
+            }
+        }
+    }
+
+    /// Picker Insert: instance of the chosen component at the
+    /// viewport center, one undo step.
+    pub(crate) fn insert_instance_of(&mut self, component: u64, cx: &mut Context<Self>) {
+        if self.in_master() {
+            self.status = "Exit master edit to insert instances on the canvas".to_string();
+            cx.notify();
+            return;
+        }
+        let (_, _, cw, ch) = self.canvas_rect.get();
+        let x = (cw / 2.0 - self.pan.0) / self.zoom;
+        let y = (ch / 2.0 - self.pan.1) / self.zoom;
+        let snapshot = self.doc.clone();
+        match self.doc.insert_instance(component, x, y) {
+            Some(id) if self.relayout(cx) => {
+                self.history.push_snapshot(snapshot);
+                self.selection = vec![id];
+                self.status = format!("Instance of {} inserted", self.component_name(component));
+            }
+            Some(_) => {
+                self.doc = snapshot;
+                self.status = "Insert instance refused: resolve failed".to_string();
+            }
+            None => {
+                self.status = "Insert instance refused: component caps or allocator".to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Picker Delete: with instances, arm the detach-all-or-cancel
+    /// choice (D5); without, delete immediately. One undo step.
+    pub(crate) fn request_delete_component(&mut self, component: u64, cx: &mut Context<Self>) {
+        if self.in_master() {
+            self.status = "Exit master edit to delete components".to_string();
+            cx.notify();
+            return;
+        }
+        let instances = self.doc.component_instance_count(component);
+        if instances > 0 {
+            self.pending_delete_component = Some(component);
+            self.status = format!(
+                "{} has {instances} instance(s): detach all or cancel",
+                self.component_name(component)
+            );
+            cx.notify();
+            return;
+        }
+        self.delete_component_action(component, false, cx);
+    }
+
+    pub(crate) fn delete_component_action(
+        &mut self,
+        component: u64,
+        detach_all: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.component_name(component);
+        let snapshot = self.doc.clone();
+        match self.doc.delete_component(component, detach_all) {
+            DeleteComponentOutcome::Deleted { detached, pruned } => {
+                self.history.push_snapshot(snapshot);
+                self.pending_delete_component = None;
+                self.prune_selection();
+                self.relayout(cx);
+                self.reconcile_editor_state();
+                self.status = format!(
+                    "Component '{name}' deleted ({detached} instance(s) detached{})",
+                    if pruned > 0 {
+                        format!(", {pruned} override(s) pruned")
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+            DeleteComponentOutcome::NeedsChoice { instances } => {
+                self.pending_delete_component = Some(component);
+                self.status = format!("'{name}' has {instances} instance(s): detach all or cancel");
+            }
+            DeleteComponentOutcome::NotFound => {
+                self.pending_delete_component = None;
+                self.status = "Component no longer exists".to_string();
+            }
+            DeleteComponentOutcome::Refused => {
+                self.status =
+                    "Delete refused: component caps or id allocator exhausted".to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_delete_component(&mut self, cx: &mut Context<Self>) {
+        self.pending_delete_component = None;
+        self.status = "Delete cancelled".to_string();
+        cx.notify();
+    }
+
+    /// Activate the component-rename field (picker row or banner).
+    pub(crate) fn activate_component_rename(
+        &mut self,
+        component: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.text_edit.is_some() && !self.commit_text_edit(cx) {
+            cx.notify();
+            return;
+        }
+        self.flush_active_field();
+        let Some(def) = self.doc.components.iter().find(|c| c.id == component) else {
+            self.status = "Component no longer exists".to_string();
+            cx.notify();
+            return;
+        };
+        let value = def.name.clone();
+        let focus = self.fields[FieldId::ComponentName.idx()].focus.clone();
+        let field = &mut self.fields[FieldId::ComponentName.idx()];
+        field.input.reset(value.clone(), true);
+        field.original = value;
+        field.target = Some(component);
+        field.active = true;
+        field.error = false;
+        self.active_field = Some(FieldId::ComponentName);
+        self.status = "Rename component — Enter commit, Esc cancel".to_string();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+}

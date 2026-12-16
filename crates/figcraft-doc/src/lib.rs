@@ -6,6 +6,7 @@
 
 mod align;
 mod color;
+mod component_ops;
 mod components;
 mod document;
 mod edit;
@@ -20,6 +21,9 @@ mod validate;
 
 pub use align::{selection_bbox, snap_move, Align, Distribute, SnapGuide};
 pub use color::Color;
+pub use component_ops::{
+    DeleteComponentOutcome, MasterEditOutcome, MasterPreview, RenameComponentOutcome,
+};
 pub use components::{
     ComponentDef, InstanceRef, Override, OverrideSegment, OverrideValue, Variant, VariantAxis,
 };

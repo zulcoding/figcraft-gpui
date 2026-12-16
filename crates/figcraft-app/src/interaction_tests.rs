@@ -1969,7 +1969,8 @@ fn create_component_and_insert_instance_ui(cx: &mut TestAppContext) {
         assert_eq!(app.history.undo_depth(), 1);
         assert!(app.status.contains("created"), "status: {}", app.status);
 
-        app.insert_instance_action(cx);
+        let comp = app.doc.components[0].id;
+        app.insert_instance_of(comp, cx);
         assert_eq!(app.selection.len(), 1);
         let second = app.selection[0];
         assert_ne!(second, frame);
@@ -1979,5 +1980,171 @@ fn create_component_and_insert_instance_ui(cx: &mut TestAppContext) {
 
         // SVG export parity: both instances render master text.
         assert_eq!(app.doc.to_svg().matches("Hello").count(), 2);
+    });
+}
+
+fn component_doc() -> (Document, u64, u64) {
+    // Frame + label; caller creates the component through the UI.
+    let mut doc = Document::new();
+    let frame = doc.create(NodeKind::Frame, 100.0, 80.0, 160.0, 48.0);
+    doc.find_mut(frame).unwrap().name = "Card".into();
+    let label = doc
+        .create_child(frame, NodeKind::Text, 112.0, 92.0, 80.0, 20.0)
+        .unwrap();
+    doc.set_text(label, "Hello");
+    (doc, frame, label)
+}
+
+#[gpui::test]
+fn picker_insert_rename_delete_detach_all_ui(cx: &mut TestAppContext) {
+    let (doc, frame, _label) = component_doc();
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let comp = app.doc.components[0].id;
+        assert!(app.picker_open, "picker opens on create");
+
+        // Picker insert chooses this component, one undo step.
+        app.insert_instance_of(comp, cx);
+        let second = app.selection[0];
+        assert!(app.doc.is_instance(second));
+        assert_eq!(app.history.undo_depth(), 2);
+
+        // Rename via the picker field; collision keeps it active.
+        app.activate_component_rename(comp, window, cx);
+        type_text(app, window, cx, "Panel");
+        app.field_key_down(FieldId::ComponentName, &key("enter"), window, cx);
+        assert_eq!(app.doc.components[0].name, "Panel");
+        assert_eq!(app.history.undo_depth(), 3);
+        assert_eq!(app.active_field, None);
+
+        // Delete with instances arms detach-all-or-cancel, no mutation.
+        let before = app.doc.clone();
+        app.request_delete_component(comp, cx);
+        assert_eq!(app.pending_delete_component, Some(comp));
+        assert_eq!(app.doc, before);
+        assert_eq!(app.history.undo_depth(), 3);
+        app.cancel_delete_component(cx);
+        assert_eq!(app.pending_delete_component, None);
+        assert_eq!(app.doc, before);
+
+        // Confirm: both instances detach, definition gone, one undo.
+        app.request_delete_component(comp, cx);
+        app.delete_component_action(comp, true, cx);
+        assert!(app.doc.components.is_empty());
+        assert!(!app.doc.is_instance(frame));
+        assert!(!app.doc.is_instance(second));
+        assert_eq!(app.doc.find(frame).unwrap().children[0].text, "Hello");
+        assert_eq!(app.history.undo_depth(), 4);
+        app.undo(cx);
+        assert_eq!(app.doc.components.len(), 1);
+        assert!(app.doc.is_instance(frame));
+    });
+}
+
+#[gpui::test]
+fn master_edit_ui_updates_instances_and_reconciles(cx: &mut TestAppContext) {
+    let (doc, frame, _label) = component_doc();
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let comp = app.doc.components[0].id;
+        let variant = app.doc.components[0].default_variant;
+        let label_id = app.doc.components[0].variants[0].root.children[0].id;
+
+        // Double-click the instance cache enters master-edit.
+        let mut dbl = down(120.0, 100.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        assert!(app.in_master(), "double-click enters master");
+        assert_eq!(app.master_target(), Some((comp, variant)));
+
+        // Edit master label text through Properties; instance updates.
+        app.master_selection = vec![label_id];
+        app.activate_field(FieldId::Text, window, cx);
+        type_text(app, window, cx, "World");
+        app.field_key_down(FieldId::Text, &key("enter"), window, cx);
+        assert_eq!(app.doc.find(frame).unwrap().children[0].text, "World");
+        assert_eq!(app.history.undo_depth(), 2, "one undo per master edit");
+
+        // Unchanged field commit records no history.
+        app.activate_field(FieldId::Text, window, cx);
+        app.field_key_down(FieldId::Text, &key("enter"), window, cx);
+        assert_eq!(app.history.undo_depth(), 2);
+
+        // Esc exits, canvas selection restored.
+        app.on_key_down(&key("escape"), window, cx);
+        assert!(!app.in_master());
+        assert_eq!(app.selection, vec![frame]);
+
+        // Undo that removes the component exits master mode (§9.1).
+        app.enter_master(comp, variant, cx);
+        assert!(app.in_master());
+        app.undo(cx); // undoes master text edit, still in master
+        assert!(app.in_master());
+        assert_eq!(app.doc.find(frame).unwrap().children[0].text, "Hello");
+        app.undo(cx); // undoes create-component: target vanishes
+        assert!(!app.in_master(), "stale master target exits");
+        assert!(app.status.contains("Master edit exited"), "{}", app.status);
+    });
+}
+
+#[gpui::test]
+fn master_canvas_drag_create_delete_ui(cx: &mut TestAppContext) {
+    let (doc, frame, _label) = component_doc();
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let comp = app.doc.components[0].id;
+        let variant = app.doc.components[0].default_variant;
+        let label_id = app.doc.components[0].variants[0].root.children[0].id;
+        app.enter_master(comp, variant, cx);
+        reset_viewport(app); // preview root at origin, screen == master coords
+
+        // Drag the label (+20,+10): offset intent moves, instance follows.
+        app.canvas_mouse_down(&down(20.0, 20.0), window, cx);
+        assert_eq!(app.master_selection, vec![label_id]);
+        app.canvas_mouse_move(&moved(40.0, 30.0), window, cx);
+        app.canvas_mouse_up(&up(40.0, 30.0), window, cx);
+        let offset = app
+            .doc
+            .master_node(comp, variant, label_id)
+            .unwrap()
+            .offset
+            .unwrap();
+        assert_eq!((offset.x, offset.y), (32.0, 22.0));
+        assert_eq!(app.doc.find(frame).unwrap().children[0].x, 132.0);
+        assert_eq!(app.history.undo_depth(), 2, "drag is one undo step");
+
+        // Shape tool creates a child inside the master root.
+        app.set_tool(Tool::Rectangle, cx);
+        app.canvas_mouse_down(&down(10.0, 34.0), window, cx);
+        app.canvas_mouse_move(&moved(30.0, 44.0), window, cx);
+        app.canvas_mouse_up(&up(30.0, 44.0), window, cx);
+        assert_eq!(app.doc.components[0].variants[0].root.children.len(), 2);
+        assert_eq!(app.doc.find(frame).unwrap().children.len(), 2);
+        assert_eq!(app.history.undo_depth(), 3);
+
+        // Delete key removes the created master node, one undo step.
+        app.on_key_down(&key("delete"), window, cx);
+        assert_eq!(app.doc.components[0].variants[0].root.children.len(), 1);
+        assert_eq!(app.doc.find(frame).unwrap().children.len(), 1);
+        assert_eq!(app.history.undo_depth(), 4);
+        app.undo(cx);
+        assert_eq!(app.doc.components[0].variants[0].root.children.len(), 2);
+
+        // Creating outside the root is refused with no history.
+        app.set_tool(Tool::Rectangle, cx);
+        app.canvas_mouse_down(&down(400.0, 400.0), window, cx);
+        app.canvas_mouse_move(&moved(440.0, 440.0), window, cx);
+        app.canvas_mouse_up(&up(440.0, 440.0), window, cx);
+        assert_eq!(app.doc.components[0].variants[0].root.children.len(), 2);
+        assert_eq!(app.history.undo_depth(), 3);
     });
 }

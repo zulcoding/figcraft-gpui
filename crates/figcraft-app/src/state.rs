@@ -56,6 +56,9 @@ pub(crate) enum FieldId {
     PadRight,
     PadTop,
     PadBottom,
+    /// Component rename field in the picker/banner; `target` is a
+    /// component id, not a node id.
+    ComponentName,
 }
 
 impl FieldId {
@@ -73,6 +76,7 @@ impl FieldId {
             FieldId::PadRight => 9,
             FieldId::PadTop => 10,
             FieldId::PadBottom => 11,
+            FieldId::ComponentName => 12,
         }
     }
 }
@@ -123,7 +127,7 @@ pub(crate) fn sanitize_field_text(id: FieldId, text: &str) -> String {
                 c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+' | 'e' | 'E' | 'p' | 'x')
             }
             FieldId::Hex => c.is_ascii_hexdigit() || *c == '#',
-            FieldId::Name | FieldId::Text => !c.is_control(),
+            FieldId::Name | FieldId::Text | FieldId::ComponentName => !c.is_control(),
         })
         .collect()
 }
@@ -227,6 +231,23 @@ pub(crate) enum Drag {
     /// Drag-selecting inside the inline text editor (PR #13): anchor
     /// stays in the session, cursor follows the pointer.
     TextSelect,
+    /// Master-edit move: absolute offsets from gesture start, live
+    /// definition mutation + resolve, one history entry on release.
+    MasterMove {
+        ids: Vec<(u64, DocPoint)>,
+        start_world: (f32, f32),
+        snapshot: Document,
+    },
+    /// Master-edit resize, mirroring canvas resize intent rules.
+    MasterResize {
+        handle: Handle,
+        orig: Rect,
+        orig_offset: Option<DocPoint>,
+        orig_sizing: figcraft_doc::LayoutSizing,
+        start_world: (f32, f32),
+        id: u64,
+        snapshot: Document,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -305,7 +326,7 @@ pub(crate) struct CraftApp {
     pub(crate) drag: Drag,
     pub(crate) space_held: bool,
     pub(crate) status: String,
-    pub(crate) fields: [TextField; 12],
+    pub(crate) fields: [TextField; 13],
     pub(crate) active_field: Option<FieldId>,
     pub(crate) text_edit: Option<TextEditSession>,
     pub(crate) snap_enabled: bool,
@@ -316,6 +337,16 @@ pub(crate) struct CraftApp {
     pub(crate) canvas_rect: Rc<Cell<(f32, f32, f32, f32)>>,
     /// Shaped-text size cache for Hug measurement (text, font bits).
     pub(crate) measure_cache: MeasureCache,
+    /// Master-edit stack (RFC 0002 §9.1): editor state, never
+    /// document state. Empty = canvas mode. Nested Edit-master
+    /// pushes; Exit pops back to the previous master or canvas.
+    pub(crate) master_stack: Vec<MasterFrame>,
+    /// Selection inside the edited master (authored node ids).
+    pub(crate) master_selection: Vec<u64>,
+    /// Component picker section visibility in the left panel.
+    pub(crate) picker_open: bool,
+    /// Component awaiting the detach-all-or-cancel choice (D5).
+    pub(crate) pending_delete_component: Option<u64>,
 }
 
 /// GPUI-backed text measurer (RFC §7): shaped line width with the
@@ -442,6 +473,10 @@ impl CraftApp {
             guides: Vec::new(),
             canvas_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
             measure_cache: Rc::new(RefCell::new(MeasureCacheInner::new())),
+            master_stack: Vec::new(),
+            master_selection: Vec::new(),
+            picker_open: true,
+            pending_delete_component: None,
         }
     }
 
@@ -499,6 +534,30 @@ impl CraftApp {
         self.selection.retain(|id| self.doc.find(*id).is_some());
     }
     pub(crate) fn delete_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some((component, variant)) = self.master_target() {
+            if self.master_selection.is_empty() {
+                return;
+            }
+            if self.master_selection.len() == 1
+                && self
+                    .master_selection
+                    .contains(&self.master_root_id().unwrap_or(0))
+            {
+                self.status =
+                    "Master root cannot be deleted (delete its children, or delete the component from the picker)"
+                        .to_string();
+                cx.notify();
+                return;
+            }
+            let snapshot = self.doc.clone();
+            let ids = self.master_selection.clone();
+            let outcome = self.doc.master_delete_nodes(component, variant, &ids);
+            if self.commit_master_outcome(snapshot, outcome, "Deleted from master", cx) {
+                self.master_selection.clear();
+            }
+            cx.notify();
+            return;
+        }
         if self.selection.is_empty() {
             return;
         }
@@ -526,6 +585,37 @@ impl CraftApp {
     // Each mutating op snapshots once, so it is a single undo step;
     // no-op ops record no history entry.
     pub(crate) fn duplicate_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some((component, variant)) = self.master_target() {
+            let snapshot = self.doc.clone();
+            let mut new_ids = Vec::new();
+            let mut pruned = 0;
+            for id in self.master_top_level_selection() {
+                let (outcome, created) = self.doc.master_duplicate_node(component, variant, id);
+                if let MasterEditOutcome::Changed { pruned: p } = outcome {
+                    pruned += p;
+                    if let Some(created) = created {
+                        new_ids.push(created);
+                    }
+                }
+            }
+            if new_ids.is_empty() {
+                self.status = "Duplicate refused: master root, caps, or allocator".to_string();
+            } else {
+                self.history.push_snapshot(snapshot);
+                self.relayout(cx);
+                self.master_selection = new_ids;
+                self.status = format!(
+                    "Duplicated in master{}",
+                    if pruned > 0 {
+                        format!(" — {pruned} override(s) pruned")
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+            cx.notify();
+            return;
+        }
         let snapshot = self.doc.clone();
         let new_ids = self.doc.duplicate(&self.selection);
         if new_ids.is_empty() {
@@ -534,9 +624,9 @@ impl CraftApp {
             self.status = if self
                 .selection
                 .iter()
-                .any(|&id| self.doc.is_instance(id) || self.doc.is_cache_descendant(id))
+                .any(|&id| self.doc.is_cache_descendant(id))
             {
-                "Component instances cannot be duplicated yet (PR31)".to_string()
+                "Cache nodes cannot be duplicated (select the instance)".to_string()
             } else if self.selection.is_empty() {
                 "Nothing to duplicate".to_string()
             } else {
@@ -556,6 +646,11 @@ impl CraftApp {
     /// PR30 basic components UI: turn the selected plain frame into
     /// a component; the canvas node becomes its first instance.
     pub(crate) fn create_component_selection(&mut self, cx: &mut Context<Self>) {
+        if self.in_master() {
+            self.status = "Exit master edit to create components".to_string();
+            cx.notify();
+            return;
+        }
         let Some(id) = self.single_selection() else {
             self.status = "Select one frame to create a component".to_string();
             cx.notify();
@@ -572,7 +667,10 @@ impl CraftApp {
                     .find(|c| c.id == comp)
                     .map(|c| c.name.clone())
                     .unwrap_or_default();
-                self.status = format!("Component '{name}' created; node is now an instance");
+                self.picker_open = true;
+                self.status = format!(
+                    "Component '{name}' created; node is now an instance (picker below Layers)"
+                );
             }
             Some(_) => {
                 self.doc = snapshot;
@@ -593,37 +691,12 @@ impl CraftApp {
         cx.notify();
     }
 
-    /// Insert an instance of the most recently created component
-    /// near the viewport center (basic PR30 insert; a component
-    /// picker lands with master-edit UI in PR31).
-    pub(crate) fn insert_instance_action(&mut self, cx: &mut Context<Self>) {
-        let Some(comp) = self.doc.components.last().map(|c| c.id) else {
-            self.status = "No components yet: select a frame, then Component".to_string();
+    pub(crate) fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        if self.in_master() {
+            self.status = "Copy inside a master lands with clipboard closure (PR34)".to_string();
             cx.notify();
             return;
-        };
-        let (_, _, cw, ch) = self.canvas_rect.get();
-        let x = (cw / 2.0 - self.pan.0) / self.zoom;
-        let y = (ch / 2.0 - self.pan.1) / self.zoom;
-        let snapshot = self.doc.clone();
-        match self.doc.insert_instance(comp, x, y) {
-            Some(id) if self.relayout(cx) => {
-                self.history.push_snapshot(snapshot);
-                self.selection = vec![id];
-                self.status = "Instance inserted".to_string();
-            }
-            Some(_) => {
-                self.doc = snapshot;
-                self.status = "Insert instance refused: resolve failed".to_string();
-            }
-            None => {
-                self.status = "Insert instance refused: component caps or allocator".to_string();
-            }
         }
-        cx.notify();
-    }
-
-    pub(crate) fn copy_selection(&mut self, cx: &mut Context<Self>) {
         let clip = self.doc.copy(&self.selection);
         if clip.is_empty() {
             self.status = if self
@@ -642,6 +715,11 @@ impl CraftApp {
         cx.notify();
     }
     pub(crate) fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.in_master() {
+            self.status = "Paste inside a master lands with clipboard closure (PR34)".to_string();
+            cx.notify();
+            return;
+        }
         if self.clipboard.is_empty() {
             self.status = "Clipboard is empty".to_string();
             cx.notify();
@@ -672,6 +750,24 @@ impl CraftApp {
         cx.notify();
     }
     pub(crate) fn apply_z_order(&mut self, op: ZOrder, cx: &mut Context<Self>) {
+        if let Some((component, variant)) = self.master_target() {
+            let snapshot = self.doc.clone();
+            let ids = self.master_selection.clone();
+            let outcome = self.doc.master_z_order(component, variant, &ids, op);
+            let label = match op {
+                ZOrder::BringForward => "Brought forward in master",
+                ZOrder::SendBackward => "Sent backward in master",
+                ZOrder::BringToFront => "Brought to front in master",
+                ZOrder::SendToBack => "Sent to back in master",
+            };
+            if outcome == MasterEditOutcome::Unchanged {
+                self.status = "Already at the edge".to_string();
+            } else {
+                self.commit_master_outcome(snapshot, outcome, label, cx);
+            }
+            cx.notify();
+            return;
+        }
         let snapshot = self.doc.clone();
         if self.doc.z_order(&self.selection, op) {
             self.history.push_snapshot(snapshot);
@@ -700,6 +796,28 @@ impl CraftApp {
         new_parent: Option<u64>,
         cx: &mut Context<Self>,
     ) -> usize {
+        if let Some((component, variant)) = self.master_target() {
+            let snapshot = self.doc.clone();
+            let mut moved = 0;
+            for id in self.master_top_level_selection() {
+                if self
+                    .doc
+                    .master_reparent_node(component, variant, id, new_parent)
+                    .is_changed()
+                {
+                    moved += 1;
+                }
+            }
+            if moved > 0 {
+                self.history.push_snapshot(snapshot);
+                self.relayout(cx);
+                self.status = format!("Reparented {moved} node(s) in master");
+            } else {
+                self.status = "Cannot reparent there in master".to_string();
+            }
+            cx.notify();
+            return moved;
+        }
         let roots = self.doc.top_level_ids(&self.selection);
         let snapshot = self.doc.clone();
         let mut moved = 0;
@@ -723,6 +841,32 @@ impl CraftApp {
     /// not a descendant of the selection, and not already the parent
     /// of every selected node. World positions are preserved.
     pub(crate) fn reparent_selection_into_frame(&mut self, cx: &mut Context<Self>) {
+        if self.in_master() {
+            // Nearest usable plain frame in the master tree.
+            let nodes = self.master_authored_nodes();
+            let roots = self.master_selection.clone();
+            let target = nodes
+                .iter()
+                .find(|n| {
+                    n.kind == NodeKind::Frame
+                        && n.instance.is_none()
+                        && !roots.contains(&n.id)
+                        && !roots
+                            .iter()
+                            .all(|&r| self.master_parent_id(r) == Some(n.id))
+                })
+                .map(|n| n.id);
+            match target {
+                Some(frame_id) => {
+                    self.reparent_selection(Some(frame_id), cx);
+                }
+                None => {
+                    self.status = "No frame to move into in master".to_string();
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let roots = self.doc.top_level_ids(&self.selection);
         let usable = |frame_id: u64| {
             !roots.contains(&frame_id)
@@ -767,6 +911,35 @@ impl CraftApp {
     /// Layers "out": move each top-level selected node to its
     /// grandparent (or root), preserving world positions.
     pub(crate) fn reparent_selection_out(&mut self, cx: &mut Context<Self>) {
+        if let Some((component, variant)) = self.master_target() {
+            let snapshot = self.doc.clone();
+            let mut moved = 0;
+            for id in self.master_top_level_selection() {
+                let Some(parent) = self.master_parent_id(id) else {
+                    continue;
+                };
+                if Some(parent) == self.master_root_id() {
+                    continue;
+                }
+                let grandparent = self.master_parent_id(parent);
+                if self
+                    .doc
+                    .master_reparent_node(component, variant, id, grandparent)
+                    .is_changed()
+                {
+                    moved += 1;
+                }
+            }
+            if moved > 0 {
+                self.history.push_snapshot(snapshot);
+                self.relayout(cx);
+                self.status = format!("Moved {moved} node(s) out in master");
+            } else {
+                self.status = "Already at master top level".to_string();
+            }
+            cx.notify();
+            return;
+        }
         let roots = self.doc.top_level_ids(&self.selection);
         let snapshot = self.doc.clone();
         let mut moved = 0;
@@ -789,6 +962,25 @@ impl CraftApp {
     }
     pub(crate) fn align_selection(&mut self, align: Align, cx: &mut Context<Self>) {
         self.flush_active_field();
+        if let Some((component, variant)) = self.master_target() {
+            let snapshot = self.doc.clone();
+            let ids = self.master_selection.clone();
+            let outcome = self.doc.master_align(component, variant, &ids, align);
+            if outcome == MasterEditOutcome::Refused {
+                self.status =
+                    "Align rejected: master selection contains a managed child or the root"
+                        .to_string();
+            } else {
+                self.commit_master_outcome(
+                    snapshot,
+                    outcome,
+                    &format!("Aligned {align:?} in master"),
+                    cx,
+                );
+            }
+            cx.notify();
+            return;
+        }
         if self
             .top_level_selection()
             .iter()
@@ -810,6 +1002,18 @@ impl CraftApp {
     }
     pub(crate) fn distribute_selection(&mut self, dir: Distribute, cx: &mut Context<Self>) {
         self.flush_active_field();
+        if let Some((component, variant)) = self.master_target() {
+            let snapshot = self.doc.clone();
+            let ids = self.master_selection.clone();
+            let outcome = self.doc.master_distribute(component, variant, &ids, dir);
+            if outcome == MasterEditOutcome::Refused {
+                self.status = "Distribute needs 3+ freeform master nodes".to_string();
+            } else {
+                self.commit_master_outcome(snapshot, outcome, "Distributed in master", cx);
+            }
+            cx.notify();
+            return;
+        }
         if self
             .top_level_selection()
             .iter()
@@ -836,6 +1040,39 @@ impl CraftApp {
     // No-op/rejected edits record no history.
     pub(crate) fn toggle_auto_layout(&mut self, cx: &mut Context<Self>) {
         self.flush_active_field();
+        if let Some((component, variant)) = self.master_target() {
+            let Some(sel) = self.master_single_selection() else {
+                return;
+            };
+            let enabled = self
+                .doc
+                .master_node(component, variant, sel)
+                .map(|n| n.layout.is_some())
+                .unwrap_or(false);
+            let snapshot = self.doc.clone();
+            let outcome = self.doc.master_set_layout(
+                component,
+                variant,
+                sel,
+                if enabled {
+                    None
+                } else {
+                    Some(AutoLayout::default())
+                },
+            );
+            self.commit_master_outcome(
+                snapshot,
+                outcome,
+                if enabled {
+                    "Master auto-layout off (geometry preserved)"
+                } else {
+                    "Master auto-layout on (horizontal)"
+                },
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         let Some(sel) = self.single_selection() else {
             return;
         };
@@ -879,6 +1116,26 @@ impl CraftApp {
         cx: &mut Context<Self>,
     ) {
         self.flush_active_field();
+        if let Some((component, variant)) = self.master_target() {
+            let Some(sel) = self.master_single_selection() else {
+                return;
+            };
+            let Some(mut layout) = self
+                .doc
+                .master_node(component, variant, sel)
+                .and_then(|n| n.layout)
+            else {
+                return;
+            };
+            edit(&mut layout);
+            let snapshot = self.doc.clone();
+            let outcome = self
+                .doc
+                .master_set_layout(component, variant, sel, Some(layout));
+            self.commit_master_outcome(snapshot, outcome, label, cx);
+            cx.notify();
+            return;
+        }
         let Some(sel) = self.single_selection() else {
             return;
         };
@@ -900,6 +1157,26 @@ impl CraftApp {
     }
     pub(crate) fn set_sizing(&mut self, width_axis: bool, mode: SizeMode, cx: &mut Context<Self>) {
         self.flush_active_field();
+        if let Some((component, variant)) = self.master_target() {
+            let Some(sel) = self.master_single_selection() else {
+                return;
+            };
+            let snapshot = self.doc.clone();
+            let outcome = self
+                .doc
+                .master_set_sizing(component, variant, sel, width_axis, mode);
+            self.commit_master_outcome(
+                snapshot,
+                outcome,
+                &format!(
+                    "Master {} sizing: {mode:?}",
+                    if width_axis { "Width" } else { "Height" }
+                ),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         let Some(sel) = self.single_selection() else {
             return;
         };
@@ -922,6 +1199,42 @@ impl CraftApp {
     /// selection (RFC §9: managed x/y read-only, w/h Fixed-only,
     /// gap/padding only on auto frames).
     pub(crate) fn field_enabled(&self, id: FieldId) -> bool {
+        if id == FieldId::ComponentName {
+            return false; // rendered directly by picker/banner
+        }
+        if let Some((component, variant)) = self.master_target() {
+            let Some(sel) = self.master_single_selection() else {
+                return false;
+            };
+            let Some(n) = self.doc.master_node(component, variant, sel) else {
+                return false;
+            };
+            let instance = n.instance.is_some();
+            let is_root = Some(sel) == self.master_root_id();
+            let managed = self
+                .master_parent_id(sel)
+                .and_then(|p| self.doc.master_node(component, variant, p))
+                .map(|p| p.layout.is_some())
+                .unwrap_or(false);
+            return match id {
+                FieldId::X | FieldId::Y => !is_root && !managed,
+                FieldId::W => {
+                    axis_editable(&n, true) && !(is_root && n.sizing.width.mode == SizeMode::Hug)
+                }
+                FieldId::H => {
+                    axis_editable(&n, false) && !(is_root && n.sizing.height.mode == SizeMode::Hug)
+                }
+                FieldId::Gap
+                | FieldId::PadLeft
+                | FieldId::PadRight
+                | FieldId::PadTop
+                | FieldId::PadBottom => n.layout.is_some() && !instance,
+                FieldId::Text => n.kind == NodeKind::Text && !instance,
+                FieldId::Name => true,
+                FieldId::Hex => !instance,
+                FieldId::ComponentName => false,
+            };
+        }
         let Some(sel) = self.single_selection() else {
             return false;
         };
@@ -944,6 +1257,7 @@ impl CraftApp {
             FieldId::Text => n.kind == NodeKind::Text && !instance,
             FieldId::Name => true,
             FieldId::Hex => !instance,
+            FieldId::ComponentName => false,
         }
     }
     /// Snap targets: every node except the selection and its
@@ -980,6 +1294,12 @@ impl CraftApp {
         if self.history.undo(&mut self.doc) {
             self.prune_selection();
             self.status = "Undo".to_string();
+            // §9.1 reconciliation: exit master if its target vanished.
+            let status = self.status.clone();
+            self.reconcile_editor_state();
+            if self.status == status {
+                self.relayout(cx);
+            }
         } else {
             self.status = "Nothing to undo".to_string();
         }
@@ -996,12 +1316,59 @@ impl CraftApp {
         if self.history.redo(&mut self.doc) {
             self.prune_selection();
             self.status = "Redo".to_string();
+            let status = self.status.clone();
+            self.reconcile_editor_state();
+            if self.status == status {
+                self.relayout(cx);
+            }
         } else {
             self.status = "Nothing to redo".to_string();
         }
         cx.notify();
     }
     pub(crate) fn nudge(&mut self, dx: f32, dy: f32, big: bool, cx: &mut Context<Self>) {
+        if let Some((component, variant)) = self.master_target() {
+            if self.master_selection.is_empty() {
+                return;
+            }
+            let step = if big { 10.0 } else { 1.0 };
+            let snapshot = self.doc.clone();
+            let mut moved = false;
+            for id in self.master_top_level_selection() {
+                let Some(node) = self.doc.master_node(component, variant, id) else {
+                    continue;
+                };
+                let Some(offset) = node.offset else {
+                    continue;
+                };
+                if self
+                    .doc
+                    .master_move_node_to(
+                        component,
+                        variant,
+                        id,
+                        DocPoint {
+                            x: offset.x + dx * step,
+                            y: offset.y + dy * step,
+                        },
+                    )
+                    .is_changed()
+                {
+                    moved = true;
+                }
+            }
+            if moved {
+                self.history.push_snapshot(snapshot);
+                self.relayout(cx);
+                self.status = format!("Moved in master by ({:.0}, {:.0})", dx * step, dy * step);
+            } else {
+                self.status =
+                    "Nudge ignored: master root or managed child position is layout-owned"
+                        .to_string();
+            }
+            cx.notify();
+            return;
+        }
         if self.selection.is_empty() {
             return;
         }
@@ -1043,6 +1410,53 @@ impl CraftApp {
         cx.notify();
     }
     pub(crate) fn field_value(&self, id: FieldId) -> String {
+        if id == FieldId::ComponentName {
+            return self.fields[id.idx()]
+                .target
+                .map(|component| self.component_name(component))
+                .unwrap_or_default();
+        }
+        if let Some((component, variant)) = self.master_target() {
+            let Some(sel) = self.master_single_selection() else {
+                return String::new();
+            };
+            let Some(n) = self.doc.master_node(component, variant, sel) else {
+                return String::new();
+            };
+            // Geometry fields show resolved preview rect (root at
+            // origin); intent fields show authored values.
+            let rect = if matches!(id, FieldId::X | FieldId::Y | FieldId::W | FieldId::H) {
+                self.doc
+                    .master_preview(component, variant)
+                    .and_then(|preview| {
+                        fn find(node: &Node, id: u64) -> Option<Rect> {
+                            if node.id == id {
+                                return Some((node.x, node.y, node.w, node.h));
+                            }
+                            node.children.iter().find_map(|c| find(c, id))
+                        }
+                        find(&preview.root, sel)
+                    })
+            } else {
+                None
+            }
+            .unwrap_or((n.x, n.y, n.w, n.h));
+            return match id {
+                FieldId::Name => n.name.clone(),
+                FieldId::Text => n.text.clone(),
+                FieldId::X => fmt_num(rect.0),
+                FieldId::Y => fmt_num(rect.1),
+                FieldId::W => fmt_num(rect.2),
+                FieldId::H => fmt_num(rect.3),
+                FieldId::Hex => n.fill.to_hex(),
+                FieldId::Gap => fmt_num(n.layout.map(|l| l.gap).unwrap_or(0.0)),
+                FieldId::PadLeft => fmt_num(n.layout.map(|l| l.padding.left).unwrap_or(0.0)),
+                FieldId::PadRight => fmt_num(n.layout.map(|l| l.padding.right).unwrap_or(0.0)),
+                FieldId::PadTop => fmt_num(n.layout.map(|l| l.padding.top).unwrap_or(0.0)),
+                FieldId::PadBottom => fmt_num(n.layout.map(|l| l.padding.bottom).unwrap_or(0.0)),
+                FieldId::ComponentName => String::new(),
+            };
+        }
         let Some(sel) = self.single_selection() else {
             return String::new();
         };
@@ -1062,6 +1476,7 @@ impl CraftApp {
             FieldId::PadRight => fmt_num(n.layout.map(|l| l.padding.right).unwrap_or(0.0)),
             FieldId::PadTop => fmt_num(n.layout.map(|l| l.padding.top).unwrap_or(0.0)),
             FieldId::PadBottom => fmt_num(n.layout.map(|l| l.padding.bottom).unwrap_or(0.0)),
+            FieldId::ComponentName => String::new(),
         }
     }
     pub(crate) fn activate_field(
@@ -1082,7 +1497,14 @@ impl CraftApp {
             }
             self.flush_active_field();
         }
-        let Some(sel) = self.single_selection() else {
+        if id == FieldId::ComponentName {
+            return; // activated via activate_component_rename
+        }
+        let Some(sel) = (if self.in_master() {
+            self.master_single_selection()
+        } else {
+            self.single_selection()
+        }) else {
             return;
         };
         if !self.field_enabled(id) {
@@ -1166,6 +1588,12 @@ impl CraftApp {
         let buffer = self.fields[id.idx()].input.buffer.clone();
         let original = self.fields[id.idx()].original.clone();
         let target = self.fields[id.idx()].target;
+        if id == FieldId::ComponentName {
+            return self.commit_component_rename(buffer, original, target, marked);
+        }
+        if self.in_master() {
+            return self.commit_master_field(id, buffer, original, target, marked);
+        }
         if target.is_none() || self.single_selection() != target {
             // Selection moved under the edit: never apply stale input
             // to a different node.
@@ -1344,6 +1772,187 @@ impl CraftApp {
                     }
                 }
             }
+            FieldId::ComponentName => unreachable!("handled above"),
+        }
+        self.deactivate_field(id);
+        true
+    }
+
+    /// Component rename commit (picker/banner field): collision and
+    /// invalid names keep the field active with its buffer; a
+    /// committed rename is one undo step, unchanged records none.
+    fn commit_component_rename(
+        &mut self,
+        buffer: String,
+        original: String,
+        target: Option<u64>,
+        marked: Option<std::ops::Range<usize>>,
+    ) -> bool {
+        let id = FieldId::ComponentName;
+        let Some(component) = target else {
+            self.deactivate_field(id);
+            self.status = "Rename discarded (component gone)".to_string();
+            return true;
+        };
+        if buffer.trim() == original.trim() {
+            self.deactivate_field(id);
+            self.status = "Unchanged".to_string();
+            return true;
+        }
+        let snapshot = self.doc.clone();
+        match self.doc.rename_component(component, &buffer) {
+            RenameComponentOutcome::Renamed => {
+                self.history.push_snapshot(snapshot);
+                self.status = format!("Component renamed to \"{}\"", buffer.trim());
+                self.deactivate_field(id);
+                true
+            }
+            RenameComponentOutcome::Unchanged => {
+                self.deactivate_field(id);
+                self.status = "Unchanged".to_string();
+                true
+            }
+            RenameComponentOutcome::Collision => {
+                self.fields[id.idx()].input.marked = marked;
+                self.fields[id.idx()].error = true;
+                self.status = format!("A component named \"{}\" already exists", buffer.trim());
+                false
+            }
+            RenameComponentOutcome::Invalid => {
+                self.fields[id.idx()].input.marked = marked;
+                self.fields[id.idx()].error = true;
+                self.status = "Component name must be 1-200 chars, no controls".to_string();
+                false
+            }
+            RenameComponentOutcome::NotFound => {
+                self.deactivate_field(id);
+                self.status = "Rename discarded (component gone)".to_string();
+                true
+            }
+            RenameComponentOutcome::Refused => {
+                self.fields[id.idx()].input.marked = marked;
+                self.fields[id.idx()].error = true;
+                self.status = "Rename refused: component caps exceeded".to_string();
+                false
+            }
+        }
+    }
+
+    /// Master-mode Properties commit: same field contract as canvas
+    /// (invalid keeps buffer, unchanged records no history), applied
+    /// through the transactional master ops as one undo step.
+    fn commit_master_field(
+        &mut self,
+        id: FieldId,
+        buffer: String,
+        original: String,
+        target: Option<u64>,
+        marked: Option<std::ops::Range<usize>>,
+    ) -> bool {
+        let Some((component, variant)) = self.master_target() else {
+            self.deactivate_field(id);
+            return true;
+        };
+        if target.is_none() || self.master_single_selection() != target {
+            self.deactivate_field(id);
+            self.status = "Edit discarded (selection changed)".to_string();
+            return true;
+        }
+        let sel = target.unwrap();
+        if buffer == original {
+            self.deactivate_field(id);
+            self.status = "Unchanged".to_string();
+            return true;
+        }
+        let invalid = |this: &mut Self, msg: &str| -> bool {
+            this.fields[id.idx()].input.marked = marked.clone();
+            this.fields[id.idx()].error = true;
+            this.status = msg.to_string();
+            false
+        };
+        let snapshot = self.doc.clone();
+        let outcome = match id {
+            FieldId::Name => {
+                let name = buffer.trim();
+                if name.is_empty() {
+                    return invalid(self, "Name must not be empty");
+                }
+                if name.chars().count() > 200 {
+                    return invalid(self, "Name too long (max 200 chars)");
+                }
+                self.doc.master_set_name(component, variant, sel, name)
+            }
+            FieldId::Text => {
+                if buffer.chars().count() > 10_000 {
+                    return invalid(self, "Text too long (max 10000 chars)");
+                }
+                self.doc.master_set_text(component, variant, sel, &buffer)
+            }
+            FieldId::Hex => match Color::from_hex(buffer.trim()) {
+                Some(c) => self.doc.master_set_fill(component, variant, sel, c),
+                None => return invalid(self, "Invalid hex colour (use #rrggbb)"),
+            },
+            FieldId::Gap
+            | FieldId::PadLeft
+            | FieldId::PadRight
+            | FieldId::PadTop
+            | FieldId::PadBottom => {
+                let Some(v) = parse_layout_number(&buffer) else {
+                    return invalid(self, "Invalid number");
+                };
+                let Some(mut layout) = self
+                    .doc
+                    .master_node(component, variant, sel)
+                    .and_then(|n| n.layout)
+                else {
+                    self.deactivate_field(id);
+                    return true;
+                };
+                match id {
+                    FieldId::Gap => layout.gap = v,
+                    FieldId::PadLeft => layout.padding.left = v,
+                    FieldId::PadRight => layout.padding.right = v,
+                    FieldId::PadTop => layout.padding.top = v,
+                    FieldId::PadBottom => layout.padding.bottom = v,
+                    _ => unreachable!(),
+                }
+                self.doc
+                    .master_set_layout(component, variant, sel, Some(layout))
+            }
+            FieldId::X | FieldId::Y | FieldId::W | FieldId::H => {
+                let Some(v) = parse_field_number(&buffer) else {
+                    return invalid(self, "Invalid number");
+                };
+                if matches!(id, FieldId::W | FieldId::H) && v < 1.0 {
+                    return invalid(self, "Width/height must be at least 1");
+                }
+                let axis = match id {
+                    FieldId::X => RectAxis::X,
+                    FieldId::Y => RectAxis::Y,
+                    FieldId::W => RectAxis::W,
+                    FieldId::H => RectAxis::H,
+                    _ => unreachable!(),
+                };
+                self.doc
+                    .master_set_rect_axis(component, variant, sel, axis, v)
+            }
+            FieldId::ComponentName => unreachable!("handled above"),
+        };
+        match outcome {
+            MasterEditOutcome::Changed { pruned } => {
+                self.history.push_snapshot(snapshot);
+                self.status = if pruned > 0 {
+                    format!("Master updated — {pruned} override(s) pruned")
+                } else {
+                    "Master updated — instances re-expanded".to_string()
+                };
+            }
+            MasterEditOutcome::Unchanged => {
+                self.status = "Unchanged".to_string();
+            }
+            MasterEditOutcome::Refused => {
+                return invalid(self, "Edit refused: component caps or value out of domain");
+            }
         }
         self.deactivate_field(id);
         true
@@ -1360,6 +1969,9 @@ impl CraftApp {
         }
     }
     fn next_field(&self, id: FieldId, backwards: bool) -> FieldId {
+        if id == FieldId::ComponentName {
+            return id;
+        }
         // Tab order follows panel order, skipping read-only fields
         // (managed x/y, Hug/Fill w/h) and absent sections.
         let mut order = vec![FieldId::Name];
@@ -1380,7 +1992,9 @@ impl CraftApp {
                 FieldId::PadBottom,
             ]);
         }
-        order.push(FieldId::Hex);
+        if self.field_enabled(FieldId::Hex) {
+            order.push(FieldId::Hex);
+        }
         let pos = order.iter().position(|f| *f == id).unwrap_or(0);
         let len = order.len();
         order[if backwards {
@@ -1617,8 +2231,20 @@ impl CraftApp {
                 }
                 "o" => self.load(cx),
                 "a" => {
-                    self.selection = self.doc.flatten().iter().map(|n| n.id).collect();
-                    self.status = format!("Selected {} nodes", self.selection.len());
+                    if self.in_master() {
+                        let root = self.master_root_id();
+                        self.master_selection = self
+                            .master_authored_nodes()
+                            .iter()
+                            .map(|n| n.id)
+                            .filter(|id| Some(*id) != root)
+                            .collect();
+                        self.status =
+                            format!("Selected {} master nodes", self.master_selection.len());
+                    } else {
+                        self.selection = self.doc.flatten().iter().map(|n| n.id).collect();
+                        self.status = format!("Selected {} nodes", self.selection.len());
+                    }
                     cx.notify();
                 }
                 "d" => self.duplicate_selection(cx),
@@ -1665,10 +2291,23 @@ impl CraftApp {
                     Drag::Move { snapshot, .. }
                     | Drag::Resize { snapshot, .. }
                     | Drag::Reorder { snapshot, .. }
+                    | Drag::MasterMove { snapshot, .. }
+                    | Drag::MasterResize { snapshot, .. }
                     | Drag::Create { snapshot, .. } => {
                         self.doc = snapshot;
                         self.guides.clear();
                         self.status = "Drag cancelled".to_string();
+                    }
+                    Drag::Pan { .. } => {}
+                    Drag::Marquee { .. } if self.in_master() => {
+                        self.master_selection.clear();
+                    }
+                    _ if self.in_master() => {
+                        // Esc exits one master level (§9.1 exit
+                        // affordance); drag/field/text Esc are
+                        // handled before this point.
+                        self.exit_master(cx);
+                        return;
                     }
                     _ => self.selection.clear(),
                 }

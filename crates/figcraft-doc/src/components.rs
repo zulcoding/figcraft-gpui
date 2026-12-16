@@ -1258,9 +1258,9 @@ fn merge_overrides(base: &[Override], outer: Vec<Override>) -> Vec<Override> {
     merged
 }
 
-struct Expander<'a> {
-    components: &'a [ComponentDef],
-    measurer: &'a dyn TextMeasurer,
+pub(crate) struct Expander<'a> {
+    pub(crate) components: &'a [ComponentDef],
+    pub(crate) measurer: &'a dyn TextMeasurer,
 }
 
 impl<'a> Expander<'a> {
@@ -1269,7 +1269,7 @@ impl<'a> Expander<'a> {
     /// the root projection (fill/layout). Built node ids are
     /// placeholders (0); the caller assigns reused/fresh ids by
     /// walking semantic identities (§6.3).
-    fn expand_instance(
+    pub(crate) fn expand_instance(
         &self,
         inst: &InstanceRef,
         effective: &[Override],
@@ -1374,7 +1374,7 @@ impl<'a> Expander<'a> {
         }
     }
 
-    fn hug_extent(
+    pub(crate) fn hug_extent(
         &self,
         children: &[Node],
         sizing: crate::LayoutSizing,

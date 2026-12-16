@@ -174,7 +174,11 @@ impl Document {
     /// copied deep and no offset (RFC §9). Fresh ids throughout.
     pub fn duplicate(&mut self, ids: &[u64]) -> Vec<u64> {
         let roots = self.top_level_ids(ids);
-        if self.roots_blocked_for_clone(&roots) {
+        // RFC 0002 §9: an instance duplicates as a new instance of
+        // the same component/variant with overrides copied (fresh
+        // cache ids); cache descendants themselves never duplicate.
+        // Copy/paste still needs definition closure (PR34).
+        if roots.iter().any(|&id| self.is_cache_descendant(id)) {
             return Vec::new();
         }
         // Atomic destination preflight before ID allocation
@@ -762,7 +766,7 @@ fn payload_min(nodes: &[Node]) -> (f32, f32) {
     }
 }
 
-fn reorder_siblings(siblings: &mut Vec<Node>, selected: &[u64], op: ZOrder) -> bool {
+pub(crate) fn reorder_siblings(siblings: &mut Vec<Node>, selected: &[u64], op: ZOrder) -> bool {
     let before: Vec<u64> = siblings.iter().map(|n| n.id).collect();
     match op {
         ZOrder::BringForward => {
