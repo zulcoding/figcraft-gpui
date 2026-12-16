@@ -1535,29 +1535,31 @@ impl Document {
             // then overwrite the valid offset). Nodes without an
             // offset (auto-layout children) keep their relative
             // delta; the solver recomputes them on resolve.
-            fn normalize(node: &mut Node, new_xy: (f64, f64), orig_parent: (f64, f64)) {
+            fn normalize(node: &mut Node, wx: (f64, f64)) {
                 let orig = (node.x as f64, node.y as f64);
-                node.x = new_xy.0 as f32;
-                node.y = new_xy.1 as f32;
-                // Children derive from the stored (rounded) origin,
-                // matching canonicalize (Dot PR30 re-review P2).
-                let new_xy = (node.x as f64, node.y as f64);
+                node.x = wx.0 as f32;
+                node.y = wx.1 as f32;
+                let stored = (node.x as f64, node.y as f64);
                 if node.instance.is_none() {
+                    // Shared origin invariant with canonicalize:
+                    // widened sum continues across authoritative
+                    // freeform offset edges; reset to stored f32
+                    // origin at offset-less (auto-layout) edges.
+                    let freeform = node.layout.is_none();
                     for child in &mut node.children {
-                        let child_new = match child.offset {
-                            Some(o) => (new_xy.0 + o.x as f64, new_xy.1 + o.y as f64),
-                            None => (
-                                new_xy.0 + (child.x as f64 - orig.0),
-                                new_xy.1 + (child.y as f64 - orig.1),
+                        let child_wx = match (freeform, child.offset) {
+                            (true, Some(o)) => (wx.0 + o.x as f64, wx.1 + o.y as f64),
+                            _ => (
+                                stored.0 + (child.x as f64 - orig.0),
+                                stored.1 + (child.y as f64 - orig.1),
                             ),
                         };
-                        let _ = orig_parent;
-                        normalize(child, child_new, orig);
+                        normalize(child, child_wx);
                     }
                 }
             }
             let _ = (root_x, root_y);
-            normalize(&mut root, (0.0, 0.0), (0.0, 0.0));
+            normalize(&mut root, (0.0, 0.0));
             let (fill, layout) = (root.fill, root.layout);
             doc.components.push(ComponentDef {
                 id: component_id,
@@ -3246,6 +3248,32 @@ mod tests {
         let nback = Document::from_json(&njson).unwrap();
         let leaf = &nback.components[0].variants[0].root.children[0].children[0].children[0];
         assert_eq!(leaf.offset.unwrap().x, 2f32.powi(-20));
+
+        // All-freeform chain widened origin (Dot P2 round 3).
+        let mut chain = Document::new();
+        let cf = chain.create(NodeKind::Frame, 0.0, 0.0, 200.0, 80.0);
+        let c1 = chain
+            .create_child(cf, NodeKind::Frame, 16.0, 0.0, 100.0, 60.0)
+            .unwrap();
+        let c2 = chain
+            .create_child(c1, NodeKind::Frame, 16.0, 0.0, 80.0, 50.0)
+            .unwrap();
+        let c3 = chain
+            .create_child(c2, NodeKind::Rectangle, 16.0, 0.0, 10.0, 10.0)
+            .unwrap();
+        chain.find_mut(c2).unwrap().offset = Some(crate::Point {
+            x: 2f32.powi(-20),
+            y: 0.0,
+        });
+        chain.find_mut(c3).unwrap().offset = Some(crate::Point {
+            x: 2f32.powi(-20),
+            y: 0.0,
+        });
+        chain.create_component_from_frame(cf).unwrap();
+        let cjson = chain.to_json().unwrap();
+        let cback = Document::from_json(&cjson).unwrap();
+        let cleaf = &cback.components[0].variants[0].root.children[0].children[0].children[0];
+        assert_eq!(cleaf.offset.unwrap().x, 2f32.powi(-20));
 
         // Round-trip byte-stable.
         let json = doc.to_json().unwrap();
