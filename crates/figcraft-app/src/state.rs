@@ -549,6 +549,46 @@ impl CraftApp {
     pub(crate) fn prune_selection(&mut self) {
         self.selection.retain(|id| self.doc.find(*id).is_some());
     }
+    /// Normalize the existing selection to authored identities
+    /// before a Shift-click toggle (Sol PR32 P2): a lone cache node
+    /// (instance context) becomes its outermost instance, stale ids
+    /// drop, and duplicates collapse — so a multi-selection can
+    /// never mix cache descendants with authored nodes, whatever
+    /// route produced the previous selection. One document
+    /// traversal builds the cache→owner map (no per-id walks).
+    pub(crate) fn normalize_selection_to_authored(&mut self) {
+        fn walk(
+            nodes: &[Node],
+            owner: Option<u64>,
+            map: &mut HashMap<u64, u64>,
+            present: &mut HashSet<u64>,
+        ) {
+            for node in nodes {
+                present.insert(node.id);
+                if let Some(owner) = owner {
+                    map.insert(node.id, owner);
+                }
+                let child_owner = match owner {
+                    Some(_) => owner,
+                    None if node.instance.is_some() => Some(node.id),
+                    None => None,
+                };
+                walk(&node.children, child_owner, map, present);
+            }
+        }
+        let mut owners = HashMap::new();
+        let mut present = HashSet::new();
+        walk(&self.doc.nodes, None, &mut owners, &mut present);
+        let mut normalized: Vec<u64> = Vec::with_capacity(self.selection.len());
+        let mut seen = HashSet::new();
+        for id in std::mem::take(&mut self.selection) {
+            let authored = owners.get(&id).copied().unwrap_or(id);
+            if present.contains(&authored) && seen.insert(authored) {
+                normalized.push(authored);
+            }
+        }
+        self.selection = normalized;
+    }
     pub(crate) fn delete_selection(&mut self, cx: &mut Context<Self>) {
         if let Some((component, variant)) = self.master_target() {
             if self.master_selection.is_empty() {

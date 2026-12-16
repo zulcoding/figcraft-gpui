@@ -36,6 +36,11 @@ pub(crate) struct TextEditSession {
     /// instead of mutating the cache node; empty text is a valid
     /// override and never deletes anything.
     pub(crate) is_override: bool,
+    /// `(owner, path)` captured when the session opened (Sol PR32
+    /// P2): commit writes here, never to whatever node the
+    /// selection points at when the session ends. `Some` iff
+    /// `is_override`.
+    pub(crate) override_target: Option<(u64, Vec<OverrideSegment>)>,
     /// Document before the session (before creation when `is_new`).
     pub(crate) snapshot: Document,
 }
@@ -73,7 +78,8 @@ impl CraftApp {
         }
         // Cache text edits through an override on the owning
         // instance (§9); plain text edits the node itself.
-        let is_override = self.doc.is_cache_descendant(id);
+        let override_target = self.doc.cache_override_path(id);
+        let is_override = override_target.is_some();
         let original = node.text.clone();
         self.selection = vec![id];
         self.text_edit = Some(TextEditSession {
@@ -82,6 +88,7 @@ impl CraftApp {
             original,
             is_new: is_new && !is_override,
             is_override,
+            override_target,
             snapshot,
         });
         self.status = if is_override {
@@ -123,11 +130,27 @@ impl CraftApp {
             let id = session.id;
             let buffer = session.buffer.clone();
             if session.is_override {
-                // One Text override, one undo (§9). The session
-                // snapshot predates the edit and the document was
-                // not mutated while editing, so apply_cache_override's
-                // own snapshot is that same pre-edit state.
-                if !self.apply_cache_override(OverrideValue::Text(buffer), "Text") {
+                // One Text override, one undo (§9), addressed to
+                // the owner/path captured at session start (Sol
+                // PR32 P2) — selection may have moved since. The
+                // session snapshot predates the edit and the
+                // document was not mutated while editing, so
+                // apply_cache_override_at's own snapshot is that
+                // same pre-edit state.
+                let Some((owner, path)) = session.override_target.clone() else {
+                    // Unreachable by construction (is_override is
+                    // derived from the captured target); refuse
+                    // rather than guess a node from selection.
+                    if let Some(s) = &mut self.text_edit {
+                        s.marked = marked;
+                    }
+                    self.status =
+                        "Text override refused: session target lost — Esc to cancel".to_string();
+                    cx.notify();
+                    return false;
+                };
+                if !self.apply_cache_override_at(owner, &path, OverrideValue::Text(buffer), "Text")
+                {
                     if let Some(s) = &mut self.text_edit {
                         s.marked = marked;
                     }
@@ -182,6 +205,18 @@ impl CraftApp {
         // Hug container resizes once on commit (RFC §7), one undo.
         self.relayout(cx);
         cx.notify();
+        true
+    }
+
+    /// Finish any inline session before a chrome/target-navigation
+    /// action moves selection or mutates the instance (Sol PR32
+    /// P2). Returns false when the commit was refused: the session
+    /// stays open and the caller must not proceed.
+    pub(crate) fn finish_inline_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.text_edit.is_some() && !self.commit_text_edit(cx) {
+            cx.notify();
+            return false;
+        }
         true
     }
 

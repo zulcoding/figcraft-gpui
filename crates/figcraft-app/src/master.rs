@@ -507,8 +507,22 @@ impl CraftApp {
             self.status = "Select a node inside an instance to override it".to_string();
             return false;
         };
+        self.apply_cache_override_at(owner, &path, value, label)
+    }
+
+    /// Apply one override to an explicitly captured `(owner, path)`
+    /// (Sol PR32 P2): the inline text session commits through here
+    /// with the identity captured when it opened, never through
+    /// whatever the selection happens to be at commit time.
+    pub(crate) fn apply_cache_override_at(
+        &mut self,
+        owner: u64,
+        path: &[OverrideSegment],
+        value: OverrideValue,
+        label: &str,
+    ) -> bool {
         let snapshot = self.doc.clone();
-        match self.doc.set_override(owner, &path, value) {
+        match self.doc.set_override(owner, path, value) {
             SetOverrideOutcome::Set => {
                 self.history.push_snapshot(snapshot);
                 self.prune_selection();
@@ -527,8 +541,47 @@ impl CraftApp {
         }
     }
 
+    /// Explicitly pin the displayed cache text as an override
+    /// (Sol PR32 P3): equal-to-master text is a real override the
+    /// editors cannot express, because an untouched commit is a
+    /// no-op. This action — and only this action — stores the
+    /// current value even when it equals the master's, so later
+    /// master edits no longer change this instance's label.
+    pub(crate) fn pin_cache_text_override(&mut self, cx: &mut Context<Self>) {
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
+        self.flush_active_field();
+        let Some(sel) = self.single_selection() else {
+            cx.notify();
+            return;
+        };
+        let Some(node) = self.doc.find(sel) else {
+            cx.notify();
+            return;
+        };
+        if node.kind != NodeKind::Text || node.instance.is_some() {
+            self.status = "Select a text node inside an instance to pin its text".to_string();
+            cx.notify();
+            return;
+        }
+        if self.cache_field_overridden(OverrideKind::Text) {
+            self.status = "Text already pinned by an override".to_string();
+            cx.notify();
+            return;
+        }
+        let text = node.text.clone();
+        if self.apply_cache_override(OverrideValue::Text(text), "Text (pinned)") {
+            self.status = "Text pinned — master edits will not change this instance".to_string();
+        }
+        cx.notify();
+    }
+
     /// Per-field reset for the selected cache node (§7.4).
     pub(crate) fn reset_cache_override(&mut self, kind: OverrideKind, cx: &mut Context<Self>) {
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
         self.flush_active_field();
         let Some(sel) = self.single_selection() else {
             return;
@@ -556,6 +609,9 @@ impl CraftApp {
         kind: OverrideKind,
         cx: &mut Context<Self>,
     ) {
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
         self.flush_active_field();
         let snapshot = self.doc.clone();
         if self.doc.reset_override(owner, &path, kind) {
@@ -571,6 +627,9 @@ impl CraftApp {
     /// Reset every override on the selected instance (or on the
     /// owner of the selected cache node), §13.
     pub(crate) fn reset_all_overrides_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
         self.flush_active_field();
         let Some(owner) = self.selected_instance_owner() else {
             self.status = "Select an instance to reset its overrides".to_string();
@@ -592,6 +651,9 @@ impl CraftApp {
     /// Detach the selected instance into a plain frame (§9.3),
     /// baking overrides into authored children.
     pub(crate) fn detach_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
         self.flush_active_field();
         let Some(owner) = self.selected_instance_owner() else {
             self.status = "Select an instance to detach".to_string();
@@ -613,6 +675,9 @@ impl CraftApp {
     /// Swap the selected instance to another component (§7.5):
     /// overrides drop, count surfaced in the status line.
     pub(crate) fn swap_selection_component(&mut self, component: u64, cx: &mut Context<Self>) {
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
         self.flush_active_field();
         let Some(owner) = self.selected_instance_owner() else {
             self.status = "Select an instance to swap".to_string();
@@ -663,6 +728,12 @@ impl CraftApp {
     /// Select a cache node of an instance (Properties target list):
     /// enters instance context without touching the document.
     pub(crate) fn select_cache_node(&mut self, cache_id: u64, cx: &mut Context<Self>) {
+        // Target navigation (Sol PR32 P2): finish any inline edit
+        // against its captured node BEFORE selection moves; a
+        // refused commit keeps the session and the selection.
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
         self.flush_active_field();
         if self.doc.is_cache_descendant(cache_id) {
             self.selection = vec![cache_id];

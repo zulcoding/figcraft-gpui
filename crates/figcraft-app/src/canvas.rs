@@ -190,10 +190,17 @@ impl CraftApp {
                         return;
                     }
                     if ev.modifiers.shift {
-                        if self.selection.contains(&hit) {
-                            self.selection.retain(|&i| i != hit);
+                        // Multi-selection is authored-only (Sol
+                        // PR32 P2, same invariant as Layers):
+                        // normalize the existing selection and
+                        // toggle the authored identity, never a
+                        // cache descendant.
+                        self.normalize_selection_to_authored();
+                        let toggle = owner.unwrap_or(raw_hit);
+                        if self.selection.contains(&toggle) {
+                            self.selection.retain(|&i| i != toggle);
                         } else {
-                            self.selection.push(hit);
+                            self.selection.push(toggle);
                         }
                     } else if !self.selection.contains(&hit) {
                         self.selection = vec![hit];

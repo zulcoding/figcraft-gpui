@@ -2498,3 +2498,225 @@ fn cache_selection_guards_ui(cx: &mut TestAppContext) {
             .all(|&id| !app.doc.is_cache_descendant(id)));
     });
 }
+
+#[gpui::test]
+fn inline_override_commits_to_captured_node_on_target_navigation(cx: &mut TestAppContext) {
+    // Sol PR32 P2: start inline-editing cache label A, then click
+    // label B in the Properties override-target list
+    // (select_cache_node). The edit must land on A, B stays
+    // untouched, and selection ends on B. Same for a Layers click
+    // while editing B.
+    let mut doc = Document::new();
+    let frame = doc.create(NodeKind::Frame, 100.0, 80.0, 220.0, 90.0);
+    doc.find_mut(frame).unwrap().name = "Card".into();
+    let a = doc
+        .create_child(frame, NodeKind::Text, 112.0, 92.0, 80.0, 20.0)
+        .unwrap();
+    doc.set_text(a, "Alpha");
+    let b = doc
+        .create_child(frame, NodeKind::Text, 112.0, 120.0, 80.0, 20.0)
+        .unwrap();
+    doc.set_text(b, "Beta");
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let depth = app.history.undo_depth();
+        let label_a = app.doc.find(frame).unwrap().children[0].id;
+        let label_b = app.doc.find(frame).unwrap().children[1].id;
+
+        // Double-click A (inline override session), retype, then
+        // navigate to B through the override-target action.
+        let mut dbl_a = down(120.0, 100.0);
+        dbl_a.click_count = 2;
+        app.canvas_mouse_down(&dbl_a, window, cx);
+        assert!(app.text_edit.is_some(), "inline session on A opens");
+        assert_eq!(app.selection, vec![label_a]);
+        app.on_key_down(&ctrl_key("a"), window, cx);
+        type_text(app, window, cx, "Edited");
+        app.select_cache_node(label_b, cx);
+        assert!(app.text_edit.is_none(), "navigation finishes the session");
+        assert_eq!(app.selection, vec![label_b], "selection ends on B");
+        assert_eq!(
+            app.doc.find(frame).unwrap().children[0].text,
+            "Edited",
+            "buffer commits to captured A, not to B"
+        );
+        assert_eq!(app.doc.find(frame).unwrap().children[1].text, "Beta");
+        assert_eq!(app.history.undo_depth(), depth + 1, "one undo entry");
+        // §13 dot set (one traversal): A dotted, B not.
+        let dotted = app.overridden_cache_ids();
+        assert!(dotted.contains(&label_a) && !dotted.contains(&label_b));
+
+        // Reverse route: edit B inline, click A's Layers row.
+        let mut dbl_b = down(120.0, 128.0);
+        dbl_b.click_count = 2;
+        app.canvas_mouse_down(&dbl_b, window, cx);
+        assert!(app.text_edit.is_some(), "inline session on B opens");
+        app.on_key_down(&ctrl_key("a"), window, cx);
+        type_text(app, window, cx, "Bravo");
+        app.layer_row_click(label_a, false, 1, window, cx);
+        assert!(app.text_edit.is_none());
+        assert_eq!(
+            app.selection,
+            vec![frame],
+            "plain Layers cache click selects the instance"
+        );
+        assert_eq!(app.doc.find(frame).unwrap().children[0].text, "Edited");
+        assert_eq!(app.doc.find(frame).unwrap().children[1].text, "Bravo");
+        assert_eq!(app.history.undo_depth(), depth + 2);
+        let dotted = app.overridden_cache_ids();
+        assert!(dotted.contains(&label_a) && dotted.contains(&label_b));
+    });
+}
+
+#[gpui::test]
+fn layers_shift_click_normalizes_existing_cache_selection(cx: &mut TestAppContext) {
+    // Sol PR32 P2: double-click a cache row (instance context),
+    // then Shift-click an unrelated authored row — the existing
+    // cache id must normalize to its instance (deduped), never
+    // ride along in a mixed multi-selection.
+    let (mut doc, frame, _label) = component_doc();
+    let rect = doc.create(NodeKind::Rectangle, 400.0, 80.0, 60.0, 40.0);
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let label_cache = app.doc.find(frame).unwrap().children[0].id;
+
+        app.layer_row_click(label_cache, false, 2, window, cx);
+        assert_eq!(app.selection, vec![label_cache], "instance context");
+        app.layer_row_click(rect, true, 1, window, cx);
+        assert_eq!(
+            app.selection,
+            vec![frame, rect],
+            "cache normalized to instance before toggle"
+        );
+        assert!(app
+            .selection
+            .iter()
+            .all(|&id| !app.doc.is_cache_descendant(id)));
+
+        // Toggle rect back off, then Shift-click the instance row
+        // from instance context: normalize-then-toggle empties it
+        // instead of selecting [cache, instance].
+        app.layer_row_click(rect, true, 1, window, cx);
+        assert_eq!(app.selection, vec![frame]);
+        app.layer_row_click(label_cache, false, 2, window, cx);
+        assert_eq!(app.selection, vec![label_cache]);
+        app.layer_row_click(frame, true, 1, window, cx);
+        assert!(app.selection.is_empty(), "got {:?}", app.selection);
+
+        // Duplicated/stale pre-existing selection dedupes too.
+        app.selection = vec![label_cache, label_cache, frame, 999_999];
+        app.layer_row_click(rect, true, 1, window, cx);
+        assert_eq!(app.selection, vec![frame, rect]);
+
+        // Canvas Shift-click obeys the same invariant.
+        app.layer_row_click(label_cache, false, 2, window, cx);
+        assert_eq!(app.selection, vec![label_cache]);
+        app.canvas_mouse_down(&down_shift(430.0, 100.0), window, cx);
+        app.canvas_mouse_up(&up(430.0, 100.0), window, cx);
+        assert_eq!(app.selection, vec![frame, rect]);
+        assert!(app
+            .selection
+            .iter()
+            .all(|&id| !app.doc.is_cache_descendant(id)));
+    });
+}
+
+#[gpui::test]
+fn pin_current_text_override_survives_master_edit(cx: &mut TestAppContext) {
+    // Sol PR32 P3: untouched focus/blur (Properties and inline)
+    // and even retyping the same text record nothing; the
+    // explicit Pin action stores equal-to-master text, which then
+    // survives a master edit while a sibling instance follows.
+    let (doc, frame, _label) = component_doc();
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let comp = app.doc.components[0].id;
+        let variant = app.doc.components[0].default_variant;
+        let master_label = app.doc.components[0].variants[0].root.children[0].id;
+        app.insert_instance_of(comp, cx);
+        let second = app.selection[0];
+        let depth = app.history.undo_depth();
+        let label_cache = app.doc.find(frame).unwrap().children[0].id;
+        let overrides = |app: &CraftApp| {
+            app.doc
+                .find(frame)
+                .unwrap()
+                .instance
+                .as_ref()
+                .unwrap()
+                .overrides
+                .len()
+        };
+
+        app.select_cache_node(label_cache, cx);
+        // Untouched Properties focus/blur: no-op.
+        app.activate_field(FieldId::Text, window, cx);
+        app.flush_active_field();
+        assert_eq!(app.active_field, None);
+        assert_eq!(overrides(app), 0, "untouched blur pins nothing");
+        assert_eq!(app.history.undo_depth(), depth);
+        // Retyping the identical text: still no override (the
+        // editors short-circuit; pinning is the explicit action).
+        app.activate_field(FieldId::Text, window, cx);
+        type_text(app, window, cx, "Hello");
+        app.field_key_down(FieldId::Text, &key("enter"), window, cx);
+        assert_eq!(overrides(app), 0);
+        assert_eq!(app.history.undo_depth(), depth);
+        // Untouched inline session: no-op.
+        let mut dbl = down(120.0, 100.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        assert!(app.text_edit.is_some());
+        app.on_key_down(&key("enter"), window, cx);
+        assert!(app.text_edit.is_none());
+        assert_eq!(overrides(app), 0, "untouched inline commit pins nothing");
+        assert_eq!(app.history.undo_depth(), depth);
+
+        // Explicit pin of the equal-to-master value.
+        app.select_cache_node(label_cache, cx);
+        app.pin_cache_text_override(cx);
+        assert_eq!(overrides(app), 1, "pin stores Hello == master");
+        assert_eq!(app.history.undo_depth(), depth + 1, "one undo entry");
+        assert!(app.cache_field_overridden(OverrideKind::Text));
+        assert!(app.overridden_cache_ids().contains(&label_cache));
+        let (owner, path) = app.doc.cache_override_path(label_cache).unwrap();
+        assert_eq!(owner, frame);
+        assert_eq!(
+            app.doc.override_value(owner, &path, OverrideKind::Text),
+            Some(OverrideValue::Text("Hello".to_string()))
+        );
+        // Pinning again is a no-op.
+        app.pin_cache_text_override(cx);
+        assert_eq!(overrides(app), 1);
+        assert_eq!(app.history.undo_depth(), depth + 1);
+
+        // Master edit: pinned instance keeps Hello, sibling follows.
+        app.enter_master(comp, variant, cx);
+        assert!(app.in_master());
+        app.master_selection = vec![master_label];
+        app.activate_field(FieldId::Text, window, cx);
+        type_text(app, window, cx, "World");
+        app.field_key_down(FieldId::Text, &key("enter"), window, cx);
+        app.on_key_down(&key("escape"), window, cx);
+        assert!(!app.in_master());
+        assert_eq!(
+            app.doc.find(frame).unwrap().children[0].text,
+            "Hello",
+            "pinned text survives the master edit"
+        );
+        assert_eq!(
+            app.doc.find(second).unwrap().children[0].text,
+            "World",
+            "unpinned sibling follows the master"
+        );
+    });
+}

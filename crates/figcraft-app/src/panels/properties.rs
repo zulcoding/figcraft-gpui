@@ -790,6 +790,12 @@ impl CraftApp {
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
+                                        // Navigation finishes any
+                                        // inline edit first (Sol
+                                        // PR32 P2).
+                                        if !this.finish_inline_edit(cx) {
+                                            return;
+                                        }
                                         this.flush_active_field();
                                         this.selection = vec![owner];
                                         cx.notify();
@@ -852,6 +858,23 @@ impl CraftApp {
                     if is_cache && self.cache_field_overridden(OverrideKind::Text) {
                         panel =
                             panel.child(self.override_reset_row(OverrideKind::Text, "Text", cx));
+                    } else if is_cache {
+                        // Explicit pin (Sol PR32 P3): store the
+                        // displayed text as an override even when
+                        // it equals the master's — untouched
+                        // focus/blur stays a no-op, this button is
+                        // the only equal-to-master pin.
+                        panel = panel.child(
+                            self.segmented(
+                                "pin-text-override".to_string(),
+                                "📌 Pin current text",
+                                false,
+                                true,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pin_cache_text_override(cx);
+                            })),
+                        );
                     }
                     panel = panel.child(self.labeled_field("Font", FieldId::FontSize, cx));
                     if is_cache && self.cache_field_overridden(OverrideKind::FontSize) {
