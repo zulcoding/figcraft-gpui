@@ -579,9 +579,15 @@ impl CraftApp {
                 self.status = "Create component refused: resolve failed".to_string();
             }
             None => {
-                self.status =
+                self.status = if self.doc.is_instance(id)
+                    || self.doc.is_cache_descendant(id)
+                    || self.doc.find(id).map(|n| n.kind) != Some(NodeKind::Frame)
+                {
                     "Create component needs a plain frame (not an instance or cache node)"
-                        .to_string();
+                        .to_string()
+                } else {
+                    "Create component refused: component caps or id allocator".to_string()
+                };
             }
         }
         cx.notify();

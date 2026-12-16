@@ -1528,19 +1528,33 @@ impl Document {
             root.offset = None;
             author(&mut root, &mut next_key, &mut alloc, false, (0.0, 0.0));
             let _ = root_freeform;
-            // Normalize root to origin: translate the whole authored
-            // subtree so cached coords stay parent+offset (Gemini
-            // PR30 P1: otherwise canonicalize rewrites offsets).
-            fn shift(node: &mut Node, dx: f32, dy: f32) {
-                node.x += dx;
-                node.y += dy;
+            // Normalize root to origin, rebuilding local cached
+            // coords from authoritative offsets in f64 (Dot PR30
+            // P2: subtracting rounded absolute f32 coords loses
+            // small offsets at large origins; canonicalize would
+            // then overwrite the valid offset). Nodes without an
+            // offset (auto-layout children) keep their relative
+            // delta; the solver recomputes them on resolve.
+            fn normalize(node: &mut Node, new_xy: (f64, f64), orig_parent: (f64, f64)) {
+                let orig = (node.x as f64, node.y as f64);
+                node.x = new_xy.0 as f32;
+                node.y = new_xy.1 as f32;
                 if node.instance.is_none() {
                     for child in &mut node.children {
-                        shift(child, dx, dy);
+                        let child_new = match child.offset {
+                            Some(o) => (new_xy.0 + o.x as f64, new_xy.1 + o.y as f64),
+                            None => (
+                                new_xy.0 + (child.x as f64 - orig.0),
+                                new_xy.1 + (child.y as f64 - orig.1),
+                            ),
+                        };
+                        let _ = orig_parent;
+                        normalize(child, child_new, orig);
                     }
                 }
             }
-            shift(&mut root, -root_x, -root_y);
+            let _ = (root_x, root_y);
+            normalize(&mut root, (0.0, 0.0), (0.0, 0.0));
             let (fill, layout) = (root.fill, root.layout);
             doc.components.push(ComponentDef {
                 id: component_id,
@@ -3179,6 +3193,29 @@ mod tests {
         let inst2 = free2.insert_instance(fcomp, 300.0, 80.0).unwrap();
         let child2 = &free2.find(inst2).unwrap().children[0];
         assert_eq!((child2.x, child2.y), (312.0, 92.0));
+
+        // Large origin + small offset precision (Dot P2).
+        let mut big = Document::new();
+        let bf = big.create(NodeKind::Frame, 1_000_000.0, 80.0, 160.0, 48.0);
+        let bc = big
+            .create_child(bf, NodeKind::Rectangle, 1_000_000.0, 92.0, 16.0, 16.0)
+            .unwrap();
+        big.find_mut(bc).unwrap().offset = Some(crate::Point {
+            x: 0.03125,
+            y: 12.0,
+        });
+        let bcomp = big.create_component_from_frame(bf).unwrap();
+        assert_eq!(
+            big.components[0].variants[0].root.children[0]
+                .offset
+                .unwrap()
+                .x,
+            0.03125
+        );
+        let bjson = big.to_json().unwrap();
+        let mut bback = Document::from_json(&bjson).unwrap();
+        let binst = bback.insert_instance(bcomp, 0.0, 0.0).unwrap();
+        assert_eq!(bback.find(binst).unwrap().children[0].x, 0.03125);
 
         // Round-trip byte-stable.
         let json = doc.to_json().unwrap();
