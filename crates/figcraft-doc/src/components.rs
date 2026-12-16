@@ -1539,6 +1539,9 @@ impl Document {
                 let orig = (node.x as f64, node.y as f64);
                 node.x = new_xy.0 as f32;
                 node.y = new_xy.1 as f32;
+                // Children derive from the stored (rounded) origin,
+                // matching canonicalize (Dot PR30 re-review P2).
+                let new_xy = (node.x as f64, node.y as f64);
                 if node.instance.is_none() {
                     for child in &mut node.children {
                         let child_new = match child.offset {
@@ -3216,6 +3219,33 @@ mod tests {
         let mut bback = Document::from_json(&bjson).unwrap();
         let binst = bback.insert_instance(bcomp, 0.0, 0.0).unwrap();
         assert_eq!(bback.find(binst).unwrap().children[0].x, 0.03125);
+
+        // Nested freeform through auto-layout boundary (Dot P2).
+        let mut nest = Document::new();
+        let nf = nest.create(NodeKind::Frame, 1_000_000.0, 80.0, 200.0, 80.0);
+        let na = nest
+            .create_child(nf, NodeKind::Frame, 1_000_000.0, 80.0, 100.0, 60.0)
+            .unwrap();
+        nest.find_mut(na).unwrap().layout = Some(auto_h(0.0, 16.0));
+        nest.find_mut(na).unwrap().offset = Some(crate::Point {
+            x: 0.00000095367431640625, // 2^-20
+            y: 0.0,
+        });
+        let ng = nest
+            .create_child(na, NodeKind::Frame, 1_000_016.0, 96.0, 60.0, 40.0)
+            .unwrap();
+        let nleaf = nest
+            .create_child(ng, NodeKind::Rectangle, 1_000_016.0, 96.0, 10.0, 10.0)
+            .unwrap();
+        nest.find_mut(nleaf).unwrap().offset = Some(crate::Point {
+            x: 0.00000095367431640625,
+            y: 0.0,
+        });
+        nest.create_component_from_frame(nf).unwrap();
+        let njson = nest.to_json().unwrap();
+        let nback = Document::from_json(&njson).unwrap();
+        let leaf = &nback.components[0].variants[0].root.children[0].children[0].children[0];
+        assert_eq!(leaf.offset.unwrap().x, 0.00000095367431640625);
 
         // Round-trip byte-stable.
         let json = doc.to_json().unwrap();
