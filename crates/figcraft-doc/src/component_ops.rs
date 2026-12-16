@@ -1370,33 +1370,39 @@ impl Document {
             self.next_id = end;
             start
         };
-        fn author_canvas(node: &mut Node, parent: (f32, f32), cursor: &mut u64) {
+        fn author_canvas(node: &mut Node, parent: (f32, f32), parent_auto: bool, cursor: &mut u64) {
             node.id = *cursor;
             *cursor += 1;
             node.key = 0;
             // Freeform children in a component (v2) document require
             // offset intent; cache x/y are absolute, so store the
             // parent-relative offset the validator/solver expect.
-            node.offset = Some(Point {
-                x: (node.x - parent.0).clamp(-2e6, 2e6),
-                y: (node.y - parent.1).clamp(-2e6, 2e6),
-            });
+            node.offset = if parent_auto {
+                None // managed child: flow position is intent
+            } else {
+                Some(Point {
+                    x: (node.x - parent.0).clamp(-2e6, 2e6),
+                    y: (node.y - parent.1).clamp(-2e6, 2e6),
+                })
+            };
             // A still-linked nested instance keeps its cache as-is;
             // resolve reuses those ids instead of churning fresh ones.
             if node.instance.is_some() {
                 return;
             }
             let pos = (node.x, node.y);
+            let auto = node.layout.is_some();
             for child in &mut node.children {
-                author_canvas(child, pos, cursor);
+                author_canvas(child, pos, auto, cursor);
             }
         }
         let Some(node) = self.find_mut(id) else {
             return false;
         };
         let pos = (node.x, node.y);
+        let auto = node.layout.is_some();
         for child in &mut node.children {
-            author_canvas(child, pos, &mut cursor);
+            author_canvas(child, pos, auto, &mut cursor);
         }
         node.instance = None;
         node.key = 0;
