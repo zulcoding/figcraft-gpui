@@ -79,8 +79,14 @@ archive `VERSION` file. It does not publish anything.
   reorder/resize interactions. Forward compatibility is not
   promised: pre-PR20 binaries show v2 geometry from cache but drop
   layout intent if they re-save.
-- No components/variants, vector pen, prototyping,
-  multiplayer, or `.fig` import.
+- Components model (RFC 0002, PR29): definition registry,
+  instances with materialized expansion cache, overrides and
+  variants serialize as schema v2 (minimum reader version).
+  Pre-PR29 binaries open component files as static expanded
+  frames and drop component intent if they re-save; component
+  editing UI lands in PR31–PR33, and intermediate builds reject
+  operations that would corrupt a component document. No vector
+  pen, prototyping, multiplayer, or `.fig` import.
 - PNG export supports 1x/2x/3x, alpha/solid background, and
   selection/frame scope; no font installed ⇒ blank text in PNG.
 - IME composition (canvas + Properties fields) is implemented via

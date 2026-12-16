@@ -229,6 +229,12 @@ fn measure(node: &Node, measurer: &dyn TextMeasurer) -> Measured {
     }
 }
 
+/// Intrinsic contribution of a node (measure phase only), for
+/// component hug-extent materialization (RFC 0002 §8.2).
+pub(crate) fn intrinsic_size(node: &Node, measurer: &dyn TextMeasurer) -> (f64, f64) {
+    measure(node, measurer).intrinsic
+}
+
 /// Effective resolved size when no parent allocation applies (top-level
 /// or freeform child): dormant Fill and unsupported Hug are Fixed at
 /// stored size; active Hug (auto frame/text) is intrinsic (§5.2).
@@ -440,6 +446,11 @@ impl Document {
     /// preserved (dormant Hug/Fill activates); child offsets clear.
     /// Returns false for non-frames / already-auto frames.
     pub fn enable_auto_layout(&mut self, id: u64) -> bool {
+        // RFC 0002 §9: instance layout is master intent (root
+        // projection); cache nodes are never edited directly.
+        if self.is_instance(id) || self.is_cache_descendant(id) {
+            return false;
+        }
         let Some(node) = self.find_mut(id) else {
             return false;
         };
@@ -466,6 +477,9 @@ impl Document {
     }
 
     pub fn disable_auto_layout_with(&mut self, id: u64, measurer: &dyn TextMeasurer) -> bool {
+        if self.is_instance(id) || self.is_cache_descendant(id) {
+            return false;
+        }
         let Some(frame) = self.find(id) else {
             return false;
         };
@@ -505,7 +519,8 @@ impl Document {
                 x: (f64::from(child.x) - fx) as f32,
                 y: (f64::from(child.y) - fy) as f32,
             });
-            let hug_supported = is_auto_frame(child) || child.kind == NodeKind::Text;
+            let hug_supported =
+                is_auto_frame(child) || child.kind == NodeKind::Text || child.instance.is_some();
             for axis in [&mut child.sizing.width, &mut child.sizing.height] {
                 match axis.mode {
                     SizeMode::Fill => *axis = AxisSizing::fixed(),
@@ -535,6 +550,9 @@ impl Document {
         {
             return false;
         }
+        if self.is_instance(id) || self.is_cache_descendant(id) {
+            return false;
+        }
         let Some(node) = self.find_mut(id) else {
             return false;
         };
@@ -551,10 +569,19 @@ impl Document {
     /// Hug is only offered for auto frames and text (§5.2). Assumes
     /// resolved cache is current. Same-mode returns false.
     pub fn set_sizing_mode(&mut self, id: u64, width_axis: bool, mode: SizeMode) -> bool {
+        if self.is_cache_descendant(id) {
+            return false;
+        }
         let Some(node) = self.find_mut(id) else {
             return false;
         };
-        if mode == SizeMode::Hug && !is_auto_frame(node) && node.kind != NodeKind::Text {
+        // Instance sizing is instance intent (RFC 0002 §8.2): Hug is
+        // offered even when the master root is non-auto (extent hug).
+        if mode == SizeMode::Hug
+            && !is_auto_frame(node)
+            && node.kind != NodeKind::Text
+            && node.instance.is_none()
+        {
             return false;
         }
         let resolved = if width_axis { node.w } else { node.h };

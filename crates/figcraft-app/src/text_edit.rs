@@ -58,7 +58,11 @@ impl CraftApp {
         let Some(node) = self.doc.find(id) else {
             return;
         };
-        if node.kind != NodeKind::Text {
+        if node.kind != NodeKind::Text || self.doc.is_cache_descendant(id) {
+            if self.doc.is_cache_descendant(id) {
+                self.status = "Text inside a component is edited via overrides (PR32)".to_string();
+                cx.notify();
+            }
             return;
         }
         let original = node.text.clone();
@@ -77,30 +81,70 @@ impl CraftApp {
     /// Commit: apply buffer once. One undo entry for the whole
     /// session (creation included for new nodes); unchanged or
     /// empty-new sessions record nothing.
-    pub(crate) fn commit_text_edit(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// Text growth is transactional (Dot PR29 P2): caps are
+    /// validated (inside `set_text`) and the document must
+    /// resolve before history is recorded. On refusal this
+    /// returns false with the session still open and the
+    /// document, selection, and history exactly as they were, so
+    /// the user can shorten the text or cancel; callers that
+    /// commit before another action must not proceed on false.
+    pub(crate) fn commit_text_edit(&mut self, cx: &mut Context<Self>) -> bool {
         // Flush any live IME composition: marked text becomes final
         // (chrome actions commit through here, so no preedit is lost
-        // or left dangling).
-        if let Some(s) = &mut self.text_edit {
-            s.marked = None;
-        }
-        let Some(session) = self.text_edit.take() else {
-            return;
+        // or left dangling). A refused commit restores the marked
+        // range (Dot PR29 P3): the session stays open, so the
+        // composition must survive exactly as it was.
+        let marked = self.text_edit.as_mut().and_then(|s| s.marked.take());
+        let Some(session) = self.text_edit.as_ref() else {
+            return true;
         };
         if session.is_new && session.buffer.is_empty() {
+            let session = self.text_edit.take().unwrap();
             self.doc.remove(session.id);
             self.prune_selection();
             self.status = "Text cancelled (empty)".to_string();
         } else if session.buffer != session.original || session.is_new {
-            self.doc.set_text(session.id, &session.input.buffer.clone());
+            let id = session.id;
+            let buffer = session.buffer.clone();
+            let pre_commit = self.doc.clone();
+            if !self.doc.set_text(id, &buffer) {
+                if let Some(s) = &mut self.text_edit {
+                    s.marked = marked;
+                }
+                self.status =
+                    "Text refused: component caps exceeded — shorten the text or Esc to cancel"
+                        .to_string();
+                cx.notify();
+                return false;
+            }
+            // Hug container resizes once on commit (RFC §7), one
+            // undo. A refused resolve rolls the whole edit back
+            // rather than recording history over stale cache.
+            if !self.relayout(cx) {
+                self.doc = pre_commit;
+                if let Some(s) = &mut self.text_edit {
+                    s.marked = marked;
+                }
+                self.status =
+                    "Text refused: resolve failed (component caps or id allocator) — Esc to cancel"
+                        .to_string();
+                cx.notify();
+                return false;
+            }
+            let session = self.text_edit.take().unwrap();
             self.history.push_snapshot(session.snapshot);
             self.status = "Text committed".to_string();
+            cx.notify();
+            return true;
         } else {
+            self.text_edit = None;
             self.status = "Text unchanged".to_string();
         }
         // Hug container resizes once on commit (RFC §7), one undo.
         self.relayout(cx);
         cx.notify();
+        true
     }
 
     /// Cancel: no document change, no undo entry; a node created by

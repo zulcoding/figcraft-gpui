@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{AxisSizing, Color, LayoutSizing, Node, NodeKind, Point, SizeMode};
+use crate::{
+    ApproxTextMeasurer, AxisSizing, Color, ComponentDef, LayoutSizing, Node, NodeKind, Point,
+    SizeMode, TextMeasurer,
+};
 
 fn legacy_schema_version() -> u32 {
     1
@@ -38,11 +41,98 @@ pub struct Document {
         skip_serializing_if = "is_legacy_schema_version"
     )]
     pub schema_version: u32,
+    /// Component definition registry (RFC 0002 §5); omitted when
+    /// empty so component-free documents serialize byte-identically
+    /// to pre-PR29 output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentDef>,
 }
 impl Default for Document {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Serialization sink that refuses to store more than `limit`
+/// bytes, so the actual output bound is enforced during
+/// serialization rather than after building an oversized string.
+struct BoundedWriter {
+    buf: Vec<u8>,
+    limit: u64,
+}
+
+impl std::io::Write for BoundedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() as u64 + bytes.len() as u64 > self.limit {
+            return Err(std::io::Error::other(format!(
+                "serialized document exceeds {} byte cap",
+                self.limit
+            )));
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Write `json` to `temp` and rename it over `path` (Dot PR29
+/// P2s). The temp file is created with `create_new` and, on Unix,
+/// mode `0o600` at creation, so the content is never readable by
+/// anyone else while it is being written — even when the file it
+/// replaces is private and the process umask is permissive. The
+/// replaced file's permissions (where there is one) are applied
+/// only after the write, before the rename; a fresh save keeps
+/// the restrictive `0o600` on Unix. Cleanup removes `temp` only
+/// when this call created it: a `create_new` collision means the
+/// file at `temp` belongs to someone else and must be preserved,
+/// never deleted.
+fn write_temp_and_rename(
+    temp: &std::path::Path,
+    path: &std::path::Path,
+    json: &str,
+) -> Result<(), std::io::Error> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // Collision or any other open failure: `temp` is not ours, so
+    // return without touching it.
+    let file = options.open(temp)?;
+    let result = write_sync_rename(file, temp, path, json);
+    if result.is_err() {
+        // `create_new` succeeded above, so this temp file is the
+        // one this call created; removing it cannot delete a
+        // pre-existing file.
+        let _ = std::fs::remove_file(temp);
+    }
+    result
+}
+
+/// Write, apply final permissions, sync, and rename an already
+/// created temp file. Split out so `?` cannot skip the caller's
+/// cleanup of the temp file it owns.
+fn write_sync_rename(
+    mut file: std::fs::File,
+    temp: &std::path::Path,
+    path: &std::path::Path,
+    json: &str,
+) -> Result<(), std::io::Error> {
+    use std::io::Write;
+    file.write_all(json.as_bytes())?;
+    // Final permissions before rename, after the content is
+    // written under the restrictive creation mode.
+    if let Ok(metadata) = std::fs::metadata(path) {
+        file.set_permissions(metadata.permissions())?;
+    }
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(temp, path)
 }
 
 impl Document {
@@ -51,13 +141,90 @@ impl Document {
             nodes: Vec::new(),
             next_id: 1,
             schema_version: 1,
+            components: Vec::new(),
         }
     }
 
-    pub(crate) fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+    /// Largest id anywhere in the document (canvas incl. cache,
+    /// component/variant/master ids), or 0 when there are none.
+    pub(crate) fn max_existing_id(&self) -> u64 {
+        let mut max = 0u64;
+        let mut stack: Vec<&Node> = self.nodes.iter().collect();
+        for def in &self.components {
+            max = max.max(def.id);
+            for variant in &def.variants {
+                max = max.max(variant.id);
+                stack.push(&variant.root);
+            }
+        }
+        while let Some(node) = stack.pop() {
+            max = max.max(node.id);
+            stack.extend(node.children.iter());
+        }
+        max
+    }
+
+    /// Checked id reservation for a growth edit needing `count`
+    /// fresh ids: returns `(start, end)` where ids are
+    /// `start..end` and `end` becomes the new `next_id`. The
+    /// allocator invariant is that allocatable ids are
+    /// `1..u64::MAX` (`u64::MAX` is the exhausted sentinel for
+    /// `next_id`, never an id) and `next_id` exceeds every
+    /// existing id. A stale/low `next_id` is repaired from the
+    /// existing maximum; exhaustion or an existing `u64::MAX` id
+    /// refuses (`None`) instead of wrapping or duplicating.
+    pub(crate) fn id_reservation(&self, count: u64) -> Option<(u64, u64)> {
+        if count == 0 {
+            return None;
+        }
+        let max_id = self.max_existing_id();
+        if max_id == u64::MAX {
+            return None;
+        }
+        let start = self.next_id.max(max_id + 1).max(1);
+        let end = start.checked_add(count)?;
+        // end == u64::MAX is the exhausted sentinel: the last id
+        // handed out is end - 1 < u64::MAX. checked_add already
+        // refused any range that would pass it.
+        Some((start, end))
+    }
+
+    /// Transactional growth edit (Dot PR29 P2): reserve `count`
+    /// ids with checked arithmetic, apply the mutation, and — for
+    /// component documents, or when `force_validate` says the
+    /// payload itself carries component data — validate the
+    /// tentative document against the §6.2 caps before committing
+    /// it. Any refusal (allocator exhausted, cap exceeded,
+    /// `apply` returning `None`) leaves `self` completely
+    /// untouched, including `next_id`. `apply` receives the
+    /// working document (a clone on the validated path) and the
+    /// first reserved id, and must itself be atomic after the
+    /// caller's preflight.
+    pub(crate) fn apply_growth<T>(
+        &mut self,
+        count: u64,
+        force_validate: bool,
+        apply: impl FnOnce(&mut Document, u64) -> Option<T>,
+    ) -> Option<T> {
+        let (start, end) = self.id_reservation(count)?;
+        if force_validate || self.has_components() {
+            let mut candidate = self.clone();
+            candidate.next_id = end;
+            let out = apply(&mut candidate, start)?;
+            crate::components::validate_component_document(&candidate).ok()?;
+            *self = candidate;
+            Some(out)
+        } else {
+            let old_next_id = self.next_id;
+            self.next_id = end;
+            match apply(self, start) {
+                Some(out) => Some(out),
+                None => {
+                    self.next_id = old_next_id;
+                    None
+                }
+            }
+        }
     }
 
     fn default_name(&self, kind: NodeKind) -> String {
@@ -65,16 +232,24 @@ impl Document {
         format!("{} {}", kind.label(), count)
     }
 
-    /// Create a top-level node and return its id.
+    /// Create a top-level node and return its id, or 0 (never a
+    /// valid id) when the edit is refused: the id allocator is
+    /// exhausted, or — on a component document — the new node
+    /// would break the §6.2 caps. Refusal mutates nothing.
     pub fn create(&mut self, kind: NodeKind, x: f32, y: f32, w: f32, h: f32) -> u64 {
-        let name = self.default_name(kind);
-        let id = self.alloc_id();
-        self.nodes.push(Node::new(id, kind, name, x, y, w, h));
-        id
+        self.apply_growth(1, false, |doc, id| {
+            let name = doc.default_name(kind);
+            doc.nodes.push(Node::new(id, kind, name, x, y, w, h));
+            Some(id)
+        })
+        .unwrap_or(0)
     }
 
     /// Create a child node inside the frame `parent_id`. Returns the new
-    /// id, or `None` if the parent does not exist or is not a frame.
+    /// id, or `None` if the parent does not exist or is not a frame,
+    /// the allocator is exhausted, or — on a component document —
+    /// inserting the node would break the §6.2 caps. Refusal
+    /// mutates nothing (including `next_id`).
     pub fn create_child(
         &mut self,
         parent_id: u64,
@@ -84,21 +259,26 @@ impl Document {
         w: f32,
         h: f32,
     ) -> Option<u64> {
-        let name = self.default_name(kind);
-        let id = self.alloc_id();
-        let parent = self.find_mut(parent_id)?;
-        if parent.kind != NodeKind::Frame {
+        // RFC 0002 §9: structure inside an instance is the master's.
+        if self.is_instance(parent_id) || self.is_cache_descendant(parent_id) {
             return None;
         }
-        let mut node = Node::new(id, kind, name, x, y, w, h);
-        if parent.layout.is_none() {
-            node.offset = Some(Point {
-                x: x - parent.x,
-                y: y - parent.y,
-            });
+        if self.find(parent_id).map(|p| p.kind) != Some(NodeKind::Frame) {
+            return None;
         }
-        parent.children.push(node);
-        Some(id)
+        self.apply_growth(1, false, |doc, id| {
+            let name = doc.default_name(kind);
+            let parent = doc.find_mut(parent_id)?;
+            let mut node = Node::new(id, kind, name, x, y, w, h);
+            if parent.layout.is_none() {
+                node.offset = Some(Point {
+                    x: x - parent.x,
+                    y: y - parent.y,
+                });
+            }
+            parent.children.push(node);
+            Some(id)
+        })
     }
 
     /// Depth-first list of all nodes (parents before children).
@@ -148,8 +328,12 @@ impl Document {
         walk(&mut self.nodes, id)
     }
 
-    /// Remove a node (and its subtree) from the document.
+    /// Remove a node (and its subtree) from the document. Cache
+    /// descendants are not removable (RFC 0002 §9); instances are.
     pub fn remove(&mut self, id: u64) -> Option<Node> {
+        if self.is_cache_descendant(id) {
+            return None;
+        }
         fn walk(nodes: &mut Vec<Node>, id: u64) -> Option<Node> {
             let mut i = 0;
             while i < nodes.len() {
@@ -171,7 +355,8 @@ impl Document {
     /// resolved cache of its subtree. Managed children are owned by
     /// their parent layout: rejected (false, no mutation).
     pub fn move_node(&mut self, id: u64, dx: f32, dy: f32) -> bool {
-        if !dx.is_finite() || !dy.is_finite() || self.is_managed(id) {
+        if !dx.is_finite() || !dy.is_finite() || self.is_managed(id) || self.is_cache_descendant(id)
+        {
             return false;
         }
         let parent = self
@@ -208,7 +393,7 @@ impl Document {
     /// hot path), updating position intent for each delta root.
     /// Managed roots are skipped (align/distribute reject earlier).
     pub fn move_nodes(&mut self, deltas: &std::collections::HashMap<u64, (f32, f32)>) -> bool {
-        if deltas.is_empty() {
+        if deltas.is_empty() || deltas.keys().any(|&id| self.is_cache_descendant(id)) {
             return false;
         }
         // Parent layout/origin index for intent updates.
@@ -294,6 +479,9 @@ impl Document {
 
     /// Set a node's rect (position + size), clamped to a minimum of 1pt.
     pub fn set_rect(&mut self, id: u64, x: f32, y: f32, w: f32, h: f32) {
+        if self.is_cache_descendant(id) {
+            return;
+        }
         if let Some(n) = self.find_mut(id) {
             n.x = x;
             n.y = y;
@@ -317,6 +505,9 @@ impl Document {
         orig_offset: Option<Point>,
         orig_sizing: LayoutSizing,
     ) -> bool {
+        if self.is_cache_descendant(id) {
+            return false;
+        }
         let (x, y, w, h) = target;
         if ![x, y, w, h].iter().all(|v| v.is_finite())
             || !(1.0..=1e6).contains(&w)
@@ -402,7 +593,7 @@ impl Document {
     /// domain-preflighted atomically. Managed x/y is layout-owned;
     /// w/h only change on effectively-Fixed axes.
     pub fn set_rect_axis_intent(&mut self, id: u64, axis: RectAxis, value: f32) -> RectEdit {
-        if !value.is_finite() {
+        if !value.is_finite() || self.is_cache_descendant(id) {
             return RectEdit::Rejected;
         }
         let parent = self
@@ -462,8 +653,9 @@ impl Document {
                 if !(1.0..=1e6).contains(&value) {
                     return RectEdit::Rejected;
                 }
-                let hug_supported =
-                    (n.kind == NodeKind::Frame && n.layout.is_some()) || n.kind == NodeKind::Text;
+                let hug_supported = (n.kind == NodeKind::Frame && n.layout.is_some())
+                    || n.kind == NodeKind::Text
+                    || n.instance.is_some();
                 let mode = if axis == RectAxis::W {
                     n.sizing.width.mode
                 } else {
@@ -486,21 +678,94 @@ impl Document {
         }
     }
 
+    /// Fill is master intent on instances (root projection) and
+    /// cache nodes (RFC 0002 §7.3/§9): rejected there.
     pub fn set_fill(&mut self, id: u64, fill: Color) {
+        if self.is_instance(id) || self.is_cache_descendant(id) {
+            return;
+        }
         if let Some(n) = self.find_mut(id) {
             n.fill = fill;
         }
     }
 
-    pub fn set_name(&mut self, id: u64, name: &str) {
-        if let Some(n) = self.find_mut(id) {
+    /// Rename a node transactionally (Dot PR29 P2): a name is
+    /// growth (authored/expanded/serialized bytes all count it),
+    /// so on a component document the tentative document is
+    /// validated against the §6.2 caps before anything is
+    /// committed — a refusal (cache target, unknown id, or a cap
+    /// the new name would break) returns false and mutates
+    /// nothing, so callers must not record history or report
+    /// success. Instances rename like frames (only cache
+    /// descendants are master intent). Component-free documents
+    /// keep the pre-PR29 behavior. Validation runs at commit
+    /// time only, never per keystroke.
+    pub fn set_name(&mut self, id: u64, name: &str) -> bool {
+        if self.is_cache_descendant(id) {
+            return false;
+        }
+        let Some(current) = self.find(id).map(|n| n.name.as_str()) else {
+            return false;
+        };
+        if current == name {
+            return true;
+        }
+        if self.has_components() {
+            let mut candidate = self.clone();
+            let Some(n) = candidate.find_mut(id) else {
+                return false;
+            };
             n.name = name.to_string();
+            if crate::components::validate_component_document(&candidate).is_err() {
+                return false;
+            }
+            *self = candidate;
+            true
+        } else if let Some(n) = self.find_mut(id) {
+            n.name = name.to_string();
+            true
+        } else {
+            false
         }
     }
 
-    pub fn set_text(&mut self, id: u64, text: &str) {
-        if let Some(n) = self.find_mut(id) {
+    /// Set a node's text transactionally (Dot PR29 P2): text is
+    /// growth, so on a component document the tentative document
+    /// is validated against the §6.2 caps before anything is
+    /// committed — a refusal (instance/cache target, unknown id,
+    /// or a cap the new text would break, per-node or aggregate)
+    /// returns false and mutates nothing, so callers must not
+    /// record history or report success. Component-free documents
+    /// keep the pre-PR29 behavior (no component caps; the
+    /// serialized-output bound still applies at save). Validation
+    /// runs at commit time only, never per keystroke, so the
+    /// candidate clone is not on an input hot path.
+    pub fn set_text(&mut self, id: u64, text: &str) -> bool {
+        if self.is_instance(id) || self.is_cache_descendant(id) {
+            return false;
+        }
+        let Some(current) = self.find(id).map(|n| n.text.as_str()) else {
+            return false;
+        };
+        if current == text {
+            return true;
+        }
+        if self.has_components() {
+            let mut candidate = self.clone();
+            let Some(n) = candidate.find_mut(id) else {
+                return false;
+            };
             n.text = text.to_string();
+            if crate::components::validate_component_document(&candidate).is_err() {
+                return false;
+            }
+            *self = candidate;
+            true
+        } else if let Some(n) = self.find_mut(id) {
+            n.text = text.to_string();
+            true
+        } else {
+            false
         }
     }
 
@@ -586,28 +851,84 @@ impl Document {
 
     /// Serialize to pretty JSON. Canonicalizes a clone first (offset
     /// sync from current geometry, basis cleanup, derived schema
-    /// version) so stale offsets can never be written (RFC §8.1).
+    /// version, and for component documents the complete resolve
+    /// pass, RFC 0002 §10.1) so stale cache can never be written.
+    /// Geometry is resolved with the approximate measurer; see
+    /// [`Document::to_json_with`] for the app's shaped measurer.
+    /// Byte-stable round-trip is qualified to the same measurement
+    /// environment (§6.2).
     pub fn to_json(&self) -> Result<String, String> {
+        self.to_json_with(&ApproxTextMeasurer)
+    }
+
+    pub fn to_json_with(&self, measurer: &dyn TextMeasurer) -> Result<String, String> {
+        self.to_json_with_limit(measurer, crate::components::MAX_SERIALIZED_BYTES)
+    }
+
+    /// `to_json_with` with an explicit serialized-size limit
+    /// (production: the 512 MiB §6.2 cap; tests inject a small
+    /// limit instead of allocating half a gigabyte). The bound is
+    /// on the *actual* serialized output for every document —
+    /// legacy included, whose validation has no component caps to
+    /// bound it — and is enforced while serializing, so stored
+    /// output never exceeds the limit and a refusal happens
+    /// before any file is touched.
+    fn to_json_with_limit(
+        &self,
+        measurer: &dyn TextMeasurer,
+        limit: u64,
+    ) -> Result<String, String> {
         let mut doc = self.clone();
-        doc.canonicalize();
+        // A refused resolve (caps/allocator) must not serialize
+        // stale cache into a file that cannot reopen.
+        doc.canonicalize_with_checked(measurer)?;
         // Never write a document that cannot reopen (Astra B1).
-        crate::validate::validate_and_migrate(&mut doc)?;
-        serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+        // Validation only here: canonicalize already resolved with
+        // the caller's measurer, rebuilding would overwrite it.
+        crate::validate::validate_only(&mut doc)?;
+        let mut writer = BoundedWriter {
+            buf: Vec::new(),
+            limit,
+        };
+        serde_json::to_writer_pretty(&mut writer, &doc).map_err(|e| e.to_string())?;
+        String::from_utf8(writer.buf).map_err(|e| e.to_string())
     }
 
     pub fn from_json(s: &str) -> Result<Self, String> {
+        // Serialized ingestion cap (§6.2): reject before parsing so
+        // cache payload is counted before any expansion allocation.
+        if s.len() as u64 > crate::components::MAX_SERIALIZED_BYTES {
+            return Err("serialized document exceeds 512 MiB ingestion cap".into());
+        }
         let mut doc: Self = serde_json::from_str(s).map_err(|e| e.to_string())?;
         crate::validate::validate_and_migrate(&mut doc)?;
         let max = doc.flatten().iter().map(|n| n.id).max().unwrap_or(0);
-        doc.next_id = doc.next_id.max(max + 1);
+        doc.next_id = doc.next_id.max(max.saturating_add(1));
         Ok(doc)
     }
 
     /// Sync derived state with current geometry/intent: freeform-child
     /// offsets from x/y, clear offsets elsewhere, clear non-Fill basis,
-    /// derive schema_version from content.
+    /// derive schema_version from content. Component documents also
+    /// refresh root projections, strip definition caches, sort
+    /// variant props, and run the complete resolve pass (§10.1) —
+    /// but only after cap validation, so canonicalize never expands
+    /// an invalid document.
     pub fn canonicalize(&mut self) {
-        fn walk(nodes: &mut [Node], parent: Option<(bool, f64, f64)>) {
+        self.canonicalize_with(&ApproxTextMeasurer);
+    }
+
+    pub fn canonicalize_with(&mut self, measurer: &dyn TextMeasurer) {
+        let _ = self.canonicalize_with_checked(measurer);
+    }
+
+    /// Canonicalize, reporting component validation / resolve
+    /// refusal instead of silently leaving stale cache. The save
+    /// path uses this so it never writes a document whose cache
+    /// could not be rebuilt; the public wrapper keeps the old
+    /// best-effort behavior for in-memory callers.
+    fn canonicalize_with_checked(&mut self, measurer: &dyn TextMeasurer) -> Result<(), String> {
+        fn walk(nodes: &mut [Node], parent: Option<(bool, f64, f64)>, in_cache: bool) {
             for n in nodes {
                 match parent {
                     None => n.offset = None,
@@ -632,31 +953,217 @@ impl Document {
                         axis.basis = 0.0;
                     }
                 }
+                if !in_cache {
+                    // Keys live only in variant trees and cache
+                    // annotations (§10.1).
+                    n.key = 0;
+                }
+                if n.instance.is_some() && !in_cache {
+                    n.text = String::new();
+                    n.font_size = 16.0;
+                }
                 let freeform = n.layout.is_none();
                 let (wx, wy) = match (parent, n.offset) {
                     (Some((true, px, py)), Some(o)) => (px + f64::from(o.x), py + f64::from(o.y)),
                     _ => (f64::from(n.x), f64::from(n.y)),
                 };
-                walk(&mut n.children, Some((freeform, wx, wy)));
+                let child_in_cache = in_cache || n.instance.is_some();
+                walk(&mut n.children, Some((freeform, wx, wy)), child_in_cache);
             }
         }
-        walk(&mut self.nodes, None);
-        self.schema_version = if self.has_layout_payload() { 2 } else { 1 };
+        walk(&mut self.nodes, None, false);
+        let mut result = Ok(());
+        if self.has_components() {
+            self.canonicalize_definitions();
+            // Resolve only a cap-valid document (§6.2); an invalid
+            // one is left untouched for validate to reject loudly.
+            match crate::components::validate_component_document(self) {
+                Ok(_) => {
+                    if !self.resolve_with(measurer) {
+                        result = Err("component resolve refused (caps or id allocator exhausted)"
+                            .to_string());
+                    }
+                    // Resolve rewrote cache geometry; offsets inside
+                    // the cache follow the same sync rules as
+                    // authored nodes.
+                    walk(&mut self.nodes, None, false);
+                }
+                Err(e) => result = Err(e),
+            }
+        }
+        self.schema_version = if self.has_layout_payload() || self.has_components() {
+            2
+        } else {
+            1
+        };
+        result
     }
 
+    /// Definition-side canonicalization (§10.1): props sorted by axis
+    /// declaration order, nested-instance caches stripped and root
+    /// projections refreshed, authored offsets synced.
+    fn canonicalize_definitions(&mut self) {
+        // Root projections need the registry; snapshot (fill, layout)
+        // per (component, variant) first.
+        let projections: std::collections::HashMap<(u64, u64), (Color, Option<crate::AutoLayout>)> =
+            self.components
+                .iter()
+                .flat_map(|def| {
+                    def.variants
+                        .iter()
+                        .map(move |v| ((def.id, v.id), (v.root.fill, v.root.layout)))
+                })
+                .collect();
+        fn walk(
+            node: &mut Node,
+            parent: Option<(bool, f64, f64)>,
+            projections: &std::collections::HashMap<(u64, u64), (Color, Option<crate::AutoLayout>)>,
+        ) {
+            match parent {
+                None => node.offset = None,
+                Some((true, px, py)) => {
+                    fn sync(origin: f64, cached: f32, old: Option<f32>) -> f32 {
+                        match old {
+                            Some(o) if (origin + f64::from(o)) as f32 == cached => o,
+                            _ => (f64::from(cached) - origin) as f32,
+                        }
+                    }
+                    node.offset = Some(Point {
+                        x: sync(px, node.x, node.offset.map(|o| o.x)),
+                        y: sync(py, node.y, node.offset.map(|o| o.y)),
+                    });
+                }
+                Some((false, _, _)) => node.offset = None,
+            }
+            for axis in [&mut node.sizing.width, &mut node.sizing.height] {
+                if axis.mode != SizeMode::Fill {
+                    axis.basis = 0.0;
+                }
+            }
+            if let Some(inst) = &node.instance {
+                if let Some((fill, layout)) = projections.get(&(inst.component, inst.variant)) {
+                    node.fill = *fill;
+                    node.layout = *layout;
+                }
+                node.children.clear();
+                node.text = String::new();
+                node.font_size = 16.0;
+                return;
+            }
+            let freeform = node.layout.is_none();
+            let (wx, wy) = match (parent, node.offset) {
+                (Some((true, px, py)), Some(o)) => (px + f64::from(o.x), py + f64::from(o.y)),
+                _ => (f64::from(node.x), f64::from(node.y)),
+            };
+            for child in &mut node.children {
+                walk(child, Some((freeform, wx, wy)), projections);
+            }
+        }
+        for def in &mut self.components {
+            let axis_order: Vec<String> = def.axes.iter().map(|a| a.name.clone()).collect();
+            for variant in &mut def.variants {
+                variant.props.sort_by_key(|(name, _)| {
+                    axis_order
+                        .iter()
+                        .position(|a| a == name)
+                        .unwrap_or(usize::MAX)
+                });
+                walk(&mut variant.root, None, &projections);
+            }
+        }
+    }
+
+    /// Layout payload in authored state (canvas authored nodes and
+    /// definition trees; cache projections do not count on their
+    /// own). Schema version is derived from this or component
+    /// payload (§10.1).
     pub fn has_layout_payload(&self) -> bool {
-        self.flatten()
-            .iter()
-            .any(|n| n.layout.is_some() || !n.sizing.is_default() || n.offset.is_some())
+        fn authored(nodes: &[Node]) -> bool {
+            nodes.iter().any(|n| {
+                n.layout.is_some()
+                    || !n.sizing.is_default()
+                    || n.offset.is_some()
+                    || (n.instance.is_none() && authored(&n.children))
+            })
+        }
+        if authored(&self.nodes) {
+            return true;
+        }
+        self.components.iter().any(|def| {
+            def.variants.iter().any(|variant| {
+                fn walk(n: &Node) -> bool {
+                    n.layout.is_some()
+                        || !n.sizing.is_default()
+                        || n.offset.is_some()
+                        || (n.instance.is_none() && n.children.iter().any(walk))
+                }
+                walk(&variant.root)
+            })
+        })
     }
 
     pub fn save(&self, path: &std::path::Path) -> Result<(), std::io::Error> {
-        let json = self.to_json().map_err(std::io::Error::other)?;
-        std::fs::write(path, json)
+        self.save_with(path, &ApproxTextMeasurer)
+    }
+
+    pub fn save_with(
+        &self,
+        path: &std::path::Path,
+        measurer: &dyn TextMeasurer,
+    ) -> Result<(), std::io::Error> {
+        self.save_with_limit(path, measurer, crate::components::MAX_SERIALIZED_BYTES)
+    }
+
+    /// Save with an explicit serialized-size limit. The actual
+    /// output is bounded (and the document validated/resolved)
+    /// before the destination is touched, then written to a
+    /// temporary file in the same directory and renamed over the
+    /// destination, so a refused or interrupted save never
+    /// truncates the previous file (atomic-ish: rename is atomic
+    /// on the same filesystem; a symlinked destination is
+    /// replaced itself rather than followed).
+    fn save_with_limit(
+        &self,
+        path: &std::path::Path,
+        measurer: &dyn TextMeasurer,
+        limit: u64,
+    ) -> Result<(), std::io::Error> {
+        let json = self
+            .to_json_with_limit(measurer, limit)
+            .map_err(std::io::Error::other)?;
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("save path has no file name"))?
+            .to_string_lossy();
+        let dir = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        };
+        static SAVE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = dir.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
+        write_temp_and_rename(&temp, path, &json)
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self, std::io::Error> {
-        let s = std::fs::read_to_string(path)?;
+        Self::load_with_limit(path, crate::components::MAX_SERIALIZED_BYTES)
+    }
+
+    /// Load with an explicit ingestion limit. The limit is
+    /// enforced on the stream itself (`Read::take(limit + 1)`),
+    /// not on file metadata, so a file that grows after a stat,
+    /// reports a lying size, or is not a regular file still
+    /// cannot make the reader allocate past the cap (§6.2).
+    fn load_with_limit(path: &std::path::Path, limit: u64) -> Result<Self, std::io::Error> {
+        use std::io::Read;
+        let file = std::fs::File::open(path)?;
+        let mut s = String::new();
+        file.take(limit.saturating_add(1)).read_to_string(&mut s)?;
+        if s.len() as u64 > limit {
+            return Err(std::io::Error::other(format!(
+                "serialized document exceeds {limit} byte ingestion cap"
+            )));
+        }
         Self::from_json(&s).map_err(std::io::Error::other)
     }
 
@@ -761,6 +1268,265 @@ mod tests {
         let mut back = back;
         let id = back.create(NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0);
         assert!(id > 3);
+    }
+
+    #[test]
+    fn allocator_checked_no_wrap_no_duplicate_no_mutation_on_refusal() {
+        // Exhausted sentinel: refuse, never wrap to 0 or hand out
+        // u64::MAX itself, and mutate nothing.
+        let mut doc = Document::new();
+        let first = doc.create(NodeKind::Frame, 0.0, 0.0, 100.0, 100.0);
+        doc.next_id = u64::MAX;
+        let before = doc.clone();
+        assert_eq!(doc.create(NodeKind::Rectangle, 20.0, 0.0, 10.0, 10.0), 0);
+        assert_eq!(doc, before);
+        assert_eq!(
+            doc.create_child(first, NodeKind::Rectangle, 0.0, 0.0, 5.0, 5.0),
+            None,
+            "insert with exhausted allocator refused"
+        );
+        assert_eq!(doc, before);
+
+        // Last allocatable id is u64::MAX - 1; taking it moves
+        // next_id to the exhausted sentinel.
+        let mut doc = Document::new();
+        doc.next_id = u64::MAX - 1;
+        assert_eq!(
+            doc.create(NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0),
+            u64::MAX - 1
+        );
+        assert_eq!(doc.next_id, u64::MAX);
+        assert_eq!(doc.create(NodeKind::Rectangle, 20.0, 0.0, 10.0, 10.0), 0);
+        assert_eq!(doc.node_count(), 1);
+
+        // Stale/low/zero counter is repaired above every existing
+        // id instead of duplicating one.
+        let mut doc = Document::new();
+        doc.nodes.push(Node::new(
+            41,
+            NodeKind::Rectangle,
+            "existing".into(),
+            0.0,
+            0.0,
+            10.0,
+            10.0,
+        ));
+        doc.next_id = 0;
+        assert_eq!(doc.create(NodeKind::Ellipse, 20.0, 0.0, 10.0, 10.0), 42);
+        assert_eq!(doc.next_id, 43);
+
+        // An existing u64::MAX id poisons allocation entirely.
+        let mut doc = Document::new();
+        doc.nodes.push(Node::new(
+            u64::MAX,
+            NodeKind::Rectangle,
+            "poison".into(),
+            0.0,
+            0.0,
+            10.0,
+            10.0,
+        ));
+        doc.next_id = 1;
+        let before = doc.clone();
+        assert_eq!(doc.create(NodeKind::Ellipse, 20.0, 0.0, 10.0, 10.0), 0);
+        assert_eq!(doc, before);
+    }
+
+    #[test]
+    fn load_allocator_invariant_legacy() {
+        let node = |id: u64| {
+            format!(
+                r#"{{"id":{id},"kind":"Rectangle","name":"R","x":0.0,"y":0.0,"w":10.0,"h":10.0,"fill":{{"r":1,"g":2,"b":3,"a":255}},"text":"","font_size":16.0,"children":[]}}"#
+            )
+        };
+        // Stale next_id raised above the largest id.
+        let json = format!(r#"{{"nodes":[{}],"next_id":1}}"#, node(41));
+        let mut doc = Document::from_json(&json).unwrap();
+        assert_eq!(doc.next_id, 42);
+        assert_eq!(doc.create(NodeKind::Ellipse, 20.0, 0.0, 10.0, 10.0), 42);
+        // Zero next_id on an empty document repaired to 1.
+        let doc = Document::from_json(r#"{"nodes":[],"next_id":0}"#).unwrap();
+        assert_eq!(doc.next_id, 1);
+        // Largest allocatable id loads exhausted, growth refuses.
+        let json = format!(r#"{{"nodes":[{}],"next_id":1}}"#, node(u64::MAX - 1));
+        let mut doc = Document::from_json(&json).unwrap();
+        assert_eq!(doc.next_id, u64::MAX);
+        assert_eq!(doc.create(NodeKind::Ellipse, 20.0, 0.0, 10.0, 10.0), 0);
+        // Duplicate, zero, and u64::MAX ids are load errors.
+        let dup = format!(r#"{{"nodes":[{0},{0}],"next_id":9}}"#, node(5));
+        assert!(Document::from_json(&dup).is_err(), "duplicate id");
+        let zero = format!(r#"{{"nodes":[{}],"next_id":9}}"#, node(0));
+        assert!(Document::from_json(&zero).is_err(), "zero id");
+        let max = format!(r#"{{"nodes":[{}],"next_id":9}}"#, node(u64::MAX));
+        assert!(Document::from_json(&max).is_err(), "u64::MAX id");
+    }
+
+    #[test]
+    fn serialized_output_bound_applies_to_legacy_too() {
+        // Legacy documents have no component caps bounding their
+        // text, so the actual-output bound is the only thing
+        // keeping a save reopenable. Injected small limit stands
+        // in for 512 MiB.
+        let mut doc = Document::new();
+        let text = doc.create(NodeKind::Text, 0.0, 0.0, 100.0, 20.0);
+        doc.set_text(text, &"x".repeat(10_000));
+        let err = doc
+            .to_json_with_limit(&ApproxTextMeasurer, 1_000)
+            .unwrap_err();
+        assert!(err.contains("exceeds 1000 byte cap"), "{err}");
+        // Same document under a sufficient limit serializes, and
+        // the production limit admits it.
+        assert!(doc.to_json_with_limit(&ApproxTextMeasurer, 100_000).is_ok());
+        assert!(doc.to_json().is_ok());
+    }
+
+    #[test]
+    fn save_refusal_preserves_existing_file_and_success_is_atomic() {
+        let dir = std::env::temp_dir().join(format!(
+            "figcraft-save-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("document.craft.json");
+        std::fs::write(&path, "previous good save").unwrap();
+
+        // Oversized actual output: error before overwrite, the
+        // previous file is byte-identical, no temp left behind.
+        let mut doc = Document::new();
+        let text = doc.create(NodeKind::Text, 0.0, 0.0, 100.0, 20.0);
+        doc.set_text(text, &"x".repeat(10_000));
+        assert!(doc
+            .save_with_limit(&path, &ApproxTextMeasurer, 1_000)
+            .is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "previous good save"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "no temp files left: {leftovers:?}");
+
+        // Successful save replaces via rename and reopens.
+        let mut doc = Document::new();
+        doc.create(NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0);
+        doc.save(&path).unwrap();
+        let back = Document::load(&path).unwrap();
+        assert_eq!(back.node_count(), 1);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "no temp files left: {leftovers:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_temp_collision_preserves_existing_file() {
+        // Dot PR29 P2: cleanup must only remove a temp file this
+        // save created. A pre-existing file at the temp path
+        // (create_new collision) is someone else's and survives,
+        // byte-identical, and the destination is untouched.
+        let dir = std::env::temp_dir().join(format!(
+            "figcraft-save-collision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("document.craft.json");
+        std::fs::write(&path, "previous good save").unwrap();
+        let temp = dir.join(".document.craft.json.tmp-collision");
+        std::fs::write(&temp, "not ours").unwrap();
+        let err = write_temp_and_rename(&temp, &path, "{}").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&temp).unwrap(), "not ours");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "previous good save"
+        );
+
+        // Failure after create_new succeeded (rename over a
+        // non-empty directory) does clean up our own temp file.
+        let dest_dir = dir.join("dest-dir");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::write(dest_dir.join("keep"), "keep").unwrap();
+        let temp2 = dir.join(".dest-dir.tmp-ours");
+        assert!(write_temp_and_rename(&temp2, &dest_dir, "{}").is_err());
+        assert!(!temp2.exists(), "own temp file cleaned up on failure");
+        assert_eq!(
+            std::fs::read_to_string(dest_dir.join("keep")).unwrap(),
+            "keep"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_temp_restrictive_creation_and_final_permissions() {
+        // Dot PR29 P2: temp is 0o600 from creation; the final
+        // file carries the replaced file's permissions (applied
+        // before rename), and a fresh save stays 0o600 instead of
+        // inheriting a permissive umask default.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "figcraft-save-perms-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut doc = Document::new();
+        doc.create(NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0);
+
+        // Fresh save: restrictive mode, not umask default.
+        let fresh = dir.join("fresh.craft.json");
+        doc.save(&fresh).unwrap();
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "fresh save mode {mode:o}");
+
+        // Replacing a group-readable file preserves its mode.
+        let existing = dir.join("existing.craft.json");
+        std::fs::write(&existing, "previous").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o640)).unwrap();
+        doc.save(&existing).unwrap();
+        let mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "replaced file mode preserved {mode:o}");
+        assert!(Document::load(&existing).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_limit_enforced_on_stream() {
+        let dir = std::env::temp_dir().join(format!(
+            "figcraft-load-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("document.craft.json");
+        // Valid JSON padded with trailing whitespace to a known
+        // size: exactly at the limit loads, one byte over refuses
+        // (the take(limit + 1) stream bound, not metadata).
+        let base = r#"{"nodes":[],"next_id":1}"#;
+        let padded = format!("{base}{}", " ".repeat(100));
+        std::fs::write(&path, &padded).unwrap();
+        assert!(Document::load_with_limit(&path, padded.len() as u64).is_ok());
+        let err = Document::load_with_limit(&path, padded.len() as u64 - 1).unwrap_err();
+        assert!(err.to_string().contains("ingestion cap"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

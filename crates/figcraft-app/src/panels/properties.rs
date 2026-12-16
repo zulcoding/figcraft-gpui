@@ -537,9 +537,16 @@ impl CraftApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.flush_active_field();
                                 if let Some(sel) = this.single_selection() {
-                                    this.history.commit(&this.doc);
-                                    this.doc.set_fill(sel, color);
-                                    this.status = format!("Fill {}", color.to_hex());
+                                    if this.doc.is_instance(sel)
+                                        || this.doc.is_cache_descendant(sel)
+                                    {
+                                        this.status =
+                                            "Fill inside a component is master intent".to_string();
+                                    } else {
+                                        this.history.commit(&this.doc);
+                                        this.doc.set_fill(sel, color);
+                                        this.status = format!("Fill {}", color.to_hex());
+                                    }
                                     cx.notify();
                                 }
                             })),

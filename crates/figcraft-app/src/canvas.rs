@@ -67,7 +67,13 @@ impl CraftApp {
                 cx.notify();
                 return;
             }
-            self.commit_text_edit(cx); // click outside commits, then handle click
+            // Click outside commits, then handle click. A refused
+            // commit (caps) keeps the session open and swallows
+            // the click: selection/document/history stay untouched.
+            if !self.commit_text_edit(cx) {
+                cx.notify();
+                return;
+            }
         }
         // Flush/commit may have changed intent; hit-test resolved rects.
         self.relayout(cx);
@@ -105,8 +111,20 @@ impl CraftApp {
                     return;
                 }
 
-                if let Some(hit) = self.doc.hit_test(wx, wy) {
+                if let Some(raw_hit) = self.doc.hit_test(wx, wy) {
+                    // RFC 0002 §9: clicking cache selects the instance;
+                    // override editing inside instances lands in PR32.
+                    let hit = self
+                        .doc
+                        .outermost_instance_ancestor(raw_hit)
+                        .unwrap_or(raw_hit);
+                    if hit != raw_hit && ev.click_count >= 2 {
+                        self.status =
+                            "Component internals are edited via overrides/master (PR31/PR32)"
+                                .to_string();
+                    }
                     if ev.click_count >= 2
+                        && hit == raw_hit
                         && self.doc.find(hit).map(|n| n.kind) == Some(NodeKind::Text)
                     {
                         let snapshot = self.doc.clone();
@@ -435,8 +453,18 @@ impl CraftApp {
                     h = 40.0;
                 }
                 if w >= 4.0 && h >= 4.0 {
-                    if kind != NodeKind::Text {
-                        self.history.commit(&self.doc);
+                    // Creating inside an instance is master structure
+                    // (RFC 0002 §9): reject instead of falling through
+                    // to a root node over the instance.
+                    if kind != NodeKind::Frame {
+                        if let Some(hit) = self.doc.hit_test(start.0, start.1) {
+                            if self.doc.is_instance(hit) || self.doc.is_cache_descendant(hit) {
+                                self.status =
+                                    "Cannot create inside a component instance".to_string();
+                                cx.notify();
+                                return;
+                            }
+                        }
                     }
                     // Parent into the deepest frame containing the
                     // drag start (auto frame: appended at end of
@@ -449,14 +477,34 @@ impl CraftApp {
                             _ => None,
                         }
                     };
-                    let id = match parent {
-                        Some(pid) => self
-                            .doc
-                            .create_child(pid, kind, x, y, w, h)
-                            .unwrap_or_else(|| self.doc.create(kind, x, y, w, h)),
-                        None => self.doc.create(kind, x, y, w, h),
+                    // Growth is transactional (Dot PR29 P2): a
+                    // refused insert (component caps / allocator)
+                    // must not fall back to a root create, record
+                    // history, change selection, or report success.
+                    // History is pushed only after the node exists
+                    // and resolves; `snapshot` is the pre-create
+                    // document captured at drag start.
+                    let created = match parent {
+                        Some(pid) => self.doc.create_child(pid, kind, x, y, w, h),
+                        None => match self.doc.create(kind, x, y, w, h) {
+                            0 => None,
+                            id => Some(id),
+                        },
                     };
-                    self.relayout(cx);
+                    let Some(id) = created else {
+                        self.status =
+                            "Create refused: component caps or id allocator exhausted".to_string();
+                        cx.notify();
+                        return;
+                    };
+                    if !self.relayout(cx) {
+                        self.doc = snapshot;
+                        cx.notify();
+                        return;
+                    }
+                    if kind != NodeKind::Text {
+                        self.history.push_snapshot(snapshot.clone());
+                    }
                     self.selection = vec![id];
                     self.status = format!("Created {}", kind.label());
                     if kind == NodeKind::Text {
@@ -464,7 +512,18 @@ impl CraftApp {
                         // commit pushes the pre-create snapshot once,
                         // cancel removes the node with no history.
                         self.tool = Tool::Select;
-                        self.doc.set_text(id, "");
+                        // Clearing the default text only shrinks
+                        // the payload of a just-validated create,
+                        // so caps cannot refuse it; if it ever
+                        // did, roll the create back rather than
+                        // edit over a stale default text.
+                        if !self.doc.set_text(id, "") {
+                            self.doc = snapshot;
+                            self.prune_selection();
+                            self.status = "Create refused: component caps exceeded".to_string();
+                            cx.notify();
+                            return;
+                        }
                         self.begin_text_edit(id, true, snapshot, cx);
                     }
                 }
@@ -478,8 +537,9 @@ impl CraftApp {
                     cx.notify();
                     return;
                 }
-                self.relayout(cx);
-                if self.doc != snapshot {
+                if !self.relayout(cx) {
+                    self.doc = snapshot;
+                } else if self.doc != snapshot {
                     self.history.push_snapshot(snapshot);
                     self.status = "Resized".to_string();
                 }
@@ -524,12 +584,11 @@ impl CraftApp {
                 if rejected {
                     self.doc = snapshot;
                     self.status = "Drop rejected: destination out of domain".to_string();
-                } else {
-                    self.relayout(cx);
-                    if self.doc != snapshot {
-                        self.history.push_snapshot(snapshot);
-                        self.status = "Moved".to_string();
-                    }
+                } else if !self.relayout(cx) {
+                    self.doc = snapshot;
+                } else if self.doc != snapshot {
+                    self.history.push_snapshot(snapshot);
+                    self.status = "Moved".to_string();
                 }
             }
             Drag::Reorder {
@@ -617,14 +676,13 @@ impl CraftApp {
                 if rejected {
                     self.doc = snapshot;
                     self.status = "Drop rejected: destination out of domain".to_string();
+                } else if !self.relayout(cx) {
+                    self.doc = snapshot;
+                } else if self.doc != snapshot {
+                    self.history.push_snapshot(snapshot);
+                    self.status = "Reordered".to_string();
                 } else {
-                    self.relayout(cx);
-                    if self.doc != snapshot {
-                        self.history.push_snapshot(snapshot);
-                        self.status = "Reordered".to_string();
-                    } else {
-                        self.status = "Reorder unchanged".to_string();
-                    }
+                    self.status = "Reorder unchanged".to_string();
                 }
             }
             Drag::Marquee { start, cur } => {

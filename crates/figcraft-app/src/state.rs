@@ -170,13 +170,16 @@ pub(crate) fn axis_editable(n: &Node, width_axis: bool) -> bool {
     } else {
         n.sizing.height.mode
     };
-    let hug_supported =
-        (n.kind == NodeKind::Frame && n.layout.is_some()) || n.kind == NodeKind::Text;
+    let hug_supported = (n.kind == NodeKind::Frame && n.layout.is_some())
+        || n.kind == NodeKind::Text
+        || n.instance.is_some();
     mode == SizeMode::Fixed || (mode == SizeMode::Hug && !hug_supported)
 }
 /// Hug selector offered only where Hug is active (RFC §5.2).
 pub(crate) fn hug_offered(n: &Node) -> bool {
-    (n.kind == NodeKind::Frame && n.layout.is_some()) || n.kind == NodeKind::Text
+    (n.kind == NodeKind::Frame && n.layout.is_some())
+        || n.kind == NodeKind::Text
+        || n.instance.is_some()
 }
 
 pub(crate) enum Drag {
@@ -371,18 +374,34 @@ impl CraftApp {
     /// intent (RFC §4.2). Called before paint, hit-testing after a
     /// commit, save and export — no path reads stale cache. Freeform
     /// documents skip entirely. Debug builds assert idempotence.
-    pub(crate) fn relayout(&mut self, cx: &App) {
-        if !self.doc.has_layout() {
-            return;
+    ///
+    /// Returns false when resolve is refused (component caps or
+    /// id allocator exhausted, Dot PR29 P2): the status line says
+    /// so instead of letting a caller report success over stale
+    /// cache, and growth/save/export callers must not record
+    /// history or claim success on a false return.
+    pub(crate) fn relayout(&mut self, cx: &App) -> bool {
+        if !self.doc.has_layout() && !self.doc.has_components() {
+            return true;
         }
         let measurer = self.measurer(cx);
-        self.doc.relayout_with(&measurer);
+        // Complete resolve (RFC 0002 §8.1): expansion + solver.
+        // Component-free documents take the plain solver path.
+        let resolved = self.doc.resolve_with(&measurer);
+        if !resolved {
+            self.status =
+                "Resolve refused: document exceeds component caps or id allocator is exhausted"
+                    .to_string();
+            return false;
+        }
         #[cfg(debug_assertions)]
         {
             let once = self.doc.clone();
-            self.doc.relayout_with(&measurer);
-            debug_assert_eq!(self.doc, once, "relayout must be idempotent");
+            let again = self.doc.resolve_with(&measurer);
+            debug_assert!(again, "resolve must stay successful");
+            debug_assert_eq!(self.doc, once, "resolve must be idempotent");
         }
+        true
     }
 }
 
@@ -465,8 +484,11 @@ impl CraftApp {
             .collect()
     }
     pub(crate) fn set_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
-        if self.text_edit.is_some() {
-            self.commit_text_edit(cx);
+        if self.text_edit.is_some() && !self.commit_text_edit(cx) {
+            // Refused commit (caps): session stays open, tool and
+            // selection unchanged.
+            cx.notify();
+            return;
         }
         self.flush_active_field();
         self.tool = tool;
@@ -478,6 +500,16 @@ impl CraftApp {
     }
     pub(crate) fn delete_selection(&mut self, cx: &mut Context<Self>) {
         if self.selection.is_empty() {
+            return;
+        }
+        if self
+            .selection
+            .iter()
+            .any(|&id| self.doc.is_cache_descendant(id))
+        {
+            self.status =
+                "Cannot delete inside a component instance (edit the master or detach)".to_string();
+            cx.notify();
             return;
         }
         self.history.commit(&self.doc);
@@ -497,7 +529,23 @@ impl CraftApp {
         let snapshot = self.doc.clone();
         let new_ids = self.doc.duplicate(&self.selection);
         if new_ids.is_empty() {
-            self.status = "Nothing to duplicate".to_string();
+            // Refused growth (caps/allocator/domain): the document
+            // is untouched and no history is recorded.
+            self.status = if self
+                .selection
+                .iter()
+                .any(|&id| self.doc.is_instance(id) || self.doc.is_cache_descendant(id))
+            {
+                "Component instances cannot be duplicated yet (PR31)".to_string()
+            } else if self.selection.is_empty() {
+                "Nothing to duplicate".to_string()
+            } else {
+                "Duplicate refused: component caps, id allocator, or destination domain".to_string()
+            };
+        } else if !self.relayout(cx) {
+            // Resolve refused after growth: roll the whole edit
+            // back rather than record history over stale cache.
+            self.doc = snapshot;
         } else {
             self.history.push_snapshot(snapshot);
             self.status = format!("Duplicated {} node(s)", new_ids.len());
@@ -508,7 +556,15 @@ impl CraftApp {
     pub(crate) fn copy_selection(&mut self, cx: &mut Context<Self>) {
         let clip = self.doc.copy(&self.selection);
         if clip.is_empty() {
-            self.status = "Nothing to copy".to_string();
+            self.status = if self
+                .selection
+                .iter()
+                .any(|&id| self.doc.is_instance(id) || self.doc.is_cache_descendant(id))
+            {
+                "Component instances cannot be copied yet (clipboard closure, PR34)".to_string()
+            } else {
+                "Nothing to copy".to_string()
+            };
         } else {
             self.status = format!("Copied {} node(s)", clip.nodes.len());
             self.clipboard = clip;
@@ -528,7 +584,16 @@ impl CraftApp {
         let clip = self.clipboard.clone();
         let new_ids = self.doc.paste(&clip, target);
         if new_ids.is_empty() {
-            self.status = "Nothing to paste".to_string();
+            self.status = if target
+                .map(|id| self.doc.is_instance(id) || self.doc.is_cache_descendant(id))
+                .unwrap_or(false)
+            {
+                "Cannot paste into a component instance".to_string()
+            } else {
+                "Paste refused: component caps, id allocator, or destination domain".to_string()
+            };
+        } else if !self.relayout(cx) {
+            self.doc = snapshot;
         } else {
             self.history.push_snapshot(snapshot);
             self.status = format!("Pasted {} node(s)", new_ids.len());
@@ -546,6 +611,12 @@ impl CraftApp {
                 ZOrder::BringToFront => "Brought to front".to_string(),
                 ZOrder::SendToBack => "Sent to back".to_string(),
             };
+        } else if self
+            .selection
+            .iter()
+            .any(|&id| self.doc.is_cache_descendant(id))
+        {
+            self.status = "Z-order inside a component is master intent".to_string();
         } else {
             self.status = "Already at the edge".to_string();
         }
@@ -651,9 +722,10 @@ impl CraftApp {
         if self
             .top_level_selection()
             .iter()
-            .any(|&id| self.doc.is_managed(id))
+            .any(|&id| self.doc.is_managed(id) || self.doc.is_cache_descendant(id))
         {
-            self.status = "Align rejected: selection contains a managed child".to_string();
+            self.status =
+                "Align rejected: selection contains a managed or component-cache child".to_string();
             cx.notify();
             return;
         }
@@ -671,9 +743,11 @@ impl CraftApp {
         if self
             .top_level_selection()
             .iter()
-            .any(|&id| self.doc.is_managed(id))
+            .any(|&id| self.doc.is_managed(id) || self.doc.is_cache_descendant(id))
         {
-            self.status = "Distribute rejected: selection contains a managed child".to_string();
+            self.status =
+                "Distribute rejected: selection contains a managed or component-cache child"
+                    .to_string();
             cx.notify();
             return;
         }
@@ -708,16 +782,19 @@ impl CraftApp {
         } else {
             self.doc.enable_auto_layout(sel)
         };
-        if changed {
+        if changed && !self.relayout(cx) {
+            self.doc = snapshot;
+        } else if changed {
             self.history.push_snapshot(snapshot);
-            self.relayout(cx);
             self.status = if enabled {
                 "Auto-layout off (geometry preserved)".to_string()
             } else {
                 "Auto-layout on (horizontal)".to_string()
             };
         } else {
-            self.status = if enabled {
+            self.status = if self.doc.is_instance(sel) || self.doc.is_cache_descendant(sel) {
+                "Auto-layout inside a component is master intent".to_string()
+            } else if enabled {
                 "Cannot disable: derived intent out of domain".to_string()
             } else {
                 "Auto-layout needs a frame".to_string()
@@ -742,9 +819,12 @@ impl CraftApp {
         self.relayout(cx);
         let snapshot = self.doc.clone();
         if self.doc.set_auto_layout(sel, layout) {
-            self.history.push_snapshot(snapshot);
-            self.relayout(cx);
-            self.status = label.to_string();
+            if self.relayout(cx) {
+                self.history.push_snapshot(snapshot);
+                self.status = label.to_string();
+            } else {
+                self.doc = snapshot;
+            }
         }
         cx.notify();
     }
@@ -756,12 +836,15 @@ impl CraftApp {
         self.relayout(cx);
         let snapshot = self.doc.clone();
         if self.doc.set_sizing_mode(sel, width_axis, mode) {
-            self.history.push_snapshot(snapshot);
-            self.relayout(cx);
-            self.status = format!(
-                "{} sizing: {mode:?}",
-                if width_axis { "Width" } else { "Height" }
-            );
+            if self.relayout(cx) {
+                self.history.push_snapshot(snapshot);
+                self.status = format!(
+                    "{} sizing: {mode:?}",
+                    if width_axis { "Width" } else { "Height" }
+                );
+            } else {
+                self.doc = snapshot;
+            }
         }
         cx.notify();
     }
@@ -775,6 +858,10 @@ impl CraftApp {
         let Some(n) = self.doc.find(sel) else {
             return false;
         };
+        if self.doc.is_cache_descendant(sel) {
+            return false;
+        }
+        let instance = n.instance.is_some();
         match id {
             FieldId::X | FieldId::Y => !self.doc.is_managed(sel),
             FieldId::W => axis_editable(n, true),
@@ -783,9 +870,10 @@ impl CraftApp {
             | FieldId::PadLeft
             | FieldId::PadRight
             | FieldId::PadTop
-            | FieldId::PadBottom => n.layout.is_some(),
-            FieldId::Text => n.kind == NodeKind::Text,
-            FieldId::Name | FieldId::Hex => true,
+            | FieldId::PadBottom => n.layout.is_some() && !instance,
+            FieldId::Text => n.kind == NodeKind::Text && !instance,
+            FieldId::Name => true,
+            FieldId::Hex => !instance,
         }
     }
     /// Snap targets: every node except the selection and its
@@ -850,9 +938,11 @@ impl CraftApp {
         if self
             .top_level_selection()
             .iter()
-            .any(|&id| self.doc.is_managed(id))
+            .any(|&id| self.doc.is_managed(id) || self.doc.is_cache_descendant(id))
         {
-            self.status = "Nudge ignored: position is managed by parent auto-layout".to_string();
+            self.status =
+                "Nudge ignored: position is managed by parent auto-layout or a component master"
+                    .to_string();
             cx.notify();
             return;
         }
@@ -910,8 +1000,11 @@ impl CraftApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.text_edit.is_some() {
-            self.commit_text_edit(cx);
+        if self.text_edit.is_some() && !self.commit_text_edit(cx) {
+            // Refused commit (caps): session stays open, no field
+            // is activated over it.
+            cx.notify();
+            return;
         }
         if let Some(active) = self.active_field {
             if active == id {
@@ -996,7 +1089,10 @@ impl CraftApp {
     /// unchanged values record no history. One undo entry per commit.
     pub(crate) fn commit_field(&mut self, id: FieldId) -> bool {
         // Flush live IME composition: marked text becomes final.
-        self.fields[id.idx()].input.marked = None;
+        // A refused commit restores the marked range (Dot PR29
+        // P3): the field stays active, so the composition must
+        // survive exactly as it was, not silently unmark.
+        let marked = self.fields[id.idx()].input.marked.take();
         let buffer = self.fields[id.idx()].input.buffer.clone();
         let original = self.fields[id.idx()].original.clone();
         let target = self.fields[id.idx()].target;
@@ -1008,12 +1104,31 @@ impl CraftApp {
             return true;
         }
         let sel = target.unwrap();
+        if self.doc.is_cache_descendant(sel)
+            || (self.doc.is_instance(sel)
+                && matches!(
+                    id,
+                    FieldId::Text
+                        | FieldId::Hex
+                        | FieldId::Gap
+                        | FieldId::PadLeft
+                        | FieldId::PadRight
+                        | FieldId::PadTop
+                        | FieldId::PadBottom
+                ))
+        {
+            self.deactivate_field(id);
+            self.status =
+                "Component internals are master intent (overrides land in PR32)".to_string();
+            return true;
+        }
         if buffer == original {
             self.deactivate_field(id);
             self.status = "Unchanged".to_string();
             return true;
         }
         let invalid = |this: &mut Self, msg: &str| -> bool {
+            this.fields[id.idx()].input.marked = marked.clone();
             this.fields[id.idx()].error = true;
             this.status = msg.to_string();
             false
@@ -1028,8 +1143,20 @@ impl CraftApp {
                     return invalid(self, "Name too long (max 200 chars)");
                 }
                 if self.doc.find(sel).map(|n| n.name.as_str()) != Some(name) {
-                    self.history.commit(&self.doc);
-                    self.doc.set_name(sel, name);
+                    // Name growth is transactional (Dot PR29 P2),
+                    // like text: caps are validated inside
+                    // `set_name` before history is recorded, so a
+                    // refused rename (Properties field or Layers
+                    // double-click, which activates this same
+                    // field) leaves document, selection, and
+                    // history untouched and the field active with
+                    // its buffer. No resolve: a canvas name is
+                    // not cache content.
+                    let snapshot = self.doc.clone();
+                    if !self.doc.set_name(sel, name) {
+                        return invalid(self, "Name refused: component caps exceeded");
+                    }
+                    self.history.push_snapshot(snapshot);
                 }
                 self.status = format!("Renamed to \"{name}\"");
             }
@@ -1038,8 +1165,25 @@ impl CraftApp {
                     return invalid(self, "Text too long (max 10000 chars)");
                 }
                 if self.doc.find(sel).map(|n| n.text.as_str()) != Some(buffer.as_str()) {
-                    self.history.commit(&self.doc);
-                    self.doc.set_text(sel, &buffer);
+                    // Text growth is transactional (Dot PR29 P2):
+                    // caps are validated inside `set_text` and the
+                    // document must resolve before history is
+                    // recorded. Refusal keeps the field active
+                    // with its buffer, document/selection/history
+                    // untouched (blur reverts, as for any invalid
+                    // field value).
+                    let snapshot = self.doc.clone();
+                    if !self.doc.set_text(sel, &buffer) {
+                        return invalid(self, "Text refused: component caps exceeded");
+                    }
+                    if self.doc.has_components() && !self.doc.resolve() {
+                        self.doc = snapshot;
+                        return invalid(
+                            self,
+                            "Text refused: resolve failed (component caps or id allocator)",
+                        );
+                    }
+                    self.history.push_snapshot(snapshot);
                 }
                 self.status = "Text updated".to_string();
             }
@@ -1074,13 +1218,24 @@ impl CraftApp {
                     _ => unreachable!(),
                 }
                 let snapshot = self.doc.clone();
+                let mut refused = false;
                 if self.doc.set_auto_layout(sel, layout) {
-                    self.history.push_snapshot(snapshot);
                     // Immediate resolved geometry; render relayouts
-                    // with the GPUI measurer before paint anyway.
-                    self.doc.relayout();
+                    // with the GPUI measurer before paint anyway. A
+                    // refused resolve rolls the edit back with no
+                    // history instead of reporting success.
+                    if self.doc.resolve() {
+                        self.history.push_snapshot(snapshot);
+                    } else {
+                        self.doc = snapshot;
+                        refused = true;
+                    }
                 }
-                self.status = format!("{id:?} = {}", fmt_num(v));
+                self.status = if refused {
+                    "Edit refused: resolve failed (component caps or id allocator)".to_string()
+                } else {
+                    format!("{id:?} = {}", fmt_num(v))
+                };
             }
             FieldId::X | FieldId::Y | FieldId::W | FieldId::H => {
                 let Some(v) = parse_field_number(&buffer) else {
@@ -1103,9 +1258,15 @@ impl CraftApp {
                 let snapshot = self.doc.clone();
                 match self.doc.set_rect_axis_intent(sel, axis, v) {
                     RectEdit::Changed => {
-                        self.history.push_snapshot(snapshot);
-                        self.doc.relayout();
-                        self.status = format!("{id:?} = {}", fmt_num(v));
+                        if self.doc.resolve() {
+                            self.history.push_snapshot(snapshot);
+                            self.status = format!("{id:?} = {}", fmt_num(v));
+                        } else {
+                            self.doc = snapshot;
+                            self.status =
+                                "Edit refused: resolve failed (component caps or id allocator)"
+                                    .to_string();
+                        }
                     }
                     RectEdit::Unchanged => self.status = "Unchanged".to_string(),
                     RectEdit::Rejected => {

@@ -239,3 +239,87 @@ jobs:
           sleep 8
           if ! kill -0 $pid 2>/dev/null; then echo "ERROR: app exited early (Wayland)"; wait $pid; exit 1; fi
           kill $pid; echo "Wayland launch smoke PASS"
+
+  # PR29 (RFC 0002 §10.1): prove the actual pre-components loader
+  # (436e9f8, schema-v2 reader) parses the canonical component
+  # fixtures — including maximum composed depth 48 — as static
+  # expanded-cache frames. The old figcraft-doc is pure serde (no
+  # GPUI), so this injects a small integration test into the old
+  # tree and runs only that crate; no display needed. The old app
+  # binary loads the file argument before opening a window and
+  # exits 2 on load failure, but proving the loader/validator
+  # directly is stronger and headless.
+  legacy-reader:
+    name: legacy reader 436e9f8 (component fixtures)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Checkout PR head (fixtures)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Checkout pre-components loader 436e9f8
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 436e9f8254ac7ca6fe0ece686dcf4a2d2a6f15d2
+          path: legacy
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust (rust-toolchain.toml)
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          cache: false
+      - name: Inject legacy-reader test into old tree
+        run: |
+          mkdir -p legacy/crates/figcraft-doc/tests
+          cat > legacy/crates/figcraft-doc/tests/legacy_reader.rs <<'RS'
+          use figcraft_doc::{Document, Node};
+
+          fn depth(nodes: &[Node], d: u32) -> u32 {
+              nodes
+                  .iter()
+                  .map(|n| depth(&n.children, d + 1).max(d))
+                  .max()
+                  .unwrap_or(d - 1)
+          }
+
+          #[test]
+          fn legacy_loader_parses_component_fixtures_as_static_frames() {
+              let dir = std::env::var("FIXTURE_DIR").expect("FIXTURE_DIR set by CI");
+              // Canonical components fixture: expanded cache + root
+              // projection must be visible as ordinary frames/text.
+              let path = format!("{dir}/components.craft.json");
+              let mut doc = Document::load(std::path::Path::new(&path))
+                  .expect("436e9f8 loader parses components fixture");
+              assert_eq!(doc.schema_version, 2);
+              let texts: Vec<&str> = doc.flatten().iter().map(|n| n.text.as_str()).collect();
+              assert!(texts.contains(&"Save changes"), "override label in cache: {texts:?}");
+              assert!(texts.contains(&"Nested save"), "nested override in cache: {texts:?}");
+              // Old solver runs over the cache without panicking and
+              // keeps geometry finite.
+              doc.relayout();
+              for n in doc.flatten() {
+                  assert!(n.x.is_finite() && n.y.is_finite() && n.w.is_finite() && n.h.is_finite());
+              }
+              // Documented degradation (§10.3): re-saving with the old
+              // binary drops component intent.
+              let resaved = doc.to_json().expect("old writer resaves");
+              assert!(!resaved.contains("\"components\""));
+              assert!(!resaved.contains("\"instance\""));
+
+              // Maximum admitted composed depth (48) must stay inside
+              // serde_json's recursion envelope for the old reader.
+              let path = format!("{dir}/components-depth48.craft.json");
+              let doc = Document::load(std::path::Path::new(&path))
+                  .expect("436e9f8 loader parses depth-48 fixture");
+              assert_eq!(depth(&doc.nodes, 1), 48);
+              assert!(doc.flatten().iter().any(|n| n.text == "Depth 48"));
+          }
+          RS
+      - name: Run old loader against fixtures
+        working-directory: legacy
+        env:
+          FIXTURE_DIR: ${{ github.workspace }}/examples
+        run: cargo test -p figcraft-doc --test legacy_reader --locked

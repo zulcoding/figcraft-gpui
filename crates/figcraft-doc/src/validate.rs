@@ -16,18 +16,50 @@ fn check(v: f32, lo: f32, hi: f32, what: &str, id: u64) -> Result<(), String> {
     }
 }
 
+/// Load path: validate, migrate legacy offsets, and for component
+/// documents rebuild the expanded cache authoritatively before any
+/// consumer observes the document (RFC 0002 §4.2.3/§10.2).
 pub fn validate_and_migrate(doc: &mut Document) -> Result<(), String> {
+    validate_inner(doc, true)
+}
+
+/// Save path: validate without rebuilding (canonicalize already
+/// resolved with the caller's measurer).
+pub fn validate_only(doc: &mut Document) -> Result<(), String> {
+    validate_inner(doc, false)
+}
+
+fn validate_inner(doc: &mut Document, rebuild_cache: bool) -> Result<(), String> {
     let version = doc.schema_version;
     if version == 0 || version > MAX_SCHEMA_VERSION {
         return Err(format!(
             "unsupported schema_version {version} (supported: 1..={MAX_SCHEMA_VERSION})"
         ));
     }
-    let payload = doc.has_layout_payload();
+    let component_payload = doc.has_components();
+    let payload = doc.has_layout_payload() || component_payload;
     if version == 1 && payload {
         return Err(
-            "layout intent present in schema_version 1 document; refusing to drop it".into(),
+            "layout/component intent present in schema_version 1 document; refusing to drop it"
+                .into(),
         );
+    }
+    if component_payload {
+        // §10.2 component validation + §6.2 caps. Component-free
+        // documents below keep exactly the pre-PR29 validation,
+        // including legacy text sizes above the component caps.
+        let max_id = crate::components::validate_component_document(doc)?;
+        doc.next_id = doc.next_id.max(max_id.saturating_add(1));
+        doc.schema_version = 2;
+        if rebuild_cache {
+            // Stale cache is discarded; definitions + overrides are
+            // authoritative. Resolve revalidates caps first, so this
+            // allocation is bounded by the checked budgets.
+            if !doc.resolve() {
+                return Err("component expansion failed after validation".into());
+            }
+        }
+        return Ok(());
     }
     // Numeric + structural validation; legacy derives offsets.
     fn walk(
@@ -109,6 +141,29 @@ pub fn validate_and_migrate(doc: &mut Document) -> Result<(), String> {
         Ok(())
     }
     walk(&mut doc.nodes, None, version)?;
+    // Allocator invariant (Dot PR29 P2), same domain the component
+    // validator enforces: ids are unique and in `1..u64::MAX`
+    // (`u64::MAX` is only the exhausted `next_id` sentinel), and
+    // `next_id` is raised above every existing id so a stale or
+    // zero counter can never hand out a duplicate. A document
+    // whose largest id is `u64::MAX - 1` loads with
+    // `next_id == u64::MAX` and growth edits refuse cleanly.
+    {
+        let mut ids = std::collections::HashSet::new();
+        let mut max_id = 0u64;
+        let mut stack: Vec<&Node> = doc.nodes.iter().collect();
+        while let Some(node) = stack.pop() {
+            if node.id == 0 || node.id == u64::MAX {
+                return Err(format!("node id {} outside allocator domain", node.id));
+            }
+            if !ids.insert(node.id) {
+                return Err(format!("duplicate id {}", node.id));
+            }
+            max_id = max_id.max(node.id);
+            stack.extend(node.children.iter());
+        }
+        doc.next_id = doc.next_id.max(max_id + 1).max(1);
+    }
     // Canonical derived version (§8.1).
     doc.schema_version = if doc.has_layout_payload() { 2 } else { 1 };
     Ok(())
