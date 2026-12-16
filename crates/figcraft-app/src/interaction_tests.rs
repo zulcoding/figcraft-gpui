@@ -3737,3 +3737,133 @@ fn double_click_neighbor_cache_does_not_steal_plain_resize_handle(cx: &mut TestA
         app.canvas_mouse_up(&up(203.0, 84.0), window, cx);
     });
 }
+
+#[gpui::test]
+fn instance_frame_padding_double_click_in_resize_handle_zone_two_clicks(cx: &mut TestAppContext) {
+    // Sol PR32: actual two-click sequence on the instance's own
+    // frame/padding, not a cache child. The child sits away from
+    // the top-left corner, so (102, 82) hits the instance itself
+    // inside its resize-handle zone at 100% zoom: click 1 selects
+    // the instance, click 2 must enter master-edit instead of
+    // being swallowed by resize capture.
+    let mut doc = Document::new();
+    let frame = doc.create(NodeKind::Frame, 100.0, 80.0, 160.0, 48.0);
+    doc.find_mut(frame).unwrap().name = "Card".into();
+    doc.create_child(frame, NodeKind::Rectangle, 140.0, 92.0, 40.0, 20.0)
+        .unwrap();
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        assert_eq!(
+            app.doc.hit_test(102.0, 82.0),
+            Some(frame),
+            "padding point hits the instance itself, no cache owner"
+        );
+        assert_eq!(app.doc.outermost_instance_ancestor(frame), None);
+        let before = app.doc.clone();
+        let depth = app.history.undo_depth();
+
+        // A single click in the handle zone still resizes.
+        app.selection = vec![frame];
+        app.canvas_mouse_down(&down(102.0, 82.0), window, cx);
+        assert!(
+            matches!(app.drag, Drag::Resize { id, .. } if id == frame),
+            "single click in handle zone still captures resize"
+        );
+        app.drag = Drag::None;
+
+        // Click 1 on the exposed padding selects the instance.
+        app.selection.clear();
+        app.canvas_mouse_down(&down(102.0, 82.0), window, cx);
+        app.canvas_mouse_up(&up(102.0, 82.0), window, cx);
+        assert_eq!(app.selection, vec![frame], "first click selects instance");
+        assert!(!app.in_master(), "first click is not master-edit");
+
+        // Click 2 at the same point (now inside the selected
+        // instance's handle zone) enters master-edit.
+        let mut dbl = down(102.0, 82.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        assert!(
+            app.in_master(),
+            "second click on own frame padding enters master-edit, not resize"
+        );
+        assert!(
+            !matches!(app.drag, Drag::Resize { .. }),
+            "no resize drag started"
+        );
+        app.canvas_mouse_up(&up(102.0, 82.0), window, cx);
+        assert_eq!(app.doc, before, "double-click mutates nothing");
+        assert_eq!(app.history.undo_depth(), depth);
+    });
+}
+
+#[gpui::test]
+fn normalize_selection_empty_and_early_stop_work_bounded(cx: &mut TestAppContext) {
+    // Sol PR32: Shift-click normalization must not build
+    // whole-document indexes. Empty selection examines nothing;
+    // a nonempty selection retains only requested ids and stops
+    // once they are all resolved, even with a 60,000-child
+    // expanded instance later in the document. Stale-id,
+    // deduplication, and ordering behavior is preserved.
+    let mut doc = Document::new();
+    let plain = doc.create(NodeKind::Rectangle, 400.0, 80.0, 60.0, 40.0);
+    let frame = doc.create(NodeKind::Frame, 100.0, 80.0, 160.0, 48.0);
+    doc.find_mut(frame).unwrap().name = "Card".into();
+    doc.create_child(frame, NodeKind::Text, 112.0, 92.0, 80.0, 20.0)
+        .unwrap();
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, _window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let label_cache = app.doc.find(frame).unwrap().children[0].id;
+
+        // Preservation: cache -> instance, first-occurrence
+        // order, duplicates collapse, stale ids drop.
+        app.selection = vec![label_cache, plain, label_cache, 999_999, frame];
+        app.normalize_selection_to_authored();
+        assert_eq!(app.selection, vec![frame, plain]);
+
+        // Expanded-cache stand-in: 60,000 flat cache children,
+        // keys 2..=60,001, ids 100,000..=159,999.
+        app.doc.find_mut(frame).unwrap().children = (0..60_000u64)
+            .map(|i| {
+                let mut node = Node::new(
+                    100_000 + i,
+                    NodeKind::Rectangle,
+                    "c".into(),
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                );
+                node.key = i + 2;
+                node
+            })
+            .collect();
+
+        // Empty selection (Shift-click from no selection):
+        // fast path, zero nodes examined.
+        app.selection.clear();
+        let mut work = 0;
+        app.normalize_selection_to_authored_counted(&mut work);
+        assert!(app.selection.is_empty());
+        assert_eq!(work, 0, "empty selection never walks the document");
+
+        // Nonempty, all requested ids resolve early: plain,
+        // the instance, and its first cache child are the only
+        // nodes examined — the remaining 59,999 cache children
+        // are never visited.
+        app.selection = vec![100_000, plain, 100_000, frame];
+        let mut work = 0;
+        app.normalize_selection_to_authored_counted(&mut work);
+        assert_eq!(app.selection, vec![frame, plain]);
+        assert_eq!(
+            work, 3,
+            "early stop once requested ids resolve (plain + instance + first cache child)"
+        );
+    });
+}

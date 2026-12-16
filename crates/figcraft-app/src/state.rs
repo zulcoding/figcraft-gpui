@@ -585,37 +585,67 @@ impl CraftApp {
     /// (instance context) becomes its outermost instance, stale ids
     /// drop, and duplicates collapse — so a multi-selection can
     /// never mix cache descendants with authored nodes, whatever
-    /// route produced the previous selection. One document
-    /// traversal builds the cache→owner map (no per-id walks).
+    /// route produced the previous selection.
     pub(crate) fn normalize_selection_to_authored(&mut self) {
+        self.normalize_selection_to_authored_counted(&mut 0);
+    }
+
+    /// [`Self::normalize_selection_to_authored`] plus the
+    /// traversal work it did — nodes examined — so tests can
+    /// bound a Shift-click against a near-cap cache (Sol PR32)
+    /// instead of only checking the normalized selection.
+    ///
+    /// An empty selection returns immediately: there is nothing
+    /// to normalize, so a Shift-click from no selection must not
+    /// index the whole document (e.g. a 60,000-child expanded
+    /// instance) just to toggle one unrelated node. For a
+    /// nonempty selection only the requested ids are retained —
+    /// no whole-document present/owner indexes — and the walk
+    /// stops as soon as every requested id is resolved. (A
+    /// stale id can only be proven absent by reaching the end,
+    /// so that case still walks the document once.) Selection
+    /// order, deduplication, and stale-id dropping match the
+    /// previous whole-index behavior.
+    pub(crate) fn normalize_selection_to_authored_counted(&mut self, work: &mut usize) {
+        if self.selection.is_empty() {
+            return;
+        }
         fn walk(
             nodes: &[Node],
             owner: Option<u64>,
-            map: &mut HashMap<u64, u64>,
-            present: &mut HashSet<u64>,
-        ) {
+            requested: &HashSet<u64>,
+            resolved: &mut HashMap<u64, u64>,
+            work: &mut usize,
+        ) -> bool {
             for node in nodes {
-                present.insert(node.id);
-                if let Some(owner) = owner {
-                    map.insert(node.id, owner);
+                *work += 1;
+                if requested.contains(&node.id) && !resolved.contains_key(&node.id) {
+                    resolved.insert(node.id, owner.unwrap_or(node.id));
+                    if resolved.len() == requested.len() {
+                        return true;
+                    }
                 }
                 let child_owner = match owner {
                     Some(_) => owner,
                     None if node.instance.is_some() => Some(node.id),
                     None => None,
                 };
-                walk(&node.children, child_owner, map, present);
+                if walk(&node.children, child_owner, requested, resolved, work) {
+                    return true;
+                }
             }
+            false
         }
-        let mut owners = HashMap::new();
-        let mut present = HashSet::new();
-        walk(&self.doc.nodes, None, &mut owners, &mut present);
+        let requested: HashSet<u64> = self.selection.iter().copied().collect();
+        let mut resolved = HashMap::with_capacity(requested.len());
+        walk(&self.doc.nodes, None, &requested, &mut resolved, work);
         let mut normalized: Vec<u64> = Vec::with_capacity(self.selection.len());
         let mut seen = HashSet::new();
         for id in std::mem::take(&mut self.selection) {
-            let authored = owners.get(&id).copied().unwrap_or(id);
-            if present.contains(&authored) && seen.insert(authored) {
-                normalized.push(authored);
+            if let Some(&authored) = resolved.get(&id) {
+                if seen.insert(authored) {
+                    normalized.push(authored);
+                }
             }
         }
         self.selection = normalized;

@@ -93,25 +93,29 @@ impl CraftApp {
 
         match self.tool {
             Tool::Select => {
-                // Cache double-click takes precedence over resize
-                // capture (Sol PR32): the first click selects the
-                // instance, so a cache child entirely inside the
-                // selected instance's handle zone (e.g. 2px inside
-                // the top-left corner at 100% zoom) would otherwise
-                // have its second click swallowed by the handle and
-                // could never enter instance context. Single clicks
-                // in the handle zone still resize, and a
-                // double-click on the instance's own frame/padding
-                // (no cache owner) still hits the handle first.
-                // The exception is ONLY for cache owned by the
-                // selected instance itself: a neighboring
+                // Instance double-click takes precedence over
+                // resize capture (Sol PR32): the first click
+                // selects the instance, so a cache child entirely
+                // inside the selected instance's handle zone (e.g.
+                // 2px inside the top-left corner at 100% zoom)
+                // would otherwise have its second click swallowed
+                // by the handle and could never enter instance
+                // context. The same applies to the instance's own
+                // frame/padding in that zone (raw hit is the
+                // selected instance itself, no cache owner): its
+                // second click must reach master-edit below.
+                // Single clicks in the handle zone still resize.
+                // The exception is ONLY for the selected instance
+                // itself or cache it owns: a neighboring
                 // instance's cache overlapping a plain node's
-                // handle tolerance must not steal its resize.
+                // handle tolerance must not steal its resize, and
+                // a plain node's own double-click still resizes.
                 let raw_hit = self.doc.hit_test(wx, wy);
                 let cache_double_click = ev.click_count >= 2
                     && self.selection.len() == 1
                     && raw_hit.is_some_and(|hit| {
                         self.doc.outermost_instance_ancestor(hit) == Some(self.selection[0])
+                            || (hit == self.selection[0] && self.doc.is_instance(hit))
                     });
                 // Resize handle next (single selection only).
                 // Cache nodes have no resize handles (§9: geometry is
