@@ -3228,7 +3228,7 @@ mod tests {
             .unwrap();
         nest.find_mut(na).unwrap().layout = Some(auto_h(0.0, 16.0));
         nest.find_mut(na).unwrap().offset = Some(crate::Point {
-            x: 0.00000095367431640625, // 2^-20
+            x: 2f32.powi(-20), // 2^-20
             y: 0.0,
         });
         let ng = nest
@@ -3238,14 +3238,14 @@ mod tests {
             .create_child(ng, NodeKind::Rectangle, 1_000_016.0, 96.0, 10.0, 10.0)
             .unwrap();
         nest.find_mut(nleaf).unwrap().offset = Some(crate::Point {
-            x: 0.00000095367431640625,
+            x: 2f32.powi(-20),
             y: 0.0,
         });
         nest.create_component_from_frame(nf).unwrap();
         let njson = nest.to_json().unwrap();
         let nback = Document::from_json(&njson).unwrap();
         let leaf = &nback.components[0].variants[0].root.children[0].children[0].children[0];
-        assert_eq!(leaf.offset.unwrap().x, 0.00000095367431640625);
+        assert_eq!(leaf.offset.unwrap().x, 2f32.powi(-20));
 
         // Round-trip byte-stable.
         let json = doc.to_json().unwrap();
