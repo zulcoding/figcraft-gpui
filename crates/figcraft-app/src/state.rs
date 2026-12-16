@@ -357,17 +357,20 @@ pub(crate) struct CraftApp {
     /// Component awaiting the detach-all-or-cancel choice (D5).
     pub(crate) pending_delete_component: Option<u64>,
     /// Properties override pagination (Sol PR32): the
-    /// `(owner, component, variant)` the shown counts below
-    /// belong to. A different selection owner — or a swap to
-    /// another component/variant under the same owner — does
-    /// not match, so rendering falls back to the first page
-    /// without every selection site having to reset it.
+    /// `(owner, component, variant)` the page indices below
+    /// belong to. Rendering syncs this to the selected
+    /// instance owner (see `sync_override_pagination`): any
+    /// observed selection change — another instance, a swap to
+    /// another component/variant, no instance at all — resets
+    /// both indices to the first page, so returning to a
+    /// previously expanded instance never resurrects its page.
     pub(crate) override_page_key: Option<(u64, u64, u64)>,
-    /// Override target rows shown for `override_page_key`
-    /// (0 = first page; grows only via Show more).
-    pub(crate) override_targets_shown: usize,
-    /// Stored-override rows shown for `override_page_key`.
-    pub(crate) override_list_shown: usize,
+    /// Override-target page index for `override_page_key`
+    /// (0 = first page). Prev/Next move the ONE rendered
+    /// window; earlier pages are never retained.
+    pub(crate) override_targets_page_idx: usize,
+    /// Stored-override page index for `override_page_key`.
+    pub(crate) override_list_page_idx: usize,
 }
 
 /// GPUI-backed text measurer (RFC §7): shaped line width with the
@@ -506,8 +509,8 @@ impl CraftApp {
             picker_open: true,
             pending_delete_component: None,
             override_page_key: None,
-            override_targets_shown: 0,
-            override_list_shown: 0,
+            override_targets_page_idx: 0,
+            override_list_page_idx: 0,
         }
     }
 

@@ -326,9 +326,16 @@ impl Document {
 
     /// Authored master node clone (intent, not resolved geometry).
     pub fn master_node(&self, component: u64, variant: u64, id: u64) -> Option<Node> {
+        self.master_node_ref(component, variant, id).cloned()
+    }
+
+    /// Authored master node, borrowed (Sol PR32): read-only
+    /// callers (the Properties panel) must not clone the whole
+    /// authored subtree just to display one node's fields.
+    pub fn master_node_ref(&self, component: u64, variant: u64, id: u64) -> Option<&Node> {
         let def = find_component(&self.components, component)?;
         let variant = find_variant(def, variant)?;
-        find_tree(&variant.root, id).cloned()
+        find_tree(&variant.root, id)
     }
 
     /// Resolved preview rects by authored id (approximate measurer;
@@ -2136,6 +2143,23 @@ impl Document {
     /// every render. Fetching `limit + 1` tells the caller
     /// whether another page exists.
     pub fn override_targets_limited(&self, instance_id: u64, limit: usize) -> Vec<OverrideTarget> {
+        self.override_targets_range(instance_id, 0, limit)
+    }
+
+    /// The `limit` override targets starting at `offset`, in
+    /// [`Document::override_targets`] order (Sol PR32): the
+    /// Properties panel renders ONE bounded page window
+    /// (Prev/Next), so targets before the window are counted
+    /// past without cloning their name/path, and enumeration
+    /// stops once the window (plus its has-more probe) is full.
+    /// Earlier pages are never retained or re-cloned to show a
+    /// later one.
+    pub fn override_targets_range(
+        &self,
+        instance_id: u64,
+        offset: usize,
+        limit: usize,
+    ) -> Vec<OverrideTarget> {
         let mut out = Vec::new();
         let Some(node) = self.find(instance_id) else {
             return out;
@@ -2196,6 +2220,7 @@ impl Document {
                 .get(&(family, variant))
                 .and_then(|index| index.as_ref())
         }
+        #[allow(clippy::too_many_arguments)]
         fn walk<'a>(
             components: &'a [ComponentDef],
             cache: &mut IndexCache<'a>,
@@ -2204,6 +2229,8 @@ impl Document {
             variant: u64,
             prefix: &[OverrideSegment],
             out: &mut Vec<OverrideTarget>,
+            offset: usize,
+            seen: &mut usize,
             limit: usize,
         ) {
             if out.len() >= limit || prefix.len() as u32 >= MAX_REF_DEPTH {
@@ -2246,6 +2273,8 @@ impl Document {
                             next_variant,
                             &path,
                             out,
+                            offset,
+                            seen,
                             limit,
                         );
                     }
@@ -2274,18 +2303,24 @@ impl Document {
                             })
                             .is_some_and(|authored| authored.instance.is_none());
                         if resolves {
-                            let mut path = prefix.to_vec();
-                            path.push(OverrideSegment {
-                                key: node.key,
-                                component: family,
-                            });
-                            out.push(OverrideTarget {
-                                cache_id: node.id,
-                                depth: path.len(),
-                                path,
-                                kind: node.kind,
-                                name: node.name.clone(),
-                            });
+                            // Count past targets before the
+                            // window without cloning their
+                            // name/path (Sol PR32 bounded page).
+                            if *seen >= offset {
+                                let mut path = prefix.to_vec();
+                                path.push(OverrideSegment {
+                                    key: node.key,
+                                    component: family,
+                                });
+                                out.push(OverrideTarget {
+                                    cache_id: node.id,
+                                    depth: path.len(),
+                                    path,
+                                    kind: node.kind,
+                                    name: node.name.clone(),
+                                });
+                            }
+                            *seen += 1;
                         }
                         walk(
                             components,
@@ -2295,6 +2330,8 @@ impl Document {
                             variant,
                             prefix,
                             out,
+                            offset,
+                            seen,
                             limit,
                         );
                     }
@@ -2302,6 +2339,7 @@ impl Document {
             }
         }
         let mut cache = IndexCache::new();
+        let mut seen = 0usize;
         walk(
             &self.components,
             &mut cache,
@@ -2310,6 +2348,8 @@ impl Document {
             owner_variant,
             &[],
             &mut out,
+            offset,
+            &mut seen,
             limit,
         );
         out
@@ -2320,13 +2360,144 @@ impl Document {
     /// every target to build a name index. `None` exactly where
     /// [`Document::override_target_master`] is `None`.
     pub fn override_target_name(&self, instance_id: u64, path: &[OverrideSegment]) -> Option<&str> {
-        if self.is_cache_descendant(instance_id) {
-            return None;
+        self.override_target_names(instance_id, &[path])
+            .into_iter()
+            .next()
+            .flatten()
+    }
+
+    /// Authored names for a BATCH of override paths, borrowed
+    /// (Sol PR32): one result per input path, in input order,
+    /// `None` exactly where [`Document::override_target_name`]
+    /// is `None`. The Properties panel labels a whole page of
+    /// stored overrides through this instead of one linear
+    /// authored-tree scan per row: pending lookups are grouped
+    /// by `(family, variant)` at each path depth, and each
+    /// group is resolved by ONE shared authored traversal that
+    /// collects only the keys the batch actually needs (first
+    /// preorder match per key, stopping at instance boundaries
+    /// and as soon as every needed key is found — the same
+    /// semantics as `resolve_override`). A page of 50 rows
+    /// against a 20,000-node master therefore costs at most one
+    /// master traversal per family/depth, never 50.
+    pub fn override_target_names<'a>(
+        &'a self,
+        instance_id: u64,
+        paths: &[&[OverrideSegment]],
+    ) -> Vec<Option<&'a str>> {
+        let mut out: Vec<Option<&'a str>> = vec![None; paths.len()];
+        if paths.is_empty() || self.is_cache_descendant(instance_id) {
+            return out;
         }
-        let inst = self.find(instance_id)?.instance.as_ref()?;
-        let (authored, _, _) =
-            resolve_override(&self.components, inst.component, inst.variant, path)?;
-        Some(authored.name.as_str())
+        let Some(inst) = self.find(instance_id).and_then(|n| n.instance.as_ref()) else {
+            return out;
+        };
+        // One in-flight path resolution: `pos` is the segment
+        // being looked up in `(family, variant)`.
+        struct Pending {
+            idx: usize,
+            pos: usize,
+            family: u64,
+            variant: u64,
+        }
+        let mut pending: Vec<Pending> = paths
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| !path.is_empty() && path.len() as u32 <= MAX_REF_DEPTH)
+            .map(|(idx, _)| Pending {
+                idx,
+                pos: 0,
+                family: inst.component,
+                variant: inst.variant,
+            })
+            .collect();
+        while !pending.is_empty() {
+            // Group this depth's lookups by family/variant so
+            // each authored tree is traversed once for the whole
+            // batch, however many rows point into it.
+            pending.sort_by_key(|p| (p.family, p.variant));
+            let mut next: Vec<Pending> = Vec::new();
+            let mut start = 0;
+            while start < pending.len() {
+                let (family, variant_id) = (pending[start].family, pending[start].variant);
+                let mut end = start + 1;
+                while end < pending.len()
+                    && (pending[end].family, pending[end].variant) == (family, variant_id)
+                {
+                    end += 1;
+                }
+                let group = &pending[start..end];
+                start = end;
+                let Some(variant) = find_component(&self.components, family)
+                    .and_then(|def| find_variant(def, variant_id))
+                else {
+                    continue;
+                };
+                // Keys this group needs from this authored tree.
+                // A segment from another family never resolves
+                // (lineage is identity), so it is not collected.
+                let wanted: std::collections::HashSet<u64> = group
+                    .iter()
+                    .map(|p| paths[p.idx][p.pos])
+                    .filter(|segment| segment.component == family)
+                    .map(|segment| segment.key)
+                    .collect();
+                if wanted.is_empty() {
+                    continue;
+                }
+                // The one shared traversal for this group:
+                // first preorder match per wanted key, instance
+                // nodes are leaves, stop when all keys are found.
+                let mut found: HashMap<u64, &'a Node> = HashMap::new();
+                fn collect<'a>(
+                    node: &'a Node,
+                    wanted: &std::collections::HashSet<u64>,
+                    found: &mut HashMap<u64, &'a Node>,
+                ) {
+                    if wanted.contains(&node.key) {
+                        found.entry(node.key).or_insert(node);
+                        if found.len() == wanted.len() {
+                            return;
+                        }
+                    }
+                    if node.instance.is_some() {
+                        return;
+                    }
+                    for child in &node.children {
+                        collect(child, wanted, found);
+                        if found.len() == wanted.len() {
+                            return;
+                        }
+                    }
+                }
+                collect(&variant.root, &wanted, &mut found);
+                for p in group {
+                    let segment = paths[p.idx][p.pos];
+                    if segment.component != family {
+                        continue;
+                    }
+                    let Some(node) = found.get(&segment.key).copied() else {
+                        continue;
+                    };
+                    if p.pos + 1 == paths[p.idx].len() {
+                        // Roots and instance nodes are never
+                        // override endpoints.
+                        if node.key != variant.root.key && node.instance.is_none() {
+                            out[p.idx] = Some(node.name.as_str());
+                        }
+                    } else if let Some(nested) = &node.instance {
+                        next.push(Pending {
+                            idx: p.idx,
+                            pos: p.pos + 1,
+                            family: nested.component,
+                            variant: nested.variant,
+                        });
+                    }
+                }
+            }
+            pending = next;
+        }
+        out
     }
 
     /// Authored master values for ONE override target of a
@@ -3825,6 +3996,51 @@ mod master_tests {
         assert_eq!(doc.override_target_name(1, &label.path), Some("Label"));
         assert_eq!(doc.override_target_name(1, &[seg(100, 999)]), None);
         assert_eq!(doc.override_target_name(999, &label.path), None);
+        // Ranged enumeration (Sol PR32 bounded page window) is
+        // an exact slice of the full list at any offset, so
+        // Prev/Next renders one page without retaining earlier
+        // pages; past-the-end and zero-limit windows are empty.
+        assert_eq!(doc.override_targets_range(1, 1, 2), targets[1..3]);
+        assert_eq!(doc.override_targets_range(1, 3, 99), targets[3..]);
+        assert!(doc.override_targets_range(1, 4, 50).is_empty());
+        assert!(doc.override_targets_range(1, 2, 0).is_empty());
+        assert_eq!(doc.override_targets_range(3, 1, 2), outer[1..3]);
+        // Batched names (Sol PR32): one shared traversal per
+        // family/depth, results in input order, semantics
+        // identical to the single-path lookup — nested lineage
+        // resolves, while stale keys, wrong-family segments,
+        // root/instance endpoints and empty paths do not.
+        let nested = [seg(300, 2), seg(100, 3)];
+        assert_eq!(
+            doc.override_target_names(
+                3,
+                &[
+                    &nested,
+                    &[seg(300, 999)],
+                    &[seg(100, 3)],
+                    &[seg(300, 2)],
+                    &[],
+                    &nested,
+                ],
+            ),
+            [Some("Label"), None, None, None, None, Some("Label")]
+        );
+        assert_eq!(
+            doc.override_target_names(1, &[&label.path, &[seg(100, 1)]]),
+            [Some("Label"), None],
+            "root key is never an endpoint"
+        );
+        assert_eq!(
+            doc.override_target_names(999, &[&label.path]),
+            [None],
+            "unknown owner resolves nothing"
+        );
+        assert_eq!(
+            doc.override_target_names(label.cache_id, &[&label.path]),
+            [None],
+            "cache-descendant owner resolves nothing"
+        );
+        assert!(doc.override_target_names(1, &[]).is_empty());
     }
 
     #[test]

@@ -3021,9 +3021,11 @@ fn cache_double_click_in_resize_handle_zone_two_clicks(cx: &mut TestAppContext) 
 #[gpui::test]
 fn override_sections_paginate_bounded_and_reset_on_selection_change(cx: &mut TestAppContext) {
     // Sol PR32: a large instance must not build a Properties
-    // control per override target on every render. The page the
-    // panel renders is bounded by OVERRIDE_PAGE_SIZE until Show
-    // more, and moving selection to another instance resets it.
+    // control per override target on every render. Each
+    // section renders ONE bounded page window (Prev/Next
+    // replaces the window, earlier pages are not retained),
+    // and moving selection to another instance and back
+    // (A → B → A) resets both sections to the first page.
     use crate::panels::properties::OVERRIDE_PAGE_SIZE;
     let mut doc = Document::new();
     let frame = doc.create(NodeKind::Frame, 100.0, 80.0, 400.0, 400.0);
@@ -3043,34 +3045,148 @@ fn override_sections_paginate_bounded_and_reset_on_selection_change(cx: &mut Tes
         app.insert_instance_of(comp, cx);
         let second = app.selection[0];
         assert_ne!(second, frame);
-        assert_eq!(app.doc.override_targets(frame).len(), 120);
+        let all_ids: Vec<u64> = app
+            .doc
+            .override_targets(frame)
+            .iter()
+            .map(|t| t.cache_id)
+            .collect();
+        assert_eq!(all_ids.len(), 120);
+        // 120 stored overrides on A, so the stored-override
+        // window pages over a real total.
+        let overrides: Vec<Override> = app
+            .doc
+            .override_targets(frame)
+            .iter()
+            .map(|t| Override {
+                path: t.path.clone(),
+                value: OverrideValue::Fill(Color::rgb(1, 2, 3)),
+            })
+            .collect();
+        app.doc
+            .find_mut(frame)
+            .unwrap()
+            .instance
+            .as_mut()
+            .unwrap()
+            .overrides = overrides;
+        let total = app
+            .doc
+            .find(frame)
+            .unwrap()
+            .instance
+            .as_ref()
+            .unwrap()
+            .overrides
+            .len();
+        assert_eq!(total, 120);
 
-        // First render page is bounded, with more behind it.
-        let (page, has_more) = app.override_targets_page(frame);
+        // Selecting A and rendering adopts its page context.
+        app.selection = vec![frame];
+        let _ = app.render_properties(cx);
+
+        // First window is bounded, with more behind it.
+        let (page, has_more, page_idx) = app.override_targets_page(frame);
         assert_eq!(page.len(), OVERRIDE_PAGE_SIZE);
+        assert_eq!(
+            page.iter().map(|t| t.cache_id).collect::<Vec<_>>(),
+            all_ids[..OVERRIDE_PAGE_SIZE]
+        );
         assert!(has_more);
-        assert_eq!(app.override_list_limit(frame), OVERRIDE_PAGE_SIZE);
+        assert_eq!(page_idx, 0);
+        assert_eq!(
+            app.override_list_window(frame, total),
+            (0, OVERRIDE_PAGE_SIZE, 0)
+        );
 
-        // Show more grows by exactly one page each click.
-        app.show_more_overrides(frame, true, cx);
-        let (page, has_more) = app.override_targets_page(frame);
-        assert_eq!(page.len(), OVERRIDE_PAGE_SIZE * 2);
+        // Next REPLACES the window: still one page of rows,
+        // the second slice — earlier rows are not retained.
+        app.step_override_page(frame, true, true, cx);
+        let (page, has_more, page_idx) = app.override_targets_page(frame);
+        assert_eq!(page.len(), OVERRIDE_PAGE_SIZE, "window stays bounded");
+        assert_eq!(
+            page.iter().map(|t| t.cache_id).collect::<Vec<_>>(),
+            all_ids[OVERRIDE_PAGE_SIZE..OVERRIDE_PAGE_SIZE * 2]
+        );
         assert!(has_more);
-        app.show_more_overrides(frame, true, cx);
-        let (page, has_more) = app.override_targets_page(frame);
-        assert_eq!(page.len(), 120);
+        assert_eq!(page_idx, 1);
+        app.step_override_page(frame, true, true, cx);
+        let (page, has_more, page_idx) = app.override_targets_page(frame);
+        assert_eq!(page.len(), 20);
+        assert_eq!(
+            page.iter().map(|t| t.cache_id).collect::<Vec<_>>(),
+            all_ids[OVERRIDE_PAGE_SIZE * 2..]
+        );
         assert!(!has_more, "last page reports no more");
-        app.show_more_overrides(frame, false, cx);
-        assert_eq!(app.override_list_limit(frame), OVERRIDE_PAGE_SIZE * 2);
+        assert_eq!(page_idx, 2);
 
-        // Selection change to another instance resets both
-        // sections to the first page, however far the previous
-        // instance was expanded.
+        // Prev returns to the previous window, same bound.
+        app.step_override_page(frame, true, false, cx);
+        let (page, has_more, page_idx) = app.override_targets_page(frame);
+        assert_eq!(page.len(), OVERRIDE_PAGE_SIZE);
+        assert_eq!(
+            page.iter().map(|t| t.cache_id).collect::<Vec<_>>(),
+            all_ids[OVERRIDE_PAGE_SIZE..OVERRIDE_PAGE_SIZE * 2]
+        );
+        assert!(has_more);
+        assert_eq!(page_idx, 1);
+
+        // Stored-override window pages the same bounded way
+        // and clamps to the last page.
+        app.step_override_page(frame, false, true, cx);
+        assert_eq!(
+            app.override_list_window(frame, total),
+            (OVERRIDE_PAGE_SIZE, OVERRIDE_PAGE_SIZE * 2, 1)
+        );
+        app.step_override_page(frame, false, true, cx);
+        assert_eq!(
+            app.override_list_window(frame, total),
+            (OVERRIDE_PAGE_SIZE * 2, total, 2)
+        );
+        app.step_override_page(frame, false, true, cx);
+        assert_eq!(
+            app.override_list_window(frame, total),
+            (OVERRIDE_PAGE_SIZE * 2, total, 2),
+            "past-the-end page clamps to the last window"
+        );
+        app.step_override_page(frame, false, false, cx);
+        app.step_override_page(frame, false, false, cx);
+        assert_eq!(
+            app.override_list_window(frame, total),
+            (OVERRIDE_PAGE_SIZE, OVERRIDE_PAGE_SIZE * 2, 1)
+        );
+
+        // A → B: selecting the other instance and rendering
+        // resets both sections to the first page, however far
+        // A was paged — without any pager click on B.
         app.selection = vec![second];
-        let (page, has_more) = app.override_targets_page(second);
+        let _ = app.render_properties(cx);
+        let (page, has_more, page_idx) = app.override_targets_page(second);
         assert_eq!(page.len(), OVERRIDE_PAGE_SIZE);
         assert!(has_more);
-        assert_eq!(app.override_list_limit(second), OVERRIDE_PAGE_SIZE);
+        assert_eq!(page_idx, 0);
+        assert_eq!(
+            app.override_list_window(second, total),
+            (0, OVERRIDE_PAGE_SIZE, 0)
+        );
+
+        // B → A (the return trip): A does NOT resurrect the
+        // page it was left on; both sections start over.
+        app.selection = vec![frame];
+        let _ = app.render_properties(cx);
+        let (page, has_more, page_idx) = app.override_targets_page(frame);
+        assert_eq!(page.len(), OVERRIDE_PAGE_SIZE);
+        assert_eq!(
+            page.iter().map(|t| t.cache_id).collect::<Vec<_>>(),
+            all_ids[..OVERRIDE_PAGE_SIZE],
+            "A → B → A renders A's first window again"
+        );
+        assert!(has_more);
+        assert_eq!(page_idx, 0);
+        assert_eq!(
+            app.override_list_window(frame, total),
+            (0, OVERRIDE_PAGE_SIZE, 0)
+        );
     });
 }
 

@@ -15,8 +15,10 @@ pub(crate) const SWATCHES: [Color; 8] = [
 
 /// Override rows built per Properties render (Sol PR32): a
 /// near-cap instance has tens of thousands of targets, so both
-/// override sections page at this size with a Show more button
-/// instead of building a control per target on every render.
+/// override sections render ONE page window of this size with
+/// Prev/Next buttons instead of building a control per target
+/// on every render — and instead of retaining every page a
+/// Show-more button ever revealed.
 pub(crate) const OVERRIDE_PAGE_SIZE: usize = 50;
 
 impl CraftApp {
@@ -453,92 +455,196 @@ impl CraftApp {
     }
 
     /// Pagination key for one instance's override sections:
-    /// owner + component + variant, so a selection change to
-    /// another instance (or a swap under the same owner) resets
-    /// both sections to the first page at render time.
+    /// owner + component + variant, so a swap under the same
+    /// owner is a different page context than the old component.
     fn override_page_key(&self, owner: u64) -> Option<(u64, u64, u64)> {
         let inst = self.doc.find(owner)?.instance.as_ref()?;
         Some((owner, inst.component, inst.variant))
     }
 
-    /// Rows to show for `owner` given its stored count: the
-    /// stored count only applies while the page key still
-    /// matches this owner/component/variant.
-    fn override_shown(&self, owner: u64, stored: usize) -> usize {
-        match self.override_page_key(owner) {
-            Some(key) if self.override_page_key == Some(key) => stored.max(OVERRIDE_PAGE_SIZE),
-            _ => OVERRIDE_PAGE_SIZE,
+    /// Sync override pagination to the current selection
+    /// (Sol PR32): called on every Properties render, before
+    /// the sections are built. If the selected instance owner
+    /// (or its component/variant) differs from the stored page
+    /// key — including no instance selected, or master-edit —
+    /// both page indices reset to the first page and the new
+    /// key is adopted. Observing B therefore invalidates A's
+    /// page: A → B → A renders A from page one again, instead
+    /// of resurrecting the page A was left on. Selecting a
+    /// cache descendant keeps the same owner, so paging while
+    /// editing inside an instance is preserved.
+    pub(crate) fn sync_override_pagination(&mut self) {
+        let key = if self.in_master() {
+            None
+        } else {
+            self.selected_instance_owner()
+                .and_then(|owner| self.override_page_key(owner))
+        };
+        if self.override_page_key != key {
+            self.override_page_key = key;
+            self.override_targets_page_idx = 0;
+            self.override_list_page_idx = 0;
         }
     }
 
-    /// The override-target page the panel renders (Sol PR32):
-    /// at most the shown count of targets — bounded by
-    /// [`OVERRIDE_PAGE_SIZE`] until the user clicks Show more,
-    /// independent of the document cap — plus whether another
-    /// page exists (one extra target is probed, never rendered).
-    pub(crate) fn override_targets_page(&self, owner: u64) -> (Vec<OverrideTarget>, bool) {
-        let shown = self.override_shown(owner, self.override_targets_shown);
-        let mut fetched = self.doc.override_targets_limited(owner, shown + 1);
-        let has_more = fetched.len() > shown;
-        fetched.truncate(shown);
-        (fetched, has_more)
+    /// Stored page index for one section of `owner`: only
+    /// applies while the page key still matches this
+    /// owner/component/variant (render sync normally adopts
+    /// the key first; this keeps direct callers honest too).
+    fn override_page_idx(&self, owner: u64, targets: bool) -> usize {
+        match self.override_page_key(owner) {
+            Some(key) if self.override_page_key == Some(key) => {
+                if targets {
+                    self.override_targets_page_idx
+                } else {
+                    self.override_list_page_idx
+                }
+            }
+            _ => 0,
+        }
     }
 
-    /// Stored-override rows the panel renders for `owner`,
-    /// bounded the same way as the target page.
-    pub(crate) fn override_list_limit(&self, owner: u64) -> usize {
-        self.override_shown(owner, self.override_list_shown)
+    /// The override-target window the panel renders (Sol
+    /// PR32): at most [`OVERRIDE_PAGE_SIZE`] targets from the
+    /// current page — bounded independent of the document cap
+    /// and of how far the user has paged — plus whether a
+    /// next page exists (one extra target is probed, never
+    /// rendered) and the page index. Targets before the
+    /// window are counted past by the doc range enumeration,
+    /// never cloned or retained.
+    pub(crate) fn override_targets_page(&self, owner: u64) -> (Vec<OverrideTarget>, bool, usize) {
+        let page = self.override_page_idx(owner, true);
+        let offset = page.saturating_mul(OVERRIDE_PAGE_SIZE);
+        let mut fetched = self
+            .doc
+            .override_targets_range(owner, offset, OVERRIDE_PAGE_SIZE + 1);
+        let has_more = fetched.len() > OVERRIDE_PAGE_SIZE;
+        fetched.truncate(OVERRIDE_PAGE_SIZE);
+        (fetched, has_more, page)
     }
 
-    /// Show more: grow one section by a page for this owner.
-    /// A stale page key (selection moved since the counts were
-    /// stored) resets the other section to its first page.
-    pub(crate) fn show_more_overrides(
+    /// The stored-override window the panel renders for
+    /// `owner` out of `total` stored overrides: `(start, end,
+    /// page)` with `end - start <= OVERRIDE_PAGE_SIZE`. The
+    /// page is clamped to the last valid page, so resetting
+    /// overrides while on a deep page cannot strand the panel
+    /// on an empty window.
+    pub(crate) fn override_list_window(&self, owner: u64, total: usize) -> (usize, usize, usize) {
+        let last_page = total.saturating_sub(1) / OVERRIDE_PAGE_SIZE;
+        let page = self.override_page_idx(owner, false).min(last_page);
+        let start = page * OVERRIDE_PAGE_SIZE;
+        let end = (start + OVERRIDE_PAGE_SIZE).min(total);
+        (start, end, page)
+    }
+
+    /// Prev/Next: move one section's rendered window by one
+    /// page for this owner. The window replaces the previous
+    /// page; nothing accumulates. A stale page key (selection
+    /// moved since the indices were stored, without a render
+    /// sync in between) resets both sections first.
+    pub(crate) fn step_override_page(
         &mut self,
         owner: u64,
         targets: bool,
+        forward: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(key) = self.override_page_key(owner) else {
             return;
         };
         if self.override_page_key != Some(key) {
-            self.override_targets_shown = OVERRIDE_PAGE_SIZE;
-            self.override_list_shown = OVERRIDE_PAGE_SIZE;
+            self.override_targets_page_idx = 0;
+            self.override_list_page_idx = 0;
             self.override_page_key = Some(key);
         }
-        if targets {
-            self.override_targets_shown =
-                self.override_targets_shown.max(OVERRIDE_PAGE_SIZE) + OVERRIDE_PAGE_SIZE;
+        let idx = if targets {
+            &mut self.override_targets_page_idx
         } else {
-            self.override_list_shown =
-                self.override_list_shown.max(OVERRIDE_PAGE_SIZE) + OVERRIDE_PAGE_SIZE;
+            &mut self.override_list_page_idx
+        };
+        if forward {
+            *idx = idx.saturating_add(1);
+        } else {
+            *idx = idx.saturating_sub(1);
         }
         cx.notify();
     }
 
+    /// Prev/Next pager row for one override section: Prev is
+    /// disabled on the first page, Next on the last; the
+    /// label states the rendered window. Rendered whenever
+    /// either direction can move, so a deep page whose rows
+    /// vanished (master shrank) still offers a way back.
+    pub(crate) fn override_pager(
+        &self,
+        id_prefix: &str,
+        owner: u64,
+        targets: bool,
+        page: usize,
+        has_more: bool,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let prev = self.segmented(format!("{id_prefix}-prev"), "← Prev", false, page > 0);
+        let next = self.segmented(format!("{id_prefix}-next"), "Next →", false, has_more);
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(if page > 0 {
+                prev.on_click(cx.listener(move |this, _, _, cx| {
+                    this.step_override_page(owner, targets, false, cx);
+                }))
+            } else {
+                prev
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(label),
+            )
+            .child(if has_more {
+                next.on_click(cx.listener(move |this, _, _, cx| {
+                    this.step_override_page(owner, targets, true, cx);
+                }))
+            } else {
+                next
+            })
+    }
+
     /// Override list + targets for one instance (Sol PR32):
-    /// both sections are paginated, so the controls built per
-    /// render are bounded by the page size (plus one Show more
-    /// button each) no matter how large the instance expands.
-    /// Target enumeration is likewise limited to the page, and
-    /// override names are resolved per shown row — no
-    /// whole-instance indexes are built while editing a field.
+    /// each section renders ONE bounded page window, so the
+    /// controls built per render are bounded by the page size
+    /// (plus a Prev/Next pager each) no matter how large the
+    /// instance expands or how far the user has paged.
+    /// Target enumeration is limited to the window, and the
+    /// shown stored-override names are resolved in ONE batched
+    /// doc lookup — never one authored-tree scan per row.
     pub(crate) fn append_override_sections(
         &self,
         panel: Div,
         owner: u64,
         cx: &mut Context<Self>,
     ) -> Div {
-        let (targets, targets_has_more) = self.override_targets_page(owner);
+        let (targets, targets_has_more, targets_page) = self.override_targets_page(owner);
         let overrides: &[Override] = self
             .doc
             .find(owner)
             .and_then(|n| n.instance.as_ref())
             .map(|inst| inst.overrides.as_slice())
             .unwrap_or(&[]);
-        let list_shown = self.override_list_limit(owner).min(overrides.len());
-        let list_has_more = overrides.len() > list_shown;
+        let (list_start, list_end, list_page) = self.override_list_window(owner, overrides.len());
+        let list_window = &overrides[list_start..list_end];
+        let list_has_more = list_end < overrides.len();
+        // Batched name resolution for the shown window only:
+        // one shared authored traversal per family/depth for
+        // the whole page, however the rows are distributed.
+        let list_paths: Vec<&[OverrideSegment]> =
+            list_window.iter().map(|ov| ov.path.as_slice()).collect();
+        let list_names = self.doc.override_target_names(owner, &list_paths);
         // Dotted-marker membership for the shown targets only:
         // scan stored overrides against the bounded page paths
         // instead of indexing every override path.
@@ -552,34 +658,42 @@ impl CraftApp {
         panel
             .child(self.render_override_list(
                 owner,
-                &overrides[..list_shown],
+                list_window,
+                &list_names,
                 overrides.len(),
+                list_start,
+                list_page,
                 list_has_more,
                 cx,
             ))
             .child(self.render_override_targets(
                 owner,
                 &targets,
+                targets_page,
                 targets_has_more,
                 &overridden_paths,
                 cx,
             ))
     }
 
-    /// One page of stored overrides with per-override reset
-    /// (§13), labelled by target name + value summary. The
-    /// page slice and totals are computed once by
-    /// [`Self::append_override_sections`].
+    /// One page window of stored overrides with per-override
+    /// reset (§13), labelled by target name + value summary.
+    /// The window slice, its batched names and totals are
+    /// computed once by [`Self::append_override_sections`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_override_list(
         &self,
         owner: u64,
         overrides: &[Override],
+        names: &[Option<&str>],
         total: usize,
+        start: usize,
+        page: usize,
         has_more: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut section = div().flex().flex_col().gap_1();
-        if overrides.is_empty() {
+        if total == 0 {
             return section.child(
                 div()
                     .text_xs()
@@ -587,11 +701,8 @@ impl CraftApp {
                     .child("No overrides — instance follows master".to_string()),
             );
         }
-        for ov in overrides {
-            let target_name = self
-                .doc
-                .override_target_name(owner, &ov.path)
-                .unwrap_or("?");
+        for (ov, name) in overrides.iter().zip(names.iter()) {
+            let target_name = name.unwrap_or("?");
             let (kind, summary) = match &ov.value {
                 OverrideValue::Text(s) => {
                     let shown: String = s.chars().take(24).collect();
@@ -638,32 +749,35 @@ impl CraftApp {
                     ),
             );
         }
-        if has_more {
-            section = section.child(
-                self.segmented(
-                    "override-list-show-more".to_string(),
-                    &format!("Show more overrides ({} of {total})", overrides.len()),
-                    false,
-                    true,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.show_more_overrides(owner, false, cx);
-                })),
-            );
+        if page > 0 || has_more {
+            section = section.child(self.override_pager(
+                "override-list",
+                owner,
+                false,
+                page,
+                has_more,
+                format!(
+                    "Overrides {}–{} of {total}",
+                    start + 1,
+                    start + overrides.len()
+                ),
+                cx,
+            ));
         }
         section
     }
 
-    /// One page of overridable descendants of an instance
-    /// (§7.1): clicking one selects its cache node (instance
-    /// context) so the fields above edit overrides. Indented
-    /// by boundary depth, dotted when already overridden. The
-    /// page and the overridden-path set are built once by
-    /// [`Self::append_override_sections`].
+    /// One page window of overridable descendants of an
+    /// instance (§7.1): clicking one selects its cache node
+    /// (instance context) so the fields above edit overrides.
+    /// Indented by boundary depth, dotted when already
+    /// overridden. The window and the overridden-path set are
+    /// built once by [`Self::append_override_sections`].
     pub(crate) fn render_override_targets(
         &self,
         owner: u64,
         targets: &[OverrideTarget],
+        page: usize,
         has_more: bool,
         overridden_paths: &HashSet<&[OverrideSegment]>,
         cx: &mut Context<Self>,
@@ -703,18 +817,21 @@ impl CraftApp {
                     })),
             );
         }
-        if has_more {
-            section = section.child(
-                self.segmented(
-                    "override-targets-show-more".to_string(),
-                    &format!("Show more targets (showing {})", targets.len()),
-                    false,
-                    true,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.show_more_overrides(owner, true, cx);
-                })),
-            );
+        if page > 0 || has_more {
+            let start = page.saturating_mul(OVERRIDE_PAGE_SIZE);
+            section = section.child(self.override_pager(
+                "override-targets",
+                owner,
+                true,
+                page,
+                has_more,
+                if targets.is_empty() {
+                    "No targets on this page".to_string()
+                } else {
+                    format!("Targets {}–{}", start + 1, start + targets.len())
+                },
+                cx,
+            ));
         }
         section
     }
@@ -841,9 +958,15 @@ impl CraftApp {
     // back-to-instance here; sizing/layout/align/distribute in
     // state.rs; target select, resets, pin, detach, swap, and
     // Edit master in master.rs; Delete/Create via do_action;
-    // field activation via activate_field. No handler mutates
-    // or navigates over a pending text buffer.
-    pub(crate) fn render_properties(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    // field activation via activate_field. The override
+    // Prev/Next pager only moves the rendered page window —
+    // no document or selection change — so it needs no gate.
+    // No handler mutates or navigates over a pending buffer.
+    pub(crate) fn render_properties(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Observe the selection before building anything: a
+        // changed instance owner invalidates the stored
+        // override pages (A → B → A starts A at page one).
+        self.sync_override_pagination();
         let mut panel = div()
             .id("properties-panel")
             .overflow_y_scroll()
@@ -915,7 +1038,13 @@ impl CraftApp {
         }
         match self.single_selection() {
             Some(sel) => {
-                let Some(node) = self.doc.find(sel).cloned() else {
+                // Borrow the selected node (Sol PR32): the
+                // panel reads only this node's own fields, so
+                // cloning it would copy the entire expanded
+                // subtree — every descendant node and string —
+                // on every render of a large instance/cache
+                // frame, before pagination even applies.
+                let Some(node) = self.doc.find(sel) else {
                     return panel;
                 };
                 let is_cache = self.doc.is_cache_descendant(sel);
@@ -955,15 +1084,15 @@ impl CraftApp {
                 if !is_cache {
                     panel = panel
                         .child(self.section_label("Sizing"))
-                        .child(self.sizing_row(&node, true, cx))
-                        .child(self.sizing_row(&node, false, cx));
+                        .child(self.sizing_row(node, true, cx))
+                        .child(self.sizing_row(node, false, cx));
                 }
                 // Layout: plain/instance-root layout is master or
                 // node intent; a plain cache frame's layout fields
                 // write a Layout override (§7.1). A nested instance
                 // cache node is a boundary — no layout section.
                 if node.kind == NodeKind::Frame && node.instance.is_none() {
-                    panel = panel.child(self.layout_section(&node, cx));
+                    panel = panel.child(self.layout_section(node, cx));
                     if is_cache && self.cache_field_overridden(OverrideKind::Layout) {
                         panel = panel.child(self.override_reset_row(
                             OverrideKind::Layout,
@@ -1220,7 +1349,7 @@ impl CraftApp {
         )));
         match self.master_single_selection() {
             Some(sel) => {
-                let Some(node) = self.doc.master_node(component, variant, sel) else {
+                let Some(node) = self.doc.master_node_ref(component, variant, sel) else {
                     return panel;
                 };
                 panel = panel
@@ -1254,10 +1383,10 @@ impl CraftApp {
                 }
                 panel = panel
                     .child(self.section_label("Sizing"))
-                    .child(self.sizing_row(&node, true, cx))
-                    .child(self.sizing_row(&node, false, cx));
+                    .child(self.sizing_row(node, true, cx))
+                    .child(self.sizing_row(node, false, cx));
                 if node.kind == NodeKind::Frame && node.instance.is_none() {
-                    panel = panel.child(self.layout_section(&node, cx));
+                    panel = panel.child(self.layout_section(node, cx));
                 }
                 if let Some(inst) = &node.instance {
                     let (nested_component, nested_variant) = (inst.component, inst.variant);
