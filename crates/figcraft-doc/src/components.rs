@@ -1535,31 +1535,35 @@ impl Document {
             // then overwrite the valid offset). Nodes without an
             // offset (auto-layout children) keep their relative
             // delta; the solver recomputes them on resolve.
-            fn normalize(node: &mut Node, wx: (f64, f64)) {
+            fn normalize(node: &mut Node, wx: (f64, f64), widened_valid: bool) {
                 let orig = (node.x as f64, node.y as f64);
                 node.x = wx.0 as f32;
                 node.y = wx.1 as f32;
                 let stored = (node.x as f64, node.y as f64);
+                // Shared origin invariant with canonicalize: the
+                // widened sum is authoritative only for a node
+                // reached via a freeform offset edge; an
+                // offset-less node resets origin to its stored f32.
+                let base = if widened_valid { wx } else { stored };
                 if node.instance.is_none() {
-                    // Shared origin invariant with canonicalize:
-                    // widened sum continues across authoritative
-                    // freeform offset edges; reset to stored f32
-                    // origin at offset-less (auto-layout) edges.
                     let freeform = node.layout.is_none();
                     for child in &mut node.children {
-                        let child_wx = match (freeform, child.offset) {
-                            (true, Some(o)) => (wx.0 + o.x as f64, wx.1 + o.y as f64),
+                        let (child_wx, child_valid) = match (freeform, child.offset) {
+                            (true, Some(o)) => ((base.0 + o.x as f64, base.1 + o.y as f64), true),
                             _ => (
-                                stored.0 + (child.x as f64 - orig.0),
-                                stored.1 + (child.y as f64 - orig.1),
+                                (
+                                    stored.0 + (child.x as f64 - orig.0),
+                                    stored.1 + (child.y as f64 - orig.1),
+                                ),
+                                false,
                             ),
                         };
-                        normalize(child, child_wx);
+                        normalize(child, child_wx, child_valid);
                     }
                 }
             }
             let _ = (root_x, root_y);
-            normalize(&mut root, (0.0, 0.0));
+            normalize(&mut root, (0.0, 0.0), true);
             let (fill, layout) = (root.fill, root.layout);
             doc.components.push(ComponentDef {
                 id: component_id,
