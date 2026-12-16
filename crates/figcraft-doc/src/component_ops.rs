@@ -1370,26 +1370,33 @@ impl Document {
             self.next_id = end;
             start
         };
-        fn author_canvas(node: &mut Node, cursor: &mut u64) {
+        fn author_canvas(node: &mut Node, parent: (f32, f32), cursor: &mut u64) {
             node.id = *cursor;
             *cursor += 1;
             node.key = 0;
-            // Canvas nodes carry no master offset metadata.
-            node.offset = None;
+            // Freeform children in a component (v2) document require
+            // offset intent; cache x/y are absolute, so store the
+            // parent-relative offset the validator/solver expect.
+            node.offset = Some(Point {
+                x: (node.x - parent.0).clamp(-2e6, 2e6),
+                y: (node.y - parent.1).clamp(-2e6, 2e6),
+            });
             // A still-linked nested instance keeps its cache as-is;
             // resolve reuses those ids instead of churning fresh ones.
             if node.instance.is_some() {
                 return;
             }
+            let pos = (node.x, node.y);
             for child in &mut node.children {
-                author_canvas(child, cursor);
+                author_canvas(child, pos, cursor);
             }
         }
         let Some(node) = self.find_mut(id) else {
             return false;
         };
+        let pos = (node.x, node.y);
         for child in &mut node.children {
-            author_canvas(child, &mut cursor);
+            author_canvas(child, pos, &mut cursor);
         }
         node.instance = None;
         node.key = 0;
@@ -1716,8 +1723,7 @@ impl Document {
         if instances > 0 && !detach_all {
             return DeleteComponentOutcome::NeedsChoice { instances };
         }
-        if let Err(e) = validate_component_document(self) {
-            eprintln!("delete_component validate-before refused: {e}");
+        if validate_component_document(self).is_err() {
             return DeleteComponentOutcome::Refused;
         }
         let backup = self.clone();
@@ -1760,7 +1766,6 @@ impl Document {
                 break;
             };
             if !self.detach_canvas_instance(node_id) {
-                eprintln!("delete_component canvas detach refused: {node_id}");
                 *self = backup;
                 return DeleteComponentOutcome::Refused;
             }
@@ -1773,11 +1778,9 @@ impl Document {
         } else {
             true
         };
-        let resolved = self.resolve();
-        if valid && resolved {
+        if valid && self.resolve() {
             DeleteComponentOutcome::Deleted { detached, pruned }
         } else {
-            eprintln!("delete_component final refused: valid={valid} resolved={resolved}");
             *self = backup;
             DeleteComponentOutcome::Refused
         }

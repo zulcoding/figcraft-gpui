@@ -1668,10 +1668,7 @@ impl Document {
         }
         let max_id = match validate_component_document(self) {
             Ok(max_id) => max_id,
-            Err(e) => {
-                eprintln!("resolve validate refused: {e}");
-                return false;
-            }
+            Err(_) => return false,
         };
         // Collect outermost instances and build their new caches
         // before mutating, so allocator preflight is exact.
