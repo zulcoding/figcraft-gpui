@@ -2709,6 +2709,10 @@ mod master_tests {
         // removal cannot reflow later siblings), solved with the
         // caller's measurer (paint geometry, not Approx).
         let (mut doc, comp, variant, _inst, root, icon, label) = card_doc();
+        // Label hugs its text so the measurer drives its width.
+        assert!(doc
+            .master_set_sizing(comp, variant, label, true, SizeMode::Hug)
+            .is_changed());
         let layout = AutoLayout {
             axis: Axis::Horizontal,
             gap: 8.0,
