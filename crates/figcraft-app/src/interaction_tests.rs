@@ -2428,6 +2428,101 @@ fn detach_and_swap_ui(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn measured_detach_non_auto_hug_exact_rects_before_after_undo(cx: &mut TestAppContext) {
+    // Dot PR32 P2: detach bakes with the paint measurer. A
+    // non-auto Hug instance with a Hug text override paints at
+    // shaped-text metrics (line height 1.3em, not the
+    // approximate measurer's 1.2em); the old approximate
+    // pre-bake resolve froze the approximate extent as the
+    // detached frame's Fixed size, so the child overflowed /
+    // the root snapped on the next measured relayout. Exact
+    // root/child rects must survive detach, relayout, undo,
+    // and redo unchanged.
+    let mut doc = Document::new();
+    let frame = doc.create(NodeKind::Frame, 100.0, 80.0, 160.0, 48.0);
+    doc.find_mut(frame).unwrap().name = "Badge".into();
+    let label = doc
+        .create_child(frame, NodeKind::Text, 112.0, 92.0, 80.0, 20.0)
+        .unwrap();
+    doc.set_text(label, "Hello");
+    doc.find_mut(label).unwrap().sizing = figcraft_doc::LayoutSizing {
+        width: figcraft_doc::AxisSizing::hug(),
+        height: figcraft_doc::AxisSizing::hug(),
+    };
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, _window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        assert!(app.doc.is_instance(frame), "frame became an instance");
+        assert!(
+            app.doc.find(frame).unwrap().layout.is_none(),
+            "non-auto root"
+        );
+        app.doc.find_mut(frame).unwrap().sizing = figcraft_doc::LayoutSizing {
+            width: figcraft_doc::AxisSizing::hug(),
+            height: figcraft_doc::AxisSizing::hug(),
+        };
+        assert!(app.relayout(cx));
+        let label_cache = app.doc.find(frame).unwrap().children[0].id;
+        app.select_cache_node(label_cache, cx);
+        assert!(
+            app.apply_cache_override(OverrideValue::Text("Detach measured please".into()), "Text")
+        );
+        assert!(app.relayout(cx), "painted baseline resolves");
+        let rects = |app: &CraftApp| {
+            let root = app.doc.find(frame).unwrap();
+            let child = &root.children[0];
+            (
+                (root.x, root.y, root.w, root.h),
+                (child.x, child.y, child.w, child.h),
+            )
+        };
+        let before = rects(app);
+        assert_eq!(before.0 .0, 100.0);
+        assert_eq!(before.0 .1, 80.0);
+        assert_eq!(before.1 .0, 112.0, "child at its authored offset");
+        assert_eq!(before.1 .1, 92.0);
+        assert!(
+            (before.1 .3 - 20.8).abs() < 0.01,
+            "paint line height 1.3em, not approximate 1.2em: {}",
+            before.1 .3
+        );
+        assert_eq!(
+            before.0 .2,
+            12.0 + before.1 .2,
+            "Hug extent = offset + child"
+        );
+        assert_eq!(
+            before.0 .3,
+            12.0 + before.1 .3,
+            "Hug extent = offset + child"
+        );
+
+        let depth = app.history.undo_depth();
+        app.selection = vec![frame];
+        app.detach_selection(cx);
+        assert!(!app.doc.is_instance(frame), "detached to a plain frame");
+        assert_eq!(app.history.undo_depth(), depth + 1, "one undo entry");
+        assert_eq!(rects(app), before, "exact rects after detach");
+        assert!(app.relayout(cx));
+        assert_eq!(rects(app), before, "measured relayout does not move them");
+        assert_eq!(
+            app.doc.find(frame).unwrap().children[0].text,
+            "Detach measured please",
+            "override baked into the authored child"
+        );
+
+        app.undo(cx);
+        assert!(app.doc.is_instance(frame), "undo restores the instance");
+        assert_eq!(rects(app), before, "exact rects after undo");
+        app.redo(cx);
+        assert!(!app.doc.is_instance(frame), "redo detaches again");
+        assert_eq!(rects(app), before, "exact rects after redo");
+    });
+}
+
+#[gpui::test]
 fn swap_chooser_controls_bounded_closed_and_open(cx: &mut TestAppContext) {
     // Sol PR32: selecting an instance in a document with many
     // tiny component families must not clone every other

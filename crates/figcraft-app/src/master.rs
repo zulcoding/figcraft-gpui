@@ -432,7 +432,14 @@ impl CraftApp {
     ) {
         let name = self.component_name(component);
         let snapshot = self.doc.clone();
-        match self.doc.delete_component(component, detach_all) {
+        // Measured detach-all bake (Dot PR32): instances baked
+        // into plain frames freeze the painted bounds, not the
+        // approximate measurer's.
+        let measurer = self.paint_measurer();
+        match self
+            .doc
+            .delete_component_with(component, detach_all, &measurer)
+        {
             DeleteComponentOutcome::Deleted { detached, pruned } => {
                 self.history.push_snapshot(snapshot);
                 self.pending_delete_component = None;
@@ -743,7 +750,13 @@ impl CraftApp {
     }
 
     /// Detach the selected instance into a plain frame (§9.3),
-    /// baking overrides into authored children.
+    /// baking overrides into authored children. Measured
+    /// transaction (Dot PR32): the doc op resolves with the
+    /// app's paint measurer before the bake and again before
+    /// this records history, so a non-auto Hug instance's
+    /// painted extent — not the approximate measurer's — is
+    /// what freezes into the detached frame. One transaction
+    /// snapshot becomes the history entry, like swap/overrides.
     pub(crate) fn detach_selection(&mut self, cx: &mut Context<Self>) {
         if !self.finish_inline_edit(cx) {
             return;
@@ -754,14 +767,26 @@ impl CraftApp {
             cx.notify();
             return;
         };
-        let snapshot = self.doc.clone();
-        if self.doc.detach_instance(owner) && self.relayout(cx) {
-            self.history.push_snapshot(snapshot);
-            self.selection = vec![owner];
-            self.status = "Instance detached — plain frame, appearance preserved".to_string();
-        } else {
-            self.doc = snapshot;
-            self.status = "Detach refused: component caps or id allocator".to_string();
+        let measurer = self.paint_measurer();
+        match self.doc.detach_instance_with_snapshot(owner, &measurer) {
+            (true, Some(snapshot)) => {
+                if self.relayout(cx) {
+                    self.history.push_snapshot(snapshot);
+                    self.selection = vec![owner];
+                    self.status =
+                        "Instance detached — plain frame, appearance preserved".to_string();
+                } else {
+                    self.doc = snapshot;
+                    self.status = "Detach refused: component caps or id allocator".to_string();
+                }
+            }
+            // `true` without its snapshot cannot happen (the
+            // doc transaction always returns it); a refusal has
+            // already restored the exact prior document, so
+            // record no history either way.
+            (true, None) | (false, _) => {
+                self.status = "Detach refused: component caps or id allocator".to_string();
+            }
         }
         cx.notify();
     }

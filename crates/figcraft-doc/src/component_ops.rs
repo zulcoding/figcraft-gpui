@@ -1496,36 +1496,70 @@ fn master_top_level(root: &Node, ids: &[u64]) -> Vec<u64> {
 }
 
 impl Document {
-    /// Detach one canvas instance into a plain frame (§9.3):
-    /// appearance, placement, offset, name and sizing preserved;
-    /// cache children become authored children with fresh ids and
-    /// cleared keys; nested instances stay linked with their
-    /// effective (outer-override-merged) overrides. Transactional.
+    /// Detach one canvas instance into a plain frame (§9.3) with
+    /// the approximate measurer; see
+    /// [`Document::detach_instance_with`] for the measured form
+    /// the app commits through.
     pub fn detach_instance(&mut self, id: u64) -> bool {
+        self.detach_instance_with(id, &ApproxTextMeasurer)
+    }
+
+    /// [`Document::detach_instance`] baked with the caller's text
+    /// measurer (the app's paint measurer, Dot PR32): the
+    /// pre-bake resolve, the bake itself, and the closing
+    /// resolve all measure with it, so a non-auto Hug instance's
+    /// painted extent is what freezes into the detached plain
+    /// frame's Fixed size — never the approximate measurer's
+    /// extent, which the next measured relayout would contradict
+    /// (child overflowing / root snapping). Appearance,
+    /// placement, offset, name and sizing preserved; cache
+    /// children become authored children with fresh ids and
+    /// cleared keys; nested instances stay linked with their
+    /// effective (outer-override-merged) overrides.
+    /// Transactional: refusal mutates nothing, allocator
+    /// included, so the caller records history only on `true`.
+    pub fn detach_instance_with(&mut self, id: u64, measurer: &dyn TextMeasurer) -> bool {
+        self.detach_instance_with_snapshot(id, measurer).0
+    }
+
+    /// [`Document::detach_instance_with`] returning the ONE
+    /// transaction snapshot (Dot PR32, mirroring
+    /// [`Document::set_override_with_snapshot`]): the pre-detach
+    /// clone rollback would restore, handed to the caller on
+    /// success as its history entry (and restore point if the
+    /// caller's measured relayout then refuses) instead of the
+    /// caller cloning the expanded document a second time.
+    /// Refusal returns `None` — the snapshot was the rollback.
+    pub fn detach_instance_with_snapshot(
+        &mut self,
+        id: u64,
+        measurer: &dyn TextMeasurer,
+    ) -> (bool, Option<Document>) {
         if self.is_cache_descendant(id) || !self.is_instance(id) {
-            return false;
+            return (false, None);
         }
         let backup = self.clone();
-        if self.detach_canvas_instance(id)
+        if self.detach_canvas_instance(id, measurer)
             && validate_component_document(self).is_ok()
-            && self.resolve()
+            && self.resolve_with(measurer)
         {
             // The owner no longer expands a cache (Sol PR32):
             // a retained target window for it must not serve.
             self.invalidate_authored_revision();
-            true
+            (true, Some(backup))
         } else {
             *self = backup;
-            false
+            (false, None)
         }
     }
 
     /// Canvas detach without the outer transaction (delete flow
     /// batches several detaches into one undo step). Assumes a
-    /// validated document; resolves first so the cache being baked
-    /// is current.
-    fn detach_canvas_instance(&mut self, id: u64) -> bool {
-        if !self.resolve() {
+    /// validated document; resolves first — with the caller's
+    /// measurer, so the cache being baked carries the painted
+    /// bounds — so the cache being baked is current.
+    fn detach_canvas_instance(&mut self, id: u64, measurer: &dyn TextMeasurer) -> bool {
+        if !self.resolve_with(measurer) {
             return false;
         }
         let Some(node) = self.find(id) else {
@@ -1534,8 +1568,22 @@ impl Document {
         if node.instance.is_none() {
             return false;
         }
+        // Reserve exactly the ids authoring below will hand out
+        // (Dot PR32): a still-linked nested instance is authored
+        // itself but its cache descendants keep their ids, so
+        // counting past that boundary over-reserves and refuses
+        // detach near allocator exhaustion for ids never used.
         fn count(node: &Node) -> u64 {
-            node.children.iter().map(|c| 1 + count(c)).sum::<u64>()
+            node.children
+                .iter()
+                .map(|c| {
+                    if c.instance.is_some() {
+                        1
+                    } else {
+                        1 + count(c)
+                    }
+                })
+                .sum::<u64>()
         }
         let fresh = count(node);
         let mut cursor = if fresh == 0 {
@@ -1614,6 +1662,7 @@ impl Document {
         containing: u64,
         containing_variant: u64,
         node_id: u64,
+        measurer: &dyn TextMeasurer,
     ) -> bool {
         // Gather the instance and expand it before mutating.
         let Some(def) = find_component(&self.components, containing) else {
@@ -1632,9 +1681,12 @@ impl Document {
         let frame_pos = (node.x, node.y);
         let detached_sizing = node.sizing;
         let deleted = inst.component;
+        // Measured expansion (Dot PR32): the baked children and
+        // the materialized Hug extent carry the caller's
+        // (paint) metrics, like the canvas detach bake.
         let expander = Expander {
             components: &self.components,
-            measurer: &ApproxTextMeasurer,
+            measurer,
         };
         let (children, fill, layout) = expander.expand_instance(&inst, &inst.overrides, &[]);
         // A Hug instance of a non-auto root sizes from the expanded
@@ -1891,14 +1943,30 @@ impl Document {
         true
     }
 
-    /// Delete a component definition (§9.2/D5). With instances
+    /// Delete a component definition (§9.2/D5) with the
+    /// approximate measurer; see
+    /// [`Document::delete_component_with`] for the measured form
+    /// the app commits through.
+    pub fn delete_component(&mut self, component: u64, detach_all: bool) -> DeleteComponentOutcome {
+        self.delete_component_with(component, detach_all, &ApproxTextMeasurer)
+    }
+
+    /// [`Document::delete_component`] with every detach-all bake
+    /// (authored and canvas) and the closing resolve measured by
+    /// the caller's text measurer (Dot PR32, same rule as
+    /// [`Document::detach_instance_with`]). With instances
     /// anywhere (canvas or inside other masters) and
     /// `detach_all == false`, returns `NeedsChoice` and mutates
     /// nothing. With detach-all, every authored instance is detached
     /// (authored detach inside masters with override remapping,
     /// canvas detach on the canvas), the definition is removed, and
     /// overrides are revalidated — all in one transaction.
-    pub fn delete_component(&mut self, component: u64, detach_all: bool) -> DeleteComponentOutcome {
+    pub fn delete_component_with(
+        &mut self,
+        component: u64,
+        detach_all: bool,
+        measurer: &dyn TextMeasurer,
+    ) -> DeleteComponentOutcome {
         if find_component(&self.components, component).is_none() {
             return DeleteComponentOutcome::NotFound;
         }
@@ -1936,7 +2004,7 @@ impl Document {
             let Some((containing, variant, node_id)) = target else {
                 break;
             };
-            if !self.detach_authored_instance(containing, variant, node_id) {
+            if !self.detach_authored_instance(containing, variant, node_id, measurer) {
                 *self = backup;
                 return DeleteComponentOutcome::Refused;
             }
@@ -1948,7 +2016,7 @@ impl Document {
             let Some(&node_id) = ids.first() else {
                 break;
             };
-            if !self.detach_canvas_instance(node_id) {
+            if !self.detach_canvas_instance(node_id, measurer) {
                 *self = backup;
                 return DeleteComponentOutcome::Refused;
             }
@@ -1961,7 +2029,7 @@ impl Document {
         } else {
             true
         };
-        if valid && self.resolve() {
+        if valid && self.resolve_with(measurer) {
             self.invalidate_authored_revision();
             DeleteComponentOutcome::Deleted { detached, pruned }
         } else {
@@ -4370,6 +4438,140 @@ mod master_tests {
 
     fn label_cache(doc: &Document, instance: u64) -> Node {
         doc.find(instance).unwrap().children[1].clone()
+    }
+
+    #[test]
+    fn measured_detach_non_auto_hug_exact_rects_before_after_undo() {
+        // Dot PR32 P2: detach must bake with the caller's
+        // measurer, not the approximate one. Card (instance 2)
+        // is a non-auto root whose Hug title sits at offset
+        // (16, 16); with a measurer at 1em/char + 1.5em line
+        // height (approximate: 0.6em/char + 1.2em), the
+        // 15-char override paints 240x24 and the Hug instance
+        // extent is 256x40. The approximate bake froze
+        // 160x35.2 as Fixed, so the painted child overflowed
+        // the detached root on the next measured relayout.
+        let measurer =
+            |text: &str, font_size: f32| (text.chars().count() as f32 * font_size, font_size * 1.5);
+        let rect = |node: &Node| (node.x, node.y, node.w, node.h);
+        let mut doc = override_doc();
+        doc.find_mut(2).unwrap().sizing = LayoutSizing {
+            width: AxisSizing::hug(),
+            height: AxisSizing::hug(),
+        };
+        assert_eq!(
+            doc.set_override_with(
+                2,
+                &[seg(200, 2)],
+                OverrideValue::Text("Detach measured".into()),
+                &measurer,
+            ),
+            SetOverrideOutcome::Set
+        );
+        assert!(doc.resolve_with(&measurer));
+        let root_before = rect(doc.find(2).unwrap());
+        let child_before = rect(&doc.find(2).unwrap().children[0]);
+        assert_eq!(root_before, (300.0, 0.0, 256.0, 40.0), "measured extent");
+        assert_eq!(child_before, (316.0, 16.0, 240.0, 24.0), "measured title");
+
+        let (detached, snapshot) = doc.detach_instance_with_snapshot(2, &measurer);
+        assert!(detached, "measured detach commits");
+        let snapshot = snapshot.expect("one transaction snapshot for history");
+        assert_eq!(rect(snapshot.find(2).unwrap()), root_before);
+        assert_eq!(
+            rect(&snapshot.find(2).unwrap().children[0]),
+            child_before,
+            "snapshot is the exact pre-detach document"
+        );
+        assert!(!doc.is_instance(2), "plain frame after detach");
+        let root = doc.find(2).unwrap();
+        assert_eq!(rect(root), root_before, "root rect frozen as painted");
+        assert_eq!(
+            root.sizing.width.mode,
+            SizeMode::Fixed,
+            "non-auto Hug axis materializes Fixed"
+        );
+        assert_eq!(root.sizing.height.mode, SizeMode::Fixed);
+        assert_eq!(rect(&root.children[0]), child_before, "child rect baked");
+        assert_eq!(root.children[0].text, "Detach measured");
+        // The render-path measured resolve must not move
+        // anything: committed bounds are the painted bounds.
+        assert!(doc.resolve_with(&measurer));
+        assert_eq!(rect(doc.find(2).unwrap()), root_before);
+        assert_eq!(rect(&doc.find(2).unwrap().children[0]), child_before);
+
+        // Undo through the snapshot restores the instance at
+        // the exact measured rects; redo re-detaches identically.
+        let mut history = History::new();
+        history.push_snapshot(snapshot);
+        assert!(history.undo(&mut doc));
+        assert!(doc.is_instance(2), "undo restores the instance");
+        assert!(doc.resolve_with(&measurer));
+        assert_eq!(rect(doc.find(2).unwrap()), root_before, "undo root rect");
+        assert_eq!(
+            rect(&doc.find(2).unwrap().children[0]),
+            child_before,
+            "undo child rect"
+        );
+        assert!(history.redo(&mut doc));
+        assert!(!doc.is_instance(2), "redo detaches again");
+        assert!(doc.resolve_with(&measurer));
+        assert_eq!(rect(doc.find(2).unwrap()), root_before, "redo root rect");
+        assert_eq!(
+            rect(&doc.find(2).unwrap().children[0]),
+            child_before,
+            "redo child rect"
+        );
+    }
+
+    #[test]
+    fn detach_id_reservation_counts_authoring_boundary_only() {
+        // Dot PR32 P3: Outer (instance 3) expands to one nested
+        // Button instance whose cache holds 4 more nodes.
+        // Authoring the detach hands out ONE fresh id (the
+        // nested instance; its cache ids are kept), so with
+        // exactly one allocatable id left detach must succeed.
+        // Counting the nested cache descendants reserved 5 and
+        // refused at this boundary.
+        let mut doc = override_doc();
+        let nested_cache_ids: Vec<u64> = {
+            fn collect(node: &Node, out: &mut Vec<u64>) {
+                for child in &node.children {
+                    out.push(child.id);
+                    collect(child, out);
+                }
+            }
+            let mut out = Vec::new();
+            collect(&doc.find(3).unwrap().children[0], &mut out);
+            out
+        };
+        assert_eq!(nested_cache_ids.len(), 4, "nested cache descendants");
+        doc.next_id = u64::MAX - 1;
+        assert!(doc.detach_instance(3), "one authored id fits exactly");
+        let nested = &doc.find(3).unwrap().children[0];
+        assert_eq!(nested.id, u64::MAX - 1, "the single reserved id");
+        assert!(nested.instance.is_some(), "nested instance stays linked");
+        let kept: Vec<u64> = {
+            fn collect(node: &Node, out: &mut Vec<u64>) {
+                for child in &node.children {
+                    out.push(child.id);
+                    collect(child, out);
+                }
+            }
+            let mut out = Vec::new();
+            collect(nested, &mut out);
+            out
+        };
+        assert_eq!(kept, nested_cache_ids, "nested cache ids untouched");
+        assert_eq!(doc.next_id, u64::MAX, "allocator exactly exhausted");
+
+        // One id short of the authored count still refuses
+        // with no mutation at all.
+        let mut doc = override_doc();
+        doc.next_id = u64::MAX;
+        let before = doc.clone();
+        assert!(!doc.detach_instance(3), "no allocatable id refuses");
+        assert_eq!(doc, before, "refused detach mutates nothing");
     }
 
     #[test]
