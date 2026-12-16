@@ -2680,7 +2680,15 @@ mod tests {
         // app layer can safely record no history for it.
         let mut doc = button_doc();
         let text_id = 300u64;
-        let mut text = Node::new(text_id, NodeKind::Text, "plain".into(), 0.0, 0.0, 100.0, 20.0);
+        let mut text = Node::new(
+            text_id,
+            NodeKind::Text,
+            "plain".into(),
+            0.0,
+            0.0,
+            100.0,
+            20.0,
+        );
         text.text = "plain".into();
         doc.nodes.push(text);
         doc.next_id = 400;

@@ -1663,7 +1663,15 @@ fn component_doc_with_plain_text(over_cap_master: bool) -> (Document, u64) {
     let json = include_str!("../../../examples/components.craft.json");
     let mut doc = Document::from_json(json).expect("components fixture loads");
     let text_id = 10_000u64;
-    let mut node = Node::new(text_id, NodeKind::Text, "Plain".into(), 600.0, 400.0, 320.0, 40.0);
+    let mut node = Node::new(
+        text_id,
+        NodeKind::Text,
+        "Plain".into(),
+        600.0,
+        400.0,
+        320.0,
+        40.0,
+    );
     node.text = "plain".into();
     doc.nodes.push(node);
     doc.next_id = 10_001;
