@@ -2461,11 +2461,19 @@ fn swap_chooser_controls_bounded_closed_and_open(cx: &mut TestAppContext) {
         let card = app.doc.components[0].id;
         let panel = app.doc.components[1].id;
         // 119 more tiny families beside Panel: 120 swap targets.
+        // Every clone needs fresh variant/root/label ids, not
+        // just a fresh component id: validation registers all of
+        // them document-wide, and duplicate ids would make the
+        // swap at the end refuse on an invalid document.
         let template = app.doc.components[1].clone();
         for i in 0..119u64 {
             let mut def = template.clone();
             def.id = 10_000 + i;
             def.name = format!("Family {i}");
+            def.variants[0].id = 20_000 + i;
+            def.default_variant = 20_000 + i;
+            def.variants[0].root.id = 30_000 + 2 * i;
+            def.variants[0].root.children[0].id = 30_001 + 2 * i;
             app.doc.components.push(def);
         }
         let controls = |targets: usize, page: usize, has_more: bool| {
@@ -2913,20 +2921,43 @@ fn nested_instance_edit_master_opens_nested_component(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn reset_revealing_nested_override_status_is_neutral(cx: &mut TestAppContext) {
-    // Sol PR32: the fixture's authored nested Button instance
-    // carries its own text override ("Nested save"). Overriding
-    // the same label from the outer canvas instance and then
-    // resetting reveals the nested override, NOT the master —
-    // so neither per-field reset nor Reset All may claim the
-    // field/instance "follows master again"; they report only
-    // that this instance's override was removed.
+    // Sol PR32: an authored nested Button instance carrying its
+    // own text override ("Nested save"), overridden again from
+    // the outer canvas instance and then reset, reveals the
+    // nested override, NOT the master — so neither per-field
+    // reset nor Reset All may claim the field/instance "follows
+    // master again"; they report only that this instance's
+    // override was removed.
     let json = include_str!("../../../examples/components.craft.json");
-    let doc = Document::from_json(json).expect("components fixture loads");
+    let mut doc = Document::from_json(json).expect("components fixture loads");
     let outer = doc.nodes[1].id;
     let nested_label = doc.nodes[1].children[1].children[1].id;
     assert_eq!(doc.find(nested_label).unwrap().text, "Nested save");
     let (owner, path) = doc.cache_override_path(nested_label).unwrap();
     assert_eq!(owner, outer);
+    // The fixture's "Nested save" is only the OUTER instance's
+    // override; the nested Button authored inside the Card
+    // master carries none, so resetting the outer override
+    // alone would reveal the Button master ("Button"). Author
+    // the override on the nested instance itself (path[1] is
+    // the label segment inside the nested Button family), then
+    // drop the fixture's outer copy: the label must still read
+    // "Nested save", now solely from the authored nested
+    // override — the premise the resets below rely on.
+    doc.components[1].variants[0].root.children[1]
+        .instance
+        .as_mut()
+        .unwrap()
+        .overrides
+        .push(Override {
+            path: vec![path[1]],
+            value: OverrideValue::Text("Nested save".into()),
+        });
+    assert!(doc.reset_override(owner, &path, OverrideKind::Text));
+    assert_eq!(
+        doc.nodes[1].children[1].children[1].text, "Nested save",
+        "authored nested override alone sustains the label"
+    );
     let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
     app.update_in(cx, |app, _window, cx| {
         reset_viewport(app);
@@ -3707,6 +3738,9 @@ fn numeric_reformat_unchanged_does_not_pin_layout_override(cx: &mut TestAppConte
         padding: figcraft_doc::Insets::uniform(4.0),
         ..Default::default()
     };
+    // set_auto_layout only edits an existing auto frame; a plain
+    // frame must be enabled first or the edit is refused.
+    assert!(doc.enable_auto_layout(inner));
     assert!(doc.set_auto_layout(inner, layout));
     assert!(doc.resolve());
     let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));

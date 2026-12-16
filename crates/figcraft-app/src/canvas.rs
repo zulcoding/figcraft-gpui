@@ -599,7 +599,11 @@ impl CraftApp {
                     orig_bbox.3,
                 );
                 let (mut corr_x, mut corr_y) = (0.0, 0.0);
-                if snap_on {
+                // Zero displacement is a click, not a drag: snapping
+                // the untouched bbox to a nearby target would move
+                // the node on mouse-up (the final synthesized move
+                // runs at the release point) with no pointer motion.
+                if snap_on && (wx != start_world.0 || wy != start_world.1) {
                     let (dx, dy, guides) = snap_move(proposed, &snap_targets, snap_threshold);
                     corr_x = dx;
                     corr_y = dy;
@@ -661,7 +665,11 @@ impl CraftApp {
                     }
                     h = 1.0;
                 }
-                if snap_on {
+                // Zero displacement is a handle click, not a resize:
+                // snapping the untouched edge to a neighbor within
+                // the threshold would resize on mouse-up with no
+                // pointer motion (Sol PR32 neighbor-cache test).
+                if snap_on && (dx != 0.0 || dy != 0.0) {
                     // Snap only the moving edge(s) to target lines.
                     let (ml2, mt2, mr2, mb2) = (ml, mt, mr, mb);
                     let probe = (
