@@ -14,6 +14,8 @@ pub(crate) enum ActionKind {
     ZoomOut,
     ZoomReset,
     Delete,
+    CreateComponent,
+    InsertInstance,
 }
 
 impl CraftApp {
@@ -113,6 +115,8 @@ impl CraftApp {
                 cx.notify();
             }
             ActionKind::Delete => self.delete_selection(cx),
+            ActionKind::CreateComponent => self.create_component_selection(cx),
+            ActionKind::InsertInstance => self.insert_instance_action(cx),
         }
     }
     pub(crate) fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
@@ -139,6 +143,9 @@ impl CraftApp {
             .child(self.tool_button(Tool::Rectangle, cx))
             .child(self.tool_button(Tool::Ellipse, cx))
             .child(self.tool_button(Tool::Text, cx))
+            .child(div().w(px(8.0)))
+            .child(self.action_button("Component", ActionKind::CreateComponent, cx))
+            .child(self.action_button("Instance", ActionKind::InsertInstance, cx))
             .child(div().flex_1())
             .child(self.action_button("Save", ActionKind::Save, cx))
             .child(self.action_button("Load", ActionKind::Load, cx))

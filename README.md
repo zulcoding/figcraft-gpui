@@ -163,7 +163,7 @@ packages are wiped — re-install them with `./restore-deps.sh`
 ## Explicitly out of scope for this MVP
 
 - Wrap/grid layout, absolute-positioned children in auto frames
-- Components / variants / styles
+- Component variants/styles UI (model + basic create/insert instance landed PR #29–30; master-edit/overrides/variants UI in PR #31–33)
 - Vector networks / pen tool / boolean ops
 - Prototyping / interactions
 - Multiplayer / collaboration / CRDT sync
@@ -187,8 +187,9 @@ startup claims; do not quote Discord/GPUI marketing numbers for this app.
   geometry, properties UI, resize/reorder, perf/history hardening, IME
   regression evidence, stabilization — done.
 - Milestone D (PR #28–): components/instances/overrides/variants —
-  [RFC 0002](docs/rfcs/0002-components.md) proposed, implementation
-  gated on owner sign-off of its §15 decisions.
+  [RFC 0002](docs/rfcs/0002-components.md) signed off; model/resolve
+  (PR #29) and app wiring + basic create/insert instance (PR #30) done;
+  master-edit, overrides, variants UI next (PR #31–33).
 - Next candidates: incremental GPUI Kit chrome, real CJK IME smoke
   (IBus/Fcitx5 manual checklist), publish alpha.
 

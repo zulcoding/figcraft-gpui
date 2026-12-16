@@ -40,7 +40,11 @@ impl CraftApp {
                         .bg(kind_bg)
                         .text_xs()
                         .text_color(rgb(0xffffff))
-                        .child(node.kind.icon().to_string()),
+                        .child(if node.instance.is_some() {
+                            "◈".to_string()
+                        } else {
+                            node.kind.icon().to_string()
+                        }),
                 )
                 .child(
                     div()

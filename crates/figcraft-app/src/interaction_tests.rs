@@ -1946,3 +1946,38 @@ fn properties_rename_valid_near_cap_succeeds(cx: &mut TestAppContext) {
         assert!(app.status.contains("Renamed"), "status: {}", app.status);
     });
 }
+
+#[gpui::test]
+fn create_component_and_insert_instance_ui(cx: &mut TestAppContext) {
+    // PR30 basic wiring: selected frame -> component + instance,
+    // insert second instance, each one undo step.
+    let mut doc = Document::new();
+    let frame = doc.create(NodeKind::Frame, 100.0, 80.0, 160.0, 48.0);
+    doc.find_mut(frame).unwrap().name = "Card".into();
+    let label = doc
+        .create_child(frame, NodeKind::Text, 112.0, 92.0, 80.0, 20.0)
+        .unwrap();
+    doc.set_text(label, "Hello");
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, _window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        assert_eq!(app.doc.components.len(), 1);
+        assert!(app.doc.is_instance(frame));
+        assert_eq!(app.doc.find(frame).unwrap().children[0].text, "Hello");
+        assert_eq!(app.history.undo_depth(), 1);
+        assert!(app.status.contains("created"), "status: {}", app.status);
+
+        app.insert_instance_action(cx);
+        assert_eq!(app.selection.len(), 1);
+        let second = app.selection[0];
+        assert_ne!(second, frame);
+        assert!(app.doc.is_instance(second));
+        assert_eq!(app.doc.find(second).unwrap().children[0].text, "Hello");
+        assert_eq!(app.history.undo_depth(), 2);
+
+        // SVG export parity: both instances render master text.
+        assert_eq!(app.doc.to_svg().matches("Hello").count(), 2);
+    });
+}
