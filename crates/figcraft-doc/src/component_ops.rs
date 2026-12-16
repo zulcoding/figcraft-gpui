@@ -2018,10 +2018,15 @@ pub enum SwapComponentOutcome {
 
 /// One overridable descendant of a canvas instance (§7.1), as
 /// listed by [`Document::override_targets`] for the Properties
-/// panel: the cache node the user sees, the override path that
-/// addresses it, and the authored master values a reset would
-/// return to (before any nested instance's own stored override,
-/// which an outer reset reveals rather than removes).
+/// panel: ONLY the lightweight metadata the panel displays — the
+/// cache node the user sees, the override path that addresses
+/// it, kind, name, and depth (Sol PR32). Authored master values
+/// are deliberately NOT projected here: with many nested
+/// instances of one component, cloning the master text per
+/// expanded target amplifies a single authored string by the
+/// instance count on every panel rebuild, for values the panel
+/// never shows. Fetch them for one target, only when needed,
+/// via [`Document::override_target_master`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct OverrideTarget {
     /// Cache node id (selection identity, §6.3).
@@ -2033,12 +2038,22 @@ pub struct OverrideTarget {
     /// Nesting depth in override segments (1 = direct descendant);
     /// for panel indentation.
     pub depth: usize,
+}
+
+/// Authored master values for ONE override target, fetched
+/// lazily by [`Document::override_target_master`] (Sol PR32):
+/// what a reset would return to, before any nested instance's
+/// own stored override (which an outer reset reveals rather
+/// than removes). Cloning `text` here is one copy for the one
+/// target the caller asked about — never per expanded target.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverrideTargetMaster {
     /// Authored master text (Text targets only).
-    pub master_text: String,
-    pub master_fill: Color,
-    pub master_font_size: f32,
+    pub text: String,
+    pub fill: Color,
+    pub font_size: f32,
     /// Authored master layout; `Some` iff Layout-overridable.
-    pub master_layout: Option<AutoLayout>,
+    pub layout: Option<AutoLayout>,
 }
 
 impl Document {
@@ -2219,7 +2234,7 @@ impl Document {
                         );
                     }
                     None => {
-                        // Master values from the authored tree, not
+                        // Eligibility from the authored tree, not
                         // the cache (which already has overrides
                         // applied). A key that no longer resolves
                         // (missing, root, or now an instance) is
@@ -2227,7 +2242,13 @@ impl Document {
                         // than offer an edit set_override would
                         // refuse — plain descendants keep their
                         // own single-segment paths, so still walk.
-                        let master = master_index(components, cache, family, variant)
+                        // Existence only (Sol PR32): the authored
+                        // node is borrowed to check it resolves;
+                        // its text/values are never cloned into
+                        // the projection, so enumerating N nested
+                        // instances of one component costs no
+                        // per-target copy of the master text.
+                        let resolves = master_index(components, cache, family, variant)
                             .and_then(|index| {
                                 if node.key == index.root_key {
                                     None
@@ -2235,18 +2256,8 @@ impl Document {
                                     index.by_key.get(&node.key).copied()
                                 }
                             })
-                            .filter(|authored| authored.instance.is_none())
-                            .map(|authored| {
-                                (
-                                    authored.text.clone(),
-                                    authored.fill,
-                                    authored.font_size,
-                                    authored.layout,
-                                )
-                            });
-                        if let Some((master_text, master_fill, master_font_size, master_layout)) =
-                            master
-                        {
+                            .is_some_and(|authored| authored.instance.is_none());
+                        if resolves {
                             let mut path = prefix.to_vec();
                             path.push(OverrideSegment {
                                 key: node.key,
@@ -2258,10 +2269,6 @@ impl Document {
                                 path,
                                 kind: node.kind,
                                 name: node.name.clone(),
-                                master_text,
-                                master_fill,
-                                master_font_size,
-                                master_layout,
                             });
                         }
                         walk(
@@ -2288,6 +2295,34 @@ impl Document {
             &mut out,
         );
         out
+    }
+
+    /// Authored master values for ONE override target of a
+    /// canvas instance, fetched lazily (Sol PR32): the single
+    /// place master text is cloned, once, for the target the
+    /// caller actually needs (e.g. previewing a reset) — the
+    /// [`Document::override_targets`] enumeration the Properties
+    /// panel rebuilds carries no master values at all. `None`
+    /// for a non-instance / cache-descendant owner or a path
+    /// that does not resolve to an eligible endpoint, exactly
+    /// the targets enumeration would not list.
+    pub fn override_target_master(
+        &self,
+        instance_id: u64,
+        path: &[OverrideSegment],
+    ) -> Option<OverrideTargetMaster> {
+        if self.is_cache_descendant(instance_id) {
+            return None;
+        }
+        let inst = self.find(instance_id)?.instance.as_ref()?;
+        let (authored, _, _) =
+            resolve_override(&self.components, inst.component, inst.variant, path)?;
+        Some(OverrideTargetMaster {
+            text: authored.text.clone(),
+            fill: authored.fill,
+            font_size: authored.font_size,
+            layout: authored.layout,
+        })
     }
 
     /// Set (or replace) one override on a canvas instance (§7.1,
@@ -3716,13 +3751,30 @@ mod master_tests {
         assert_eq!(names, ["Icon", "Label", "Stack", "Dot"]);
         let label = &targets[1];
         assert_eq!(label.path, vec![seg(100, 3)]);
-        assert_eq!(label.master_text, "Button");
         assert_eq!(label.depth, 1);
+        // Master values are lazy (Sol PR32): fetched per target,
+        // only when asked — never projected into the enumeration.
+        let master = doc.override_target_master(1, &label.path).unwrap();
+        assert_eq!(master.text, "Button");
         assert!(
-            targets[2].master_layout.is_some(),
+            doc.override_target_master(1, &targets[2].path)
+                .unwrap()
+                .layout
+                .is_some(),
             "Stack is Layout-eligible"
         );
-        assert!(targets[0].master_layout.is_none());
+        assert!(doc
+            .override_target_master(1, &targets[0].path)
+            .unwrap()
+            .layout
+            .is_none());
+        // Lazy fetch refuses what enumeration would not list:
+        // unknown owner, cache-descendant owner, stale path.
+        assert!(doc.override_target_master(999, &label.path).is_none());
+        assert!(doc
+            .override_target_master(label.cache_id, &label.path)
+            .is_none());
+        assert!(doc.override_target_master(1, &[seg(100, 999)]).is_none());
         // Nested descendants carry the boundary path; the nested
         // instance node itself is not a target.
         let outer = doc.override_targets(3);
@@ -3768,15 +3820,90 @@ mod master_tests {
             .component = 200;
         assert!(doc.override_targets(3).is_empty());
         // Boundary key unknown in the outer master: also skipped,
-        // while the sibling canvas instance still enumerates with
-        // correct master values through the shared index.
+        // while the sibling canvas instance still enumerates
+        // through the shared index.
         let mut doc = override_doc();
         doc.nodes[2].children[0].key = 999;
         assert!(doc.override_targets(3).is_empty());
         let targets = doc.override_targets(1);
         assert_eq!(targets.len(), 4);
-        assert_eq!(targets[1].master_text, "Button");
-        assert!(targets[2].master_layout.is_some());
+        assert_eq!(
+            doc.override_target_master(1, &targets[1].path)
+                .unwrap()
+                .text,
+            "Button"
+        );
+        assert!(doc
+            .override_target_master(1, &targets[2].path)
+            .unwrap()
+            .layout
+            .is_some());
+    }
+
+    #[test]
+    fn override_targets_projection_does_not_amplify_master_text() {
+        // Sol PR32 (-8): 64 nested instances of one component
+        // under a selected owner, 1 MiB authored master label,
+        // short nested text overrides. The Properties projection
+        // must stay lightweight — bounded by target metadata,
+        // never 64 MiB of cloned master text it does not display
+        // — while the lazy fetch still returns the full master
+        // value for the one target asked about.
+        let mut doc = override_doc();
+        let big = "x".repeat(1024 * 1024);
+        // Button master label (component 100, root children[1]).
+        doc.components[0].variants[0].root.children[1].text = big.clone();
+        // Outer master (component 300): 63 more nested Button
+        // instances beside the fixture's one (key 2).
+        let outer_root = &mut doc.components[2].variants[0].root;
+        for i in 0..63u64 {
+            outer_root.children.push(nested_instance(
+                320 + i,
+                "Button instance",
+                10 + i,
+                Point {
+                    x: 12.0,
+                    y: 12.0 + i as f32,
+                },
+                100,
+                101,
+            ));
+        }
+        doc.components[2].next_key = 100;
+        // Short override per nested label, stored on the canvas
+        // Outer instance (id 3) before expansion.
+        let keys: Vec<u64> = std::iter::once(2).chain(10..73).collect();
+        let outer = doc.nodes[2].instance.as_mut().unwrap();
+        for key in &keys {
+            outer.overrides.push(Override {
+                path: vec![seg(300, *key), seg(100, 3)],
+                value: OverrideValue::Text("hi".into()),
+            });
+        }
+        assert!(doc.resolve(), "amplification fixture resolves");
+
+        let targets = doc.override_targets(3);
+        let labels: Vec<&OverrideTarget> =
+            targets.iter().filter(|t| t.name == "Label").collect();
+        assert_eq!(labels.len(), 64, "one label target per nested instance");
+        // Whole projection is metadata-sized: names + paths for
+        // every target together are orders of magnitude below
+        // ONE master text, let alone 64 copies of it.
+        let projected: usize = targets
+            .iter()
+            .map(|t| t.name.len() + t.path.len() * std::mem::size_of::<OverrideSegment>())
+            .sum();
+        assert!(
+            projected < 64 * 1024,
+            "projection {projected} bytes must not scale with master text"
+        );
+        // Cache labels show the short override, not the master.
+        assert_eq!(doc.find(labels[0].cache_id).unwrap().text, "hi");
+        // Lazy fetch: full master value, one target at a time.
+        let master = doc.override_target_master(3, &labels[0].path).unwrap();
+        assert_eq!(master.text, big);
+        let master = doc.override_target_master(3, &labels[63].path).unwrap();
+        assert_eq!(master.text.len(), 1024 * 1024);
     }
 
     #[test]

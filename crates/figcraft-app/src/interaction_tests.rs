@@ -2894,6 +2894,76 @@ fn inline_override_refusal_preserves_buffer_and_history(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn fill_swatch_click_commits_inline_edit_first(cx: &mut TestAppContext) {
+    // Sol PR32 (-4): clicking a Properties fill swatch during
+    // an inline cache-text edit finishes the edit first, then
+    // applies Fill — both overrides land, editor closed, one
+    // undo entry each. Driven through fill_swatch_click, the
+    // exact handler both swatch rows call.
+    let json = include_str!("../../../examples/components.craft.json");
+    let doc = Document::from_json(json).expect("components fixture loads");
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let mut dbl = down(140.0, 95.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        assert!(app.text_edit.is_some(), "inline override session opens");
+        app.on_key_down(&ctrl_key("a"), window, cx);
+        type_text(app, window, cx, "Swatch commit");
+
+        let red = crate::panels::properties::SWATCHES[1];
+        app.fill_swatch_click(red, cx);
+
+        assert!(app.text_edit.is_none(), "inline edit finished by swatch");
+        let label = app.doc.find(3).unwrap();
+        assert_eq!(label.text, "Swatch commit", "text committed first");
+        assert_eq!(label.fill, red, "fill override applied after");
+        assert_eq!(app.selection, vec![3]);
+        assert_eq!(app.history.undo_depth(), 2, "text + fill, one undo each");
+        assert!(app.status.contains("Fill"), "status: {}", app.status);
+    });
+}
+
+#[gpui::test]
+fn fill_swatch_click_aborts_on_inline_refusal(cx: &mut TestAppContext) {
+    // Sol PR32 (-4): same swatch handler, but the inline commit
+    // is refused (allocator exhausted, as in
+    // inline_override_refusal_preserves_buffer_and_history):
+    // the swatch must abort — no Fill commit over the pending
+    // buffer, session/buffer/selection/history preserved.
+    let json = include_str!("../../../examples/components.craft.json");
+    let mut doc = Document::from_json(json).expect("components fixture loads");
+    doc.nodes[1].children.clear();
+    doc.next_id = u64::MAX;
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let before = app.doc.clone();
+        let fill_before = app.doc.find(3).unwrap().fill;
+        let mut dbl = down(140.0, 95.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        assert!(app.text_edit.is_some(), "inline override session opens");
+        app.on_key_down(&ctrl_key("a"), window, cx);
+        type_text(app, window, cx, "Nope");
+
+        app.fill_swatch_click(crate::panels::properties::SWATCHES[1], cx);
+
+        assert!(
+            app.text_edit.is_some(),
+            "refused commit keeps the editor open"
+        );
+        assert_eq!(app.text_edit.as_ref().unwrap().buffer, "Nope");
+        assert_eq!(app.doc, before, "swatch aborted: nothing mutated");
+        assert_eq!(app.doc.find(3).unwrap().fill, fill_before, "no Fill commit");
+        assert_eq!(app.selection, vec![3]);
+        assert_eq!(app.history.undo_depth(), 0, "no history on refusal");
+        assert!(app.status.contains("refused"), "status: {}", app.status);
+    });
+}
+
+#[gpui::test]
 fn cache_double_click_in_resize_handle_zone_two_clicks(cx: &mut TestAppContext) {
     // Sol PR32: actual two-click sequence, not a lone
     // click_count=2. A 4x4 cache rect sits entirely inside the

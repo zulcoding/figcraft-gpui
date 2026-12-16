@@ -1018,6 +1018,12 @@ impl CraftApp {
         cx.notify();
     }
     pub(crate) fn align_selection(&mut self, align: Align, cx: &mut Context<Self>) {
+        // Properties/chrome mutation (Sol PR32 audit): finish
+        // any inline edit first; a refused commit aborts, so
+        // this never mutates over a pending text buffer.
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
         self.flush_active_field();
         if let Some((component, variant)) = self.master_target() {
             let snapshot = self.doc.clone();
@@ -1061,6 +1067,12 @@ impl CraftApp {
         cx.notify();
     }
     pub(crate) fn distribute_selection(&mut self, dir: Distribute, cx: &mut Context<Self>) {
+        // Properties/chrome mutation (Sol PR32 audit): finish
+        // any inline edit first; a refused commit aborts, so
+        // this never mutates over a pending text buffer.
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
         self.flush_active_field();
         if let Some((component, variant)) = self.master_target() {
             let snapshot = self.doc.clone();
@@ -1102,6 +1114,12 @@ impl CraftApp {
     // basis/geometry capture), snapshot once, mutate intent, relayout.
     // No-op/rejected edits record no history.
     pub(crate) fn toggle_auto_layout(&mut self, cx: &mut Context<Self>) {
+        // Properties/chrome mutation (Sol PR32 audit): finish
+        // any inline edit first; a refused commit aborts, so
+        // this never mutates over a pending text buffer.
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
         self.flush_active_field();
         if let Some((component, variant)) = self.master_target() {
             let Some(sel) = self.master_single_selection() else {
@@ -1180,6 +1198,12 @@ impl CraftApp {
         label: &str,
         cx: &mut Context<Self>,
     ) {
+        // Properties/chrome mutation (Sol PR32 audit): finish
+        // any inline edit first; a refused commit aborts, so
+        // this never mutates over a pending text buffer.
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
         self.flush_active_field();
         if let Some((component, variant)) = self.master_target() {
             let Some(sel) = self.master_single_selection() else {
@@ -1230,6 +1254,12 @@ impl CraftApp {
         cx.notify();
     }
     pub(crate) fn set_sizing(&mut self, width_axis: bool, mode: SizeMode, cx: &mut Context<Self>) {
+        // Properties/chrome mutation (Sol PR32 audit): finish
+        // any inline edit first; a refused commit aborts, so
+        // this never mutates over a pending text buffer.
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
         self.flush_active_field();
         if let Some((component, variant)) = self.master_target() {
             let Some(sel) = self.master_single_selection() else {

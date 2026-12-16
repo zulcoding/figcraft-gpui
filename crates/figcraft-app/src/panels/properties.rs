@@ -657,6 +657,63 @@ impl CraftApp {
         section
     }
 
+    /// Fill swatch click (canvas + master Properties, Sol PR32):
+    /// finish any inline edit FIRST — a refused commit aborts
+    /// the swatch, so Fill never commits over a pending text
+    /// buffer and the refusal gate target navigation/reset use
+    /// is not bypassed. Then flush the Properties field and
+    /// route by context: cache descendant -> Fill override,
+    /// instance root -> status only, plain node -> set_fill,
+    /// master node -> master_set_fill.
+    pub(crate) fn fill_swatch_click(&mut self, color: Color, cx: &mut Context<Self>) {
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
+        self.flush_active_field();
+        if self.in_master() {
+            if let Some((component, variant)) = self.master_target() {
+                if let Some(sel) = self.master_single_selection() {
+                    let snapshot = self.doc.clone();
+                    let outcome = self.doc.master_set_fill(component, variant, sel, color);
+                    self.commit_master_outcome(
+                        snapshot,
+                        outcome,
+                        &format!("Master fill {}", color.to_hex()),
+                        cx,
+                    );
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(sel) = self.single_selection() {
+            if self.doc.is_cache_descendant(sel) {
+                // Fill override (§7.1); a nested-instance
+                // boundary refuses in the doc API.
+                self.apply_cache_override(
+                    OverrideValue::Fill(color),
+                    &format!("Fill {}", color.to_hex()),
+                );
+            } else if self.doc.is_instance(sel) {
+                self.status =
+                    "Instance root fill is master intent (override a descendant)".to_string();
+            } else {
+                self.history.commit(&self.doc);
+                self.doc.set_fill(sel, color);
+                self.status = format!("Fill {}", color.to_hex());
+            }
+            cx.notify();
+        }
+    }
+
+    // Inline-edit gate audit (Sol PR32): every Properties click
+    // handler finishes any inline session first and aborts on
+    // refusal — swatches (fill_swatch_click), picker open, and
+    // back-to-instance here; sizing/layout/align/distribute in
+    // state.rs; target select, resets, pin, detach, swap, and
+    // Edit master in master.rs; Delete/Create via do_action;
+    // field activation via activate_field. No handler mutates
+    // or navigates over a pending text buffer.
     pub(crate) fn render_properties(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = div()
             .id("properties-panel")
@@ -890,6 +947,14 @@ impl CraftApp {
                                 true,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
+                                // Opening the picker is chrome
+                                // navigation: finish inline first,
+                                // refusal keeps the session (audit
+                                // of Properties handlers, Sol PR32).
+                                if !this.finish_inline_edit(cx) {
+                                    return;
+                                }
+                                this.flush_active_field();
                                 this.picker_open = true;
                                 this.status =
                                     "Choose a component in the picker (below Layers)".to_string();
@@ -943,27 +1008,7 @@ impl CraftApp {
                             .border_1()
                             .border_color(if current { rgb(0xffffff) } else { rgb(BORDER) })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.flush_active_field();
-                                if let Some(sel) = this.single_selection() {
-                                    if this.doc.is_cache_descendant(sel) {
-                                        // Fill override (§7.1); a
-                                        // nested-instance boundary
-                                        // refuses in the doc API.
-                                        this.apply_cache_override(
-                                            OverrideValue::Fill(color),
-                                            &format!("Fill {}", color.to_hex()),
-                                        );
-                                    } else if this.doc.is_instance(sel) {
-                                        this.status =
-                                            "Instance root fill is master intent (override a descendant)"
-                                                .to_string();
-                                    } else {
-                                        this.history.commit(&this.doc);
-                                        this.doc.set_fill(sel, color);
-                                        this.status = format!("Fill {}", color.to_hex());
-                                    }
-                                    cx.notify();
-                                }
+                                this.fill_swatch_click(color, cx);
                             })),
                     );
                 }
@@ -1128,22 +1173,7 @@ impl CraftApp {
                                 .border_1()
                                 .border_color(if current { rgb(0xffffff) } else { rgb(BORDER) })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.flush_active_field();
-                                    if let Some((component, variant)) = this.master_target() {
-                                        if let Some(sel) = this.master_single_selection() {
-                                            let snapshot = this.doc.clone();
-                                            let outcome = this
-                                                .doc
-                                                .master_set_fill(component, variant, sel, color);
-                                            this.commit_master_outcome(
-                                                snapshot,
-                                                outcome,
-                                                &format!("Master fill {}", color.to_hex()),
-                                                cx,
-                                            );
-                                        }
-                                    }
-                                    cx.notify();
+                                    this.fill_swatch_click(color, cx);
                                 })),
                         );
                     }
