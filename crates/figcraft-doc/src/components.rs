@@ -2718,6 +2718,58 @@ mod tests {
     }
 
     #[test]
+    fn set_name_growth_validates_caps_transactionally() {
+        // Dot PR29 P2: a rename is growth, so on a component
+        // document it is validated against the §6.2 caps before
+        // committing; a refusal mutates nothing (including
+        // `next_id`), so the app layer records no history for it.
+        let mut doc = button_doc();
+        let plain_id = 300u64;
+        doc.nodes.push(Node::new(
+            plain_id,
+            NodeKind::Rectangle,
+            "plain".into(),
+            0.0,
+            0.0,
+            100.0,
+            20.0,
+        ));
+        doc.next_id = 400;
+        assert!(validate_component_document(&doc).is_ok());
+        let before = doc.clone();
+
+        // A name alone crossing the 64 MiB authored cap: refused.
+        assert!(!doc.set_name(plain_id, &"x".repeat(64 * 1024 * 1024 + 1)));
+        assert_eq!(doc, before, "over-cap set_name mutates nothing");
+
+        // Unknown id: refused, no mutation. Same name: no-op
+        // success even though validation would also pass.
+        assert!(!doc.set_name(999_999, "nope"));
+        assert_eq!(doc, before);
+        assert!(doc.set_name(plain_id, "plain"));
+        assert_eq!(doc, before);
+
+        // Instance rename is allowed (not master intent) and a
+        // valid rename still validates afterwards.
+        assert!(doc.set_name(1, "Renamed instance"));
+        assert!(doc.set_name(plain_id, &"y".repeat(200)));
+        assert!(validate_component_document(&doc).is_ok());
+
+        // Already-invalid document: even a small rename is
+        // refused rather than compounding the violation.
+        doc.components[0].variants[0].root.children[1].text = "x".repeat(1024 * 1024 + 1);
+        let invalid = doc.clone();
+        assert!(!doc.set_name(plain_id, "small"));
+        assert_eq!(doc, invalid);
+
+        // Component-free documents keep pre-PR29 behavior: the
+        // component caps do not apply to names either.
+        let mut legacy = Document::new();
+        let id = legacy.create(NodeKind::Rectangle, 0.0, 0.0, 100.0, 20.0);
+        assert!(legacy.set_name(id, &"x".repeat(2 * 1024 * 1024)));
+    }
+
+    #[test]
     fn serialized_bound_dominates_actual_with_huge_next_id() {
         let mut doc = button_doc();
         assert!(doc.resolve());
@@ -2815,11 +2867,11 @@ mod tests {
         assert!(!doc.disable_auto_layout(1));
         doc.set_fill(1, Color::rgb(1, 1, 1));
         doc.set_text(cache_label, "nope");
-        doc.set_name(cache_label, "nope");
+        assert!(!doc.set_name(cache_label, "nope"));
         assert_eq!(doc, before, "guards leave the document untouched");
         // Instance itself still moves/renames/deletes like a frame.
         assert!(doc.move_node(1, 10.0, 0.0));
-        doc.set_name(1, "Renamed instance");
+        assert!(doc.set_name(1, "Renamed instance"));
         assert_eq!(doc.find(1).unwrap().name, "Renamed instance");
         // Plain nodes in a component document still duplicate.
         let plain = doc.create(NodeKind::Rectangle, 500.0, 0.0, 10.0, 10.0);

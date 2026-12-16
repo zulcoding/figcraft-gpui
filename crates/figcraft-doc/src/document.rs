@@ -689,12 +689,43 @@ impl Document {
         }
     }
 
-    pub fn set_name(&mut self, id: u64, name: &str) {
+    /// Rename a node transactionally (Dot PR29 P2): a name is
+    /// growth (authored/expanded/serialized bytes all count it),
+    /// so on a component document the tentative document is
+    /// validated against the §6.2 caps before anything is
+    /// committed — a refusal (cache target, unknown id, or a cap
+    /// the new name would break) returns false and mutates
+    /// nothing, so callers must not record history or report
+    /// success. Instances rename like frames (only cache
+    /// descendants are master intent). Component-free documents
+    /// keep the pre-PR29 behavior. Validation runs at commit
+    /// time only, never per keystroke.
+    pub fn set_name(&mut self, id: u64, name: &str) -> bool {
         if self.is_cache_descendant(id) {
-            return;
+            return false;
         }
-        if let Some(n) = self.find_mut(id) {
+        let Some(current) = self.find(id).map(|n| n.name.as_str()) else {
+            return false;
+        };
+        if current == name {
+            return true;
+        }
+        if self.has_components() {
+            let mut candidate = self.clone();
+            let Some(n) = candidate.find_mut(id) else {
+                return false;
+            };
             n.name = name.to_string();
+            if crate::components::validate_component_document(&candidate).is_err() {
+                return false;
+            }
+            *self = candidate;
+            true
+        } else if let Some(n) = self.find_mut(id) {
+            n.name = name.to_string();
+            true
+        } else {
+            false
         }
     }
 

@@ -92,10 +92,10 @@ impl CraftApp {
     pub(crate) fn commit_text_edit(&mut self, cx: &mut Context<Self>) -> bool {
         // Flush any live IME composition: marked text becomes final
         // (chrome actions commit through here, so no preedit is lost
-        // or left dangling).
-        if let Some(s) = &mut self.text_edit {
-            s.marked = None;
-        }
+        // or left dangling). A refused commit restores the marked
+        // range (Dot PR29 P3): the session stays open, so the
+        // composition must survive exactly as it was.
+        let marked = self.text_edit.as_mut().and_then(|s| s.marked.take());
         let Some(session) = self.text_edit.as_ref() else {
             return true;
         };
@@ -109,6 +109,9 @@ impl CraftApp {
             let buffer = session.buffer.clone();
             let pre_commit = self.doc.clone();
             if !self.doc.set_text(id, &buffer) {
+                if let Some(s) = &mut self.text_edit {
+                    s.marked = marked;
+                }
                 self.status =
                     "Text refused: component caps exceeded — shorten the text or Esc to cancel"
                         .to_string();
@@ -120,6 +123,9 @@ impl CraftApp {
             // rather than recording history over stale cache.
             if !self.relayout(cx) {
                 self.doc = pre_commit;
+                if let Some(s) = &mut self.text_edit {
+                    s.marked = marked;
+                }
                 self.status =
                     "Text refused: resolve failed (component caps or id allocator) — Esc to cancel"
                         .to_string();

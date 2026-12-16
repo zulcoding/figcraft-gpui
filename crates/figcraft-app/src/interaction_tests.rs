@@ -1743,16 +1743,29 @@ fn ime_text_growth_refusal_unchanged_then_recovers(cx: &mut TestAppContext) {
         let huge = "x".repeat(1024 * 1024 + 1);
         app.on_key_down(&key("end"), window, cx);
         app.replace_and_mark_text_in_range(None, &huge, None, window, cx);
-        assert!(app.text_edit.as_ref().unwrap().marked.is_some());
+        let marked = app.text_edit.as_ref().unwrap().marked.clone();
+        assert!(marked.is_some());
         assert_eq!(app.doc, before, "composition never touches the doc");
-        app.replace_text_in_range(None, &huge, window, cx);
-        app.on_key_down(&key("enter"), window, cx);
+        // Clicking outside flushes the live composition into the
+        // commit; refusal must preserve the marked range exactly
+        // (Dot PR29 P3), not silently unmark it.
+        app.canvas_mouse_down(&down(900.0, 700.0), window, cx);
         assert_eq!(app.doc, before, "refused IME commit mutates nothing");
         assert_eq!(app.selection, selection);
         assert_eq!(app.history.undo_depth(), 0);
         assert_eq!(app.history.redo_depth(), 0);
         assert!(app.text_edit.is_some(), "session stays open on refusal");
+        assert_eq!(
+            app.text_edit.as_ref().unwrap().marked,
+            marked,
+            "marked range preserved on refusal"
+        );
         assert!(app.status.contains("refused"), "status: {}", app.status);
+        // Escape cancels the preserved composition only.
+        app.on_key_down(&key("escape"), window, cx);
+        assert!(app.text_edit.is_some());
+        assert!(app.text_edit.as_ref().unwrap().marked.is_none());
+        assert_eq!(app.text_edit.as_ref().unwrap().buffer, "plain");
         app.on_key_down(&ctrl_key("a"), window, cx);
         type_text(app, window, cx, "ok");
         app.on_key_down(&key("enter"), window, cx);
@@ -1790,5 +1803,146 @@ fn properties_text_growth_refusal_unchanged(cx: &mut TestAppContext) {
         assert_eq!(app.active_field, None);
         assert_eq!(app.doc, before);
         assert_eq!(app.history.undo_depth(), 0);
+    });
+}
+
+/// Valid component document whose expanded-byte total sits
+/// `margin` bytes below the 256 MiB §6.2 cap, so a 200-char
+/// rename of the plain target (delta +195 over "Plain") crosses
+/// the cap iff `margin < 195`. Accounting (NODE_OVERHEAD 384):
+/// master label text is exactly 1 MiB, so one instance expands
+/// to 384 + (384+4) + (384+5+1MiB) + name 1 = 1,049,738 bytes;
+/// 255 instances + plain target (384+5) + filler (384+1+text)
+/// leaves a 751,492-byte margin before the filler text, which
+/// is sized to leave exactly `margin`. Authored/serialized
+/// totals stay far below their caps, so expanded bytes bind.
+/// No resolve runs in these tests, so nothing materializes.
+fn component_doc_near_expanded_cap(margin: usize) -> (Document, u64) {
+    let json = include_str!("../../../examples/components.craft.json");
+    let mut doc = Document::from_json(json).expect("components fixture loads");
+    doc.components[0].variants[0].root.children[1].text = "x".repeat(1024 * 1024);
+    let mut template = doc.nodes[0].clone();
+    template.name = "I".into();
+    template.children.clear();
+    if let Some(inst) = &mut template.instance {
+        inst.overrides.clear();
+    }
+    doc.nodes = (0..255u64)
+        .map(|i| {
+            let mut inst = template.clone();
+            inst.id = 20_000 + i;
+            inst
+        })
+        .collect();
+    let plain_id = 10_000u64;
+    doc.nodes.push(Node::new(
+        plain_id,
+        NodeKind::Rectangle,
+        "Plain".into(),
+        600.0,
+        400.0,
+        100.0,
+        40.0,
+    ));
+    let mut filler = Node::new(
+        10_001,
+        NodeKind::Rectangle,
+        "F".into(),
+        600.0,
+        500.0,
+        100.0,
+        40.0,
+    );
+    filler.text = "x".repeat(751_492 - margin);
+    doc.nodes.push(filler);
+    doc.next_id = 30_000;
+    (doc, plain_id)
+}
+
+#[gpui::test]
+fn properties_and_layers_rename_refusal_unchanged(cx: &mut TestAppContext) {
+    // Dot PR29 P2: a rename crossing the caps is refused
+    // transactionally from both entry points — the Properties
+    // Name field and Layers double-click rename, which activates
+    // that same field. Document, selection, and history stay
+    // untouched; the field stays active with its buffer, and a
+    // live IME composition keeps its marked range (P3).
+    let (doc, plain) = component_doc_near_expanded_cap(100);
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.selection = vec![plain];
+        app.activate_field(FieldId::Name, window, cx);
+        let before = app.doc.clone();
+        let selection = app.selection.clone();
+        // Compose the 200-char name as marked IME text, then Tab:
+        // commit flushes the composition and must refuse.
+        app.replace_and_mark_text_in_range(None, &"x".repeat(200), None, window, cx);
+        assert_eq!(app.fields[FieldId::Name.idx()].input.marked, Some(0..200));
+        app.field_key_down(FieldId::Name, &key("tab"), window, cx);
+        assert_eq!(app.doc, before, "refused rename mutates nothing");
+        assert_eq!(app.selection, selection);
+        assert_eq!(app.history.undo_depth(), 0, "no history on refusal");
+        assert_eq!(app.history.redo_depth(), 0);
+        assert_eq!(app.active_field, Some(FieldId::Name), "field stays active");
+        assert!(app.fields[FieldId::Name.idx()].error);
+        assert_eq!(app.fields[FieldId::Name.idx()].input.buffer.len(), 200);
+        assert_eq!(
+            app.fields[FieldId::Name.idx()].input.marked,
+            Some(0..200),
+            "marked range preserved on refusal"
+        );
+        assert!(app.status.contains("refused"), "status: {}", app.status);
+        // Escape cancels the preserved composition, then the field.
+        app.field_key_down(FieldId::Name, &key("escape"), window, cx);
+        assert_eq!(app.active_field, Some(FieldId::Name));
+        assert!(app.fields[FieldId::Name.idx()].input.marked.is_none());
+        app.field_key_down(FieldId::Name, &key("escape"), window, cx);
+        assert_eq!(app.active_field, None);
+        assert_eq!(app.doc, before);
+        assert_eq!(app.history.undo_depth(), 0);
+
+        // Layers double-click rename activates the same Name field
+        // on the selected row; Enter refusal is identical.
+        app.selection = vec![plain];
+        app.activate_field(FieldId::Name, window, cx);
+        type_text(app, window, cx, &"y".repeat(200));
+        app.field_key_down(FieldId::Name, &key("enter"), window, cx);
+        assert_eq!(app.doc, before, "refused layers rename mutates nothing");
+        assert_eq!(app.selection, selection);
+        assert_eq!(app.history.undo_depth(), 0, "no history on refusal");
+        assert_eq!(app.history.redo_depth(), 0);
+        assert_eq!(app.active_field, Some(FieldId::Name));
+        assert!(app.status.contains("refused"), "status: {}", app.status);
+        // Shortening the name recovers: exactly one undo entry.
+        app.field_key_down(FieldId::Name, &ctrl_key("a"), window, cx);
+        type_text(app, window, cx, "Ok");
+        app.field_key_down(FieldId::Name, &key("enter"), window, cx);
+        assert_eq!(app.active_field, None);
+        assert_eq!(app.doc.find(plain).unwrap().name, "Ok");
+        assert_eq!(app.history.undo_depth(), 1);
+    });
+}
+
+#[gpui::test]
+fn properties_rename_valid_near_cap_succeeds(cx: &mut TestAppContext) {
+    // Dot PR29 P3 positive control: the same 200-char rename on
+    // a valid document 300 bytes below the expanded cap fits
+    // (delta +195), so it commits with exactly one undo entry —
+    // refusal above is the cap crossing, not a blanket rejection
+    // of near-cap documents.
+    let (doc, plain) = component_doc_near_expanded_cap(300);
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.selection = vec![plain];
+        app.activate_field(FieldId::Name, window, cx);
+        type_text(app, window, cx, &"x".repeat(200));
+        app.field_key_down(FieldId::Name, &key("enter"), window, cx);
+        assert_eq!(app.active_field, None, "valid near-cap rename commits");
+        assert_eq!(app.doc.find(plain).unwrap().name.len(), 200);
+        assert_eq!(app.history.undo_depth(), 1);
+        assert_eq!(app.history.redo_depth(), 0);
+        assert!(app.status.contains("Renamed"), "status: {}", app.status);
     });
 }

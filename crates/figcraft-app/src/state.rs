@@ -1089,7 +1089,10 @@ impl CraftApp {
     /// unchanged values record no history. One undo entry per commit.
     pub(crate) fn commit_field(&mut self, id: FieldId) -> bool {
         // Flush live IME composition: marked text becomes final.
-        self.fields[id.idx()].input.marked = None;
+        // A refused commit restores the marked range (Dot PR29
+        // P3): the field stays active, so the composition must
+        // survive exactly as it was, not silently unmark.
+        let marked = self.fields[id.idx()].input.marked.take();
         let buffer = self.fields[id.idx()].input.buffer.clone();
         let original = self.fields[id.idx()].original.clone();
         let target = self.fields[id.idx()].target;
@@ -1125,6 +1128,7 @@ impl CraftApp {
             return true;
         }
         let invalid = |this: &mut Self, msg: &str| -> bool {
+            this.fields[id.idx()].input.marked = marked.clone();
             this.fields[id.idx()].error = true;
             this.status = msg.to_string();
             false
@@ -1139,8 +1143,20 @@ impl CraftApp {
                     return invalid(self, "Name too long (max 200 chars)");
                 }
                 if self.doc.find(sel).map(|n| n.name.as_str()) != Some(name) {
-                    self.history.commit(&self.doc);
-                    self.doc.set_name(sel, name);
+                    // Name growth is transactional (Dot PR29 P2),
+                    // like text: caps are validated inside
+                    // `set_name` before history is recorded, so a
+                    // refused rename (Properties field or Layers
+                    // double-click, which activates this same
+                    // field) leaves document, selection, and
+                    // history untouched and the field active with
+                    // its buffer. No resolve: a canvas name is
+                    // not cache content.
+                    let snapshot = self.doc.clone();
+                    if !self.doc.set_name(sel, name) {
+                        return invalid(self, "Name refused: component caps exceeded");
+                    }
+                    self.history.push_snapshot(snapshot);
                 }
                 self.status = format!("Renamed to \"{name}\"");
             }
