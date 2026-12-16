@@ -107,7 +107,28 @@ pub enum OverrideValue {
     Layout(AutoLayout),
 }
 
+/// The value-kind half of an override's `(path, kind)` identity
+/// (§7.2: at most one override per pair per instance). Reset
+/// operations address an override by path + kind without needing
+/// to spell its current value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OverrideKind {
+    Text,
+    Fill,
+    FontSize,
+    Layout,
+}
+
 impl OverrideValue {
+    pub fn kind(&self) -> OverrideKind {
+        match self {
+            OverrideValue::Text(_) => OverrideKind::Text,
+            OverrideValue::Fill(_) => OverrideKind::Fill,
+            OverrideValue::FontSize(_) => OverrideKind::FontSize,
+            OverrideValue::Layout(_) => OverrideKind::Layout,
+        }
+    }
+
     fn kind_tag(&self) -> u8 {
         match self {
             OverrideValue::Text(_) => 0,
@@ -212,7 +233,7 @@ pub(crate) fn override_eligible(target: &Node, value: &OverrideValue) -> bool {
     }
 }
 
-fn override_value_domain(value: &OverrideValue) -> Result<(), String> {
+pub(crate) fn override_value_domain(value: &OverrideValue) -> Result<(), String> {
     match value {
         OverrideValue::Text(s) => {
             if s.len() as u64 > MAX_TEXT_BYTES {

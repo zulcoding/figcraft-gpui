@@ -10,12 +10,14 @@
 use std::collections::HashMap;
 
 use crate::components::{
-    authored_by_key, find_component, find_variant, validate_component_document, Expander,
+    authored_by_key, find_component, find_variant, override_eligible, override_value_domain,
+    resolve_override, validate_component_document, Expander,
 };
 use crate::edit::reorder_siblings;
 use crate::{
     Align, ApproxTextMeasurer, AutoLayout, AxisSizing, Color, Distribute, Document, LayoutSizing,
-    Node, NodeKind, OverrideSegment, Point, Rect, RectAxis, SizeMode, TextMeasurer, ZOrder,
+    Node, NodeKind, Override, OverrideKind, OverrideSegment, OverrideValue, Point, Rect, RectAxis,
+    SizeMode, TextMeasurer, ZOrder,
 };
 
 /// Outcome of [`Document::rename_component`].
@@ -1956,6 +1958,447 @@ impl Document {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Overrides + swap (RFC 0002 §7, §9, PR32).
+//
+// Path construction (§6.2/§6.3): expansion copies each authored
+// node's template `key` onto its cache node, so the override path
+// for a cache node is derived by walking from the outermost canvas
+// instance down to it, collecting one family-qualified segment per
+// instance boundary crossed plus the target's own segment. Plain
+// frames between boundaries contribute no segment. The family of a
+// segment is the component in which that key was authored: the
+// outermost instance's component for its direct cache children,
+// then each nested instance's referenced component for the level
+// below it. This is exactly the identity the expander's cache-id
+// index already uses, so path derivation and id preservation can
+// never disagree about which node an override addresses.
+//
+// Every mutation here is transactional in the same shape as the
+// master ops: preflight against the §6.2 resolver/eligibility/
+// domain rules, mutate, then validate the whole document against
+// the §6.2 caps (aggregate authored/expanded/serialized byte
+// budgets included — an override text is growth) and resolve; any
+// refusal restores the exact prior document, allocators included,
+// so the app records one undo step per committed op and none for a
+// refusal or no-op.
+// ---------------------------------------------------------------------------
+
+/// Outcome of [`Document::set_override`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SetOverrideOutcome {
+    /// Stored (replacing any existing override for the same
+    /// `(path, kind)`, §7.2). An override equal to the current
+    /// master value is still stored: it pins the field against
+    /// future master changes (§7.2), and reset is how you unpin.
+    Set,
+    /// The instance already carries exactly this value for the
+    /// `(path, kind)`; nothing mutated, no undo step.
+    Unchanged,
+    /// Not a canvas instance, path does not resolve, kind not
+    /// eligible for the target (§7.1), value out of domain, or the
+    /// §6.2 caps refused the tentative document. Nothing mutated.
+    Refused,
+}
+
+/// Outcome of [`Document::swap_component`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SwapComponentOutcome {
+    /// Instance now references the new component's default variant;
+    /// `dropped` overrides were discarded (§7.5: cross-component
+    /// swap drops all overrides — numeric key coincidence across
+    /// families is not correspondence).
+    Swapped { dropped: usize },
+    /// Already an instance of that component; nothing mutated.
+    Unchanged,
+    /// Not a canvas instance, unknown component, or caps refused.
+    /// Nothing mutated.
+    Refused,
+}
+
+/// One overridable descendant of a canvas instance (§7.1), as
+/// listed by [`Document::override_targets`] for the Properties
+/// panel: the cache node the user sees, the override path that
+/// addresses it, and the authored master values a reset would
+/// return to (before any nested instance's own stored override,
+/// which an outer reset reveals rather than removes).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverrideTarget {
+    /// Cache node id (selection identity, §6.3).
+    pub cache_id: u64,
+    /// Boundary path from the owning instance (§6.2).
+    pub path: Vec<OverrideSegment>,
+    pub kind: NodeKind,
+    pub name: String,
+    /// Nesting depth in override segments (1 = direct descendant);
+    /// for panel indentation.
+    pub depth: usize,
+    /// Authored master text (Text targets only).
+    pub master_text: String,
+    pub master_fill: Color,
+    pub master_font_size: f32,
+    /// Authored master layout; `Some` iff Layout-overridable.
+    pub master_layout: Option<AutoLayout>,
+}
+
+impl Document {
+    /// Semantic identity of a cache node (§6.3): the outermost
+    /// authored canvas instance that owns it and the override path
+    /// addressing it, derived from the template keys expansion
+    /// copied onto the cache (see module note above). `None` when
+    /// `id` is not inside any instance's cache. A nested instance
+    /// node itself yields a path ending at that instance node,
+    /// which override operations reject as an endpoint (§6.2).
+    pub fn cache_override_path(&self, id: u64) -> Option<(u64, Vec<OverrideSegment>)> {
+        fn walk(
+            nodes: &[Node],
+            ctx: Option<(u64, u64, Vec<OverrideSegment>)>,
+            id: u64,
+        ) -> Option<(u64, Vec<OverrideSegment>)> {
+            for node in nodes {
+                if node.id == id {
+                    let (owner, family, mut path) = ctx?;
+                    path.push(OverrideSegment {
+                        key: node.key,
+                        component: family,
+                    });
+                    return Some((owner, path));
+                }
+                let child_ctx = match &node.instance {
+                    Some(inst) => match &ctx {
+                        // Outermost authored instance: owner of every
+                        // override addressed into its cache (§9.1).
+                        None => Some((node.id, inst.component, Vec::new())),
+                        Some((owner, family, prefix)) => {
+                            let mut prefix = prefix.clone();
+                            prefix.push(OverrideSegment {
+                                key: node.key,
+                                component: *family,
+                            });
+                            Some((*owner, inst.component, prefix))
+                        }
+                    },
+                    None => ctx.clone(),
+                };
+                if let Some(found) = walk(&node.children, child_ctx, id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        walk(&self.nodes, None, id)
+    }
+
+    /// Stored override value for `(path, kind)` on a canvas
+    /// instance, if any.
+    pub fn override_value(
+        &self,
+        instance_id: u64,
+        path: &[OverrideSegment],
+        kind: OverrideKind,
+    ) -> Option<OverrideValue> {
+        let inst = self.find(instance_id)?.instance.as_ref()?;
+        inst.overrides
+            .iter()
+            .find(|ov| ov.path == path && ov.value.kind() == kind)
+            .map(|ov| ov.value.clone())
+    }
+
+    /// Every overridable descendant of a canvas instance (§7.1),
+    /// preorder over the expanded cache: plain cache nodes only —
+    /// nested instance nodes are boundaries, never endpoints, but
+    /// their cache descendants are listed with the longer path.
+    /// Empty for a non-instance or cache-descendant id.
+    pub fn override_targets(&self, instance_id: u64) -> Vec<OverrideTarget> {
+        let mut out = Vec::new();
+        let Some(node) = self.find(instance_id) else {
+            return out;
+        };
+        let Some(inst) = &node.instance else {
+            return out;
+        };
+        if self.is_cache_descendant(instance_id) {
+            return out;
+        }
+        let (owner_component, owner_variant) = (inst.component, inst.variant);
+        fn walk(
+            doc: &Document,
+            owner_component: u64,
+            owner_variant: u64,
+            nodes: &[Node],
+            family: u64,
+            prefix: &[OverrideSegment],
+            out: &mut Vec<OverrideTarget>,
+        ) {
+            for node in nodes {
+                let mut path = prefix.to_vec();
+                path.push(OverrideSegment {
+                    key: node.key,
+                    component: family,
+                });
+                match &node.instance {
+                    Some(nested) => walk(
+                        doc,
+                        owner_component,
+                        owner_variant,
+                        &node.children,
+                        nested.component,
+                        &path,
+                        out,
+                    ),
+                    None => {
+                        // Master values from the authored tree, not
+                        // the cache (which already has overrides
+                        // applied). A path that no longer resolves
+                        // is stale cache; skip it rather than offer
+                        // an edit set_override would refuse.
+                        if let Some((authored, _, _)) =
+                            resolve_override(&doc.components, owner_component, owner_variant, &path)
+                        {
+                            out.push(OverrideTarget {
+                                cache_id: node.id,
+                                depth: path.len(),
+                                path,
+                                kind: node.kind,
+                                name: node.name.clone(),
+                                master_text: authored.text.clone(),
+                                master_fill: authored.fill,
+                                master_font_size: authored.font_size,
+                                master_layout: authored.layout,
+                            });
+                        }
+                        walk(
+                            doc,
+                            owner_component,
+                            owner_variant,
+                            &node.children,
+                            family,
+                            prefix,
+                            out,
+                        );
+                    }
+                }
+            }
+        }
+        walk(
+            self,
+            owner_component,
+            owner_variant,
+            &node.children,
+            owner_component,
+            &[],
+            &mut out,
+        );
+        out
+    }
+
+    /// Set (or replace) one override on a canvas instance (§7.1,
+    /// §7.2). Transactional: eligibility, domain, and the §6.2
+    /// caps are all checked before commit; refusal mutates
+    /// nothing. The cache re-expands in the same transaction, so
+    /// the new value is visible immediately.
+    pub fn set_override(
+        &mut self,
+        instance_id: u64,
+        path: &[OverrideSegment],
+        value: OverrideValue,
+    ) -> SetOverrideOutcome {
+        if self.is_cache_descendant(instance_id) {
+            return SetOverrideOutcome::Refused;
+        }
+        let Some(inst) = self.find(instance_id).and_then(|n| n.instance.clone()) else {
+            return SetOverrideOutcome::Refused;
+        };
+        if override_value_domain(&value).is_err() {
+            return SetOverrideOutcome::Refused;
+        }
+        let Some((target, _, _)) =
+            resolve_override(&self.components, inst.component, inst.variant, path)
+        else {
+            return SetOverrideOutcome::Refused;
+        };
+        if !override_eligible(target, &value) {
+            return SetOverrideOutcome::Refused;
+        }
+        if let Some(existing) = inst
+            .overrides
+            .iter()
+            .find(|ov| ov.path == path && ov.value.kind() == value.kind())
+        {
+            if existing.value == value {
+                return SetOverrideOutcome::Unchanged;
+            }
+        }
+        let backup = self.clone();
+        if let Some(node) = self.find_mut(instance_id) {
+            if let Some(inst) = &mut node.instance {
+                if let Some(existing) = inst
+                    .overrides
+                    .iter_mut()
+                    .find(|ov| ov.path == path && ov.value.kind() == value.kind())
+                {
+                    existing.value = value;
+                } else {
+                    inst.overrides.push(Override {
+                        path: path.to_vec(),
+                        value,
+                    });
+                }
+            }
+        }
+        if validate_component_document(self).is_ok() && self.resolve() {
+            SetOverrideOutcome::Set
+        } else {
+            *self = backup;
+            SetOverrideOutcome::Refused
+        }
+    }
+
+    /// Remove one override (`path` + `kind`) from a canvas
+    /// instance, returning the field to master tracking (§7.4).
+    /// `false` (no mutation) when there is no such override or the
+    /// id is not a canvas instance.
+    pub fn reset_override(
+        &mut self,
+        instance_id: u64,
+        path: &[OverrideSegment],
+        kind: OverrideKind,
+    ) -> bool {
+        if self.is_cache_descendant(instance_id) {
+            return false;
+        }
+        let present = self
+            .find(instance_id)
+            .and_then(|n| n.instance.as_ref())
+            .map(|inst| {
+                inst.overrides
+                    .iter()
+                    .any(|ov| ov.path == path && ov.value.kind() == kind)
+            })
+            .unwrap_or(false);
+        if !present {
+            return false;
+        }
+        let backup = self.clone();
+        if let Some(node) = self.find_mut(instance_id) {
+            if let Some(inst) = &mut node.instance {
+                inst.overrides
+                    .retain(|ov| !(ov.path == path && ov.value.kind() == kind));
+            }
+        }
+        // Shrinking cannot break the caps, but resolve can still
+        // refuse at allocator exhaustion if cache ids churn; roll
+        // back rather than leave stale cache (§6.3).
+        if validate_component_document(self).is_ok() && self.resolve() {
+            true
+        } else {
+            *self = backup;
+            false
+        }
+    }
+
+    /// Remove every override from a canvas instance (§13 Reset
+    /// overrides), returning how many were dropped. Zero means no
+    /// mutation (already pure master tracking, or not an instance).
+    pub fn reset_all_overrides(&mut self, instance_id: u64) -> usize {
+        if self.is_cache_descendant(instance_id) {
+            return 0;
+        }
+        let count = self
+            .find(instance_id)
+            .and_then(|n| n.instance.as_ref())
+            .map(|inst| inst.overrides.len())
+            .unwrap_or(0);
+        if count == 0 {
+            return 0;
+        }
+        let backup = self.clone();
+        if let Some(node) = self.find_mut(instance_id) {
+            if let Some(inst) = &mut node.instance {
+                inst.overrides.clear();
+            }
+        }
+        if validate_component_document(self).is_ok() && self.resolve() {
+            count
+        } else {
+            *self = backup;
+            0
+        }
+    }
+
+    /// Swap a canvas instance to a different component's default
+    /// variant (§7.5): all overrides drop (count returned), the
+    /// instance keeps its id, name, placement, and offset, and its
+    /// sizing follows the insert-instance rule (D6) for the new
+    /// root — Hug per axis when the new root is auto-layout/hug on
+    /// that axis, else Fixed at the new root size — so the swapped
+    /// instance is sized like a freshly inserted one rather than
+    /// inheriting geometry intent meant for the old master.
+    /// Transactional against the §6.2 caps (the new expansion may
+    /// be far larger); refusal mutates nothing. Swapping a canvas
+    /// instance cannot close a component cycle (the definition
+    /// graph is untouched); authored instances inside masters are
+    /// not addressable here and keep the master-edit guards.
+    pub fn swap_component(&mut self, instance_id: u64, new_component: u64) -> SwapComponentOutcome {
+        if self.is_cache_descendant(instance_id) {
+            return SwapComponentOutcome::Refused;
+        }
+        let Some(inst) = self.find(instance_id).and_then(|n| n.instance.clone()) else {
+            return SwapComponentOutcome::Refused;
+        };
+        if inst.component == new_component {
+            return SwapComponentOutcome::Unchanged;
+        }
+        let Some(def) = find_component(&self.components, new_component) else {
+            return SwapComponentOutcome::Refused;
+        };
+        let Some(variant) = find_variant(def, def.default_variant) else {
+            return SwapComponentOutcome::Refused;
+        };
+        let root = &variant.root;
+        let hug = |mode: SizeMode| {
+            if root.layout.is_some() || mode == SizeMode::Hug {
+                AxisSizing::hug()
+            } else {
+                AxisSizing::fixed()
+            }
+        };
+        let (variant_id, w, h, fill, layout, sizing) = (
+            variant.id,
+            root.w,
+            root.h,
+            root.fill,
+            root.layout,
+            LayoutSizing {
+                width: hug(root.sizing.width.mode),
+                height: hug(root.sizing.height.mode),
+            },
+        );
+        let dropped = inst.overrides.len();
+        let backup = self.clone();
+        if let Some(node) = self.find_mut(instance_id) {
+            node.instance = Some(crate::InstanceRef {
+                component: new_component,
+                variant: variant_id,
+                overrides: Vec::new(),
+            });
+            node.children.clear();
+            node.w = w;
+            node.h = h;
+            node.fill = fill;
+            node.layout = layout;
+            node.sizing = sizing;
+            node.key = 0;
+        }
+        if validate_component_document(self).is_ok() && self.resolve() {
+            SwapComponentOutcome::Swapped { dropped }
+        } else {
+            *self = backup;
+            SwapComponentOutcome::Refused
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2787,5 +3230,402 @@ mod master_tests {
             2,
             "icon+label back in stack"
         );
+    }
+    /// PR32 fixture: Button (auto root > Icon rect, Label text,
+    /// Stack auto frame > Dot rect), Card (freeform root > Title
+    /// text), Outer (freeform root > nested Button instance).
+    /// Canvas instances: 1 = Button, 2 = Card, 3 = Outer.
+    fn override_doc() -> Document {
+        use crate::{Axis, Insets};
+        let auto = |gap: f32, pad: f32| AutoLayout {
+            axis: Axis::Horizontal,
+            gap,
+            padding: Insets::uniform(pad),
+            ..Default::default()
+        };
+        let mut button_root = authored(110, NodeKind::Frame, "Button", 160.0, 48.0, 1, None);
+        button_root.layout = Some(auto(8.0, 12.0));
+        button_root.sizing = LayoutSizing {
+            width: AxisSizing::hug(),
+            height: AxisSizing::hug(),
+        };
+        let icon = authored(111, NodeKind::Rectangle, "Icon", 16.0, 16.0, 2, None);
+        let mut label = authored(112, NodeKind::Text, "Label", 60.0, 20.0, 3, None);
+        label.text = "Button".into();
+        label.sizing = LayoutSizing {
+            width: AxisSizing::hug(),
+            height: AxisSizing::hug(),
+        };
+        let mut stack = authored(113, NodeKind::Frame, "Stack", 40.0, 24.0, 4, None);
+        stack.layout = Some(auto(4.0, 2.0));
+        stack.children = vec![authored(114, NodeKind::Rectangle, "Dot", 8.0, 8.0, 5, None)];
+        button_root.children = vec![icon, label, stack];
+
+        let mut card_root = authored(210, NodeKind::Frame, "Card", 200.0, 120.0, 1, None);
+        let mut title = authored(
+            211,
+            NodeKind::Text,
+            "Title",
+            80.0,
+            20.0,
+            2,
+            Some(Point { x: 16.0, y: 16.0 }),
+        );
+        title.text = "Card title".into();
+        title.sizing = LayoutSizing {
+            width: AxisSizing::hug(),
+            height: AxisSizing::hug(),
+        };
+        card_root.children = vec![title];
+
+        let mut outer_root = authored(310, NodeKind::Frame, "Outer", 220.0, 90.0, 1, None);
+        outer_root.children = vec![nested_instance(
+            311,
+            "Button instance",
+            2,
+            Point { x: 12.0, y: 12.0 },
+            100,
+            101,
+        )];
+
+        let canvas_instance = |id: u64, name: &str, x: f32, w: f32, h: f32, comp: u64, var: u64| {
+            let mut n = Node::new(id, NodeKind::Frame, name.into(), x, 0.0, w, h);
+            n.instance = Some(InstanceRef {
+                component: comp,
+                variant: var,
+                overrides: Vec::new(),
+            });
+            n
+        };
+        let mut button = canvas_instance(1, "Button instance", 0.0, 160.0, 48.0, 100, 101);
+        button.sizing = LayoutSizing {
+            width: AxisSizing::hug(),
+            height: AxisSizing::hug(),
+        };
+        let mut doc = Document::new();
+        doc.schema_version = 2;
+        doc.components = vec![
+            def(100, "Button", 101, button_root, 6),
+            def(200, "Card", 201, card_root, 3),
+            def(300, "Outer", 301, outer_root, 3),
+        ];
+        doc.nodes = vec![
+            button,
+            canvas_instance(2, "Card instance", 300.0, 200.0, 120.0, 200, 201),
+            canvas_instance(3, "Outer instance", 600.0, 220.0, 90.0, 300, 301),
+        ];
+        doc.next_id = 1000;
+        assert!(doc.resolve(), "override fixture resolves");
+        doc
+    }
+
+    fn seg(component: u64, key: u64) -> OverrideSegment {
+        OverrideSegment { key, component }
+    }
+
+    fn label_cache(doc: &Document, instance: u64) -> Node {
+        doc.find(instance).unwrap().children[1].clone()
+    }
+
+    #[test]
+    fn set_replace_reset_override_lifecycle() {
+        let mut doc = override_doc();
+        let label_path = vec![seg(100, 3)];
+        assert_eq!(label_cache(&doc, 1).text, "Button");
+
+        assert_eq!(
+            doc.set_override(1, &label_path, OverrideValue::Text("Save".into())),
+            SetOverrideOutcome::Set
+        );
+        assert_eq!(label_cache(&doc, 1).text, "Save");
+        // Same value again: unchanged, no duplicate entry.
+        assert_eq!(
+            doc.set_override(1, &label_path, OverrideValue::Text("Save".into())),
+            SetOverrideOutcome::Unchanged
+        );
+        // Replace same (path, kind); a second kind coexists.
+        assert_eq!(
+            doc.set_override(1, &label_path, OverrideValue::Text("Send".into())),
+            SetOverrideOutcome::Set
+        );
+        assert_eq!(
+            doc.set_override(1, &label_path, OverrideValue::FontSize(20.0)),
+            SetOverrideOutcome::Set
+        );
+        assert_eq!(
+            doc.set_override(1, &[seg(100, 2)], OverrideValue::Fill(Color::rgb(1, 2, 3))),
+            SetOverrideOutcome::Set
+        );
+        let inst = doc.find(1).unwrap().instance.as_ref().unwrap();
+        assert_eq!(inst.overrides.len(), 3, "one entry per (path, kind)");
+        assert_eq!(label_cache(&doc, 1).text, "Send");
+        assert_eq!(label_cache(&doc, 1).font_size, 20.0);
+        assert_eq!(doc.find(1).unwrap().children[0].fill, Color::rgb(1, 2, 3));
+        assert_eq!(
+            doc.override_value(1, &label_path, OverrideKind::Text),
+            Some(OverrideValue::Text("Send".into()))
+        );
+        // The other Button (nested in Outer) is untouched.
+        assert!(cache_texts(&doc, 3).contains(&"Button".to_string()));
+
+        // Reset one kind: text returns to master, font size stays.
+        assert!(doc.reset_override(1, &label_path, OverrideKind::Text));
+        assert_eq!(label_cache(&doc, 1).text, "Button");
+        assert_eq!(label_cache(&doc, 1).font_size, 20.0);
+        assert!(!doc.reset_override(1, &label_path, OverrideKind::Text));
+        // Empty text is a valid override (§9).
+        assert_eq!(
+            doc.set_override(1, &label_path, OverrideValue::Text(String::new())),
+            SetOverrideOutcome::Set
+        );
+        assert_eq!(label_cache(&doc, 1).text, "");
+    }
+
+    #[test]
+    fn override_equal_to_master_pins_against_master_edit() {
+        // §7.2: equal-to-master is stored, not dropped — it pins.
+        let mut doc = override_doc();
+        let label_path = vec![seg(100, 3)];
+        assert_eq!(
+            doc.set_override(1, &label_path, OverrideValue::Text("Button".into())),
+            SetOverrideOutcome::Set
+        );
+        assert_eq!(
+            doc.find(1)
+                .unwrap()
+                .instance
+                .as_ref()
+                .unwrap()
+                .overrides
+                .len(),
+            1
+        );
+        let outcome = doc.master_set_text(100, 101, 112, "Renamed master");
+        assert_eq!(outcome, MasterEditOutcome::Changed { pruned: 0 });
+        assert_eq!(label_cache(&doc, 1).text, "Button", "pin holds");
+        assert!(doc.reset_override(1, &label_path, OverrideKind::Text));
+        assert_eq!(label_cache(&doc, 1).text, "Renamed master");
+    }
+
+    #[test]
+    fn master_edit_preserves_override() {
+        let mut doc = override_doc();
+        assert_eq!(
+            doc.set_override(1, &[seg(100, 3)], OverrideValue::Text("Mine".into())),
+            SetOverrideOutcome::Set
+        );
+        let outcome = doc.master_set_text(100, 101, 112, "New master");
+        assert_eq!(outcome, MasterEditOutcome::Changed { pruned: 0 });
+        assert_eq!(label_cache(&doc, 1).text, "Mine", "override survives");
+        assert!(
+            cache_texts(&doc, 3).contains(&"New master".to_string()),
+            "non-overridden instance follows master"
+        );
+    }
+
+    #[test]
+    fn set_override_invalid_target_rolls_back() {
+        let mut doc = override_doc();
+        let before = doc.clone();
+        let cases: Vec<(u64, Vec<OverrideSegment>, OverrideValue)> = vec![
+            // Text/FontSize on a rectangle (§7.1).
+            (1, vec![seg(100, 2)], OverrideValue::Text("x".into())),
+            (1, vec![seg(100, 2)], OverrideValue::FontSize(12.0)),
+            // Layout on a text node / on a frame without auto-layout.
+            (
+                1,
+                vec![seg(100, 3)],
+                OverrideValue::Layout(AutoLayout::default()),
+            ),
+            // Root is never an endpoint (§6.2/§7.3).
+            (
+                1,
+                vec![seg(100, 1)],
+                OverrideValue::Fill(Color::rgb(0, 0, 0)),
+            ),
+            // Instance node itself is never an endpoint.
+            (
+                3,
+                vec![seg(300, 2)],
+                OverrideValue::Fill(Color::rgb(0, 0, 0)),
+            ),
+            // Wrong family lineage: key 3 exists in Button, not Card.
+            (1, vec![seg(200, 3)], OverrideValue::Text("x".into())),
+            // Unknown key, empty path, out-of-domain values.
+            (1, vec![seg(100, 99)], OverrideValue::Text("x".into())),
+            (1, Vec::new(), OverrideValue::Text("x".into())),
+            (1, vec![seg(100, 3)], OverrideValue::FontSize(0.0)),
+            (1, vec![seg(100, 3)], OverrideValue::FontSize(f32::NAN)),
+            // Oversized text payload (§6.2 1 MiB cap).
+            (
+                1,
+                vec![seg(100, 3)],
+                OverrideValue::Text("x".repeat(1024 * 1024 + 1)),
+            ),
+            // Not an instance / unknown id.
+            (999, vec![seg(100, 3)], OverrideValue::Text("x".into())),
+        ];
+        for (instance, path, value) in cases {
+            assert_eq!(
+                doc.set_override(instance, &path, value),
+                SetOverrideOutcome::Refused,
+                "path {path:?} on {instance} must refuse"
+            );
+            assert_eq!(doc, before, "refusal mutates nothing");
+        }
+        // Cache descendant as owner is refused too.
+        let cache_label = label_cache(&doc, 1).id;
+        assert_eq!(
+            doc.set_override(cache_label, &[seg(100, 3)], OverrideValue::Text("x".into())),
+            SetOverrideOutcome::Refused
+        );
+        assert_eq!(doc, before);
+    }
+
+    #[test]
+    fn nested_override_path_from_cache_and_set() {
+        let mut doc = override_doc();
+        // Outer > nested Button cache > Label cache.
+        let nested_label = doc.find(3).unwrap().children[0].children[1].clone();
+        let (owner, path) = doc.cache_override_path(nested_label.id).unwrap();
+        assert_eq!(owner, 3, "outermost authored instance owns it");
+        assert_eq!(path, vec![seg(300, 2), seg(100, 3)]);
+        // Direct descendant path is a single segment.
+        let direct = label_cache(&doc, 1);
+        assert_eq!(
+            doc.cache_override_path(direct.id),
+            Some((1, vec![seg(100, 3)]))
+        );
+        // Instance node itself / plain canvas node: no owner path.
+        assert_eq!(doc.cache_override_path(1), None);
+
+        assert_eq!(
+            doc.set_override(owner, &path, OverrideValue::Text("Nested!".into())),
+            SetOverrideOutcome::Set
+        );
+        assert!(cache_texts(&doc, 3).contains(&"Nested!".to_string()));
+        assert_eq!(label_cache(&doc, 1).text, "Button", "sibling unaffected");
+        // Stored on the outer canvas instance only; the authored
+        // nested instance inside Outer's master is never mutated.
+        let authored_nested = &doc.components[2].variants[0].root.children[0];
+        assert!(authored_nested
+            .instance
+            .as_ref()
+            .unwrap()
+            .overrides
+            .is_empty());
+        assert!(doc.reset_override(owner, &path, OverrideKind::Text));
+        assert!(cache_texts(&doc, 3).contains(&"Button".to_string()));
+    }
+
+    #[test]
+    fn reset_all_and_swap_drops_overrides() {
+        let mut doc = override_doc();
+        assert_eq!(
+            doc.set_override(1, &[seg(100, 3)], OverrideValue::Text("Save".into())),
+            SetOverrideOutcome::Set
+        );
+        assert_eq!(
+            doc.set_override(1, &[seg(100, 2)], OverrideValue::Fill(Color::rgb(9, 9, 9))),
+            SetOverrideOutcome::Set
+        );
+        assert_eq!(doc.reset_all_overrides(1), 2);
+        assert_eq!(doc.reset_all_overrides(1), 0, "already pure master");
+        assert_eq!(label_cache(&doc, 1).text, "Button");
+
+        assert_eq!(
+            doc.set_override(1, &[seg(100, 3)], OverrideValue::Text("Save".into())),
+            SetOverrideOutcome::Set
+        );
+        // Swap to Card: overrides drop, cache is Card's, sizing
+        // follows the insert rule for the freeform root (Fixed).
+        assert_eq!(
+            doc.swap_component(1, 200),
+            SwapComponentOutcome::Swapped { dropped: 1 }
+        );
+        let node = doc.find(1).unwrap();
+        let inst = node.instance.as_ref().unwrap();
+        assert_eq!((inst.component, inst.variant), (200, 201));
+        assert!(inst.overrides.is_empty());
+        assert_eq!(node.children[0].text, "Card title");
+        assert_eq!((node.w, node.h), (200.0, 120.0));
+        assert_eq!(node.sizing.width.mode, SizeMode::Fixed);
+        assert_eq!(node.name, "Button instance", "instance name is intent");
+        assert_eq!(doc.swap_component(1, 200), SwapComponentOutcome::Unchanged);
+        let before = doc.clone();
+        assert_eq!(doc.swap_component(1, 999), SwapComponentOutcome::Refused);
+        assert_eq!(doc, before, "refused swap mutates nothing");
+        // Swap back: no overrides resurrect.
+        assert_eq!(
+            doc.swap_component(1, 100),
+            SwapComponentOutcome::Swapped { dropped: 0 }
+        );
+        assert_eq!(label_cache(&doc, 1).text, "Button");
+    }
+
+    #[test]
+    fn override_targets_lists_eligible_descendants() {
+        let doc = override_doc();
+        let targets = doc.override_targets(1);
+        let names: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Icon", "Label", "Stack", "Dot"]);
+        let label = &targets[1];
+        assert_eq!(label.path, vec![seg(100, 3)]);
+        assert_eq!(label.master_text, "Button");
+        assert_eq!(label.depth, 1);
+        assert!(
+            targets[2].master_layout.is_some(),
+            "Stack is Layout-eligible"
+        );
+        assert!(targets[0].master_layout.is_none());
+        // Nested descendants carry the boundary path; the nested
+        // instance node itself is not a target.
+        let outer = doc.override_targets(3);
+        assert_eq!(outer.len(), 4);
+        assert_eq!(outer[1].path, vec![seg(300, 2), seg(100, 3)]);
+        assert_eq!(outer[1].depth, 2);
+        // Non-instance and cache ids list nothing.
+        assert!(doc.override_targets(999).is_empty());
+        assert!(doc.override_targets(label.cache_id).is_empty());
+    }
+
+    #[test]
+    fn override_survives_save_load() {
+        let mut doc = override_doc();
+        let mut layout = AutoLayout::default();
+        layout.gap = 20.0;
+        for (path, value) in [
+            (vec![seg(100, 3)], OverrideValue::Text("Persisted".into())),
+            (vec![seg(100, 3)], OverrideValue::FontSize(22.0)),
+            (vec![seg(100, 2)], OverrideValue::Fill(Color::rgb(3, 4, 5))),
+            (vec![seg(100, 4)], OverrideValue::Layout(layout)),
+        ] {
+            assert_eq!(doc.set_override(1, &path, value), SetOverrideOutcome::Set);
+        }
+        let json = doc.to_json().unwrap();
+        let mut loaded = Document::from_json(&json).unwrap();
+        assert!(loaded.resolve());
+        let expected = doc
+            .find(1)
+            .unwrap()
+            .instance
+            .as_ref()
+            .unwrap()
+            .overrides
+            .clone();
+        let actual = loaded
+            .find(1)
+            .unwrap()
+            .instance
+            .as_ref()
+            .unwrap()
+            .overrides
+            .clone();
+        assert_eq!(actual, expected, "overrides round-trip exactly");
+        assert_eq!(label_cache(&loaded, 1).text, "Persisted");
+        assert_eq!(label_cache(&loaded, 1).font_size, 22.0);
+        // Layout override applied to the Stack cache node.
+        let stack = &loaded.find(1).unwrap().children[2];
+        assert_eq!(stack.layout.map(|l| l.gap), Some(20.0));
     }
 }
