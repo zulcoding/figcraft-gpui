@@ -371,6 +371,17 @@ pub(crate) struct CraftApp {
     pub(crate) override_targets_page_idx: usize,
     /// Stored-override page index for `override_page_key`.
     pub(crate) override_list_page_idx: usize,
+    /// Properties Swap chooser (Sol PR32): closed by default so
+    /// rendering an instance builds ONE toggle control, never a
+    /// button + cloned name per other component family. Open,
+    /// it shows one bounded page (`swap_page_idx`) of targets.
+    /// Both reset with the override pagination key (selection /
+    /// component / variant change) in `sync_override_pagination`,
+    /// so a chooser opened for one instance never resurrects
+    /// for another.
+    pub(crate) swap_picker_open: bool,
+    /// Swap-target page index while `swap_picker_open`.
+    pub(crate) swap_page_idx: usize,
 }
 
 /// GPUI-backed text measurer (RFC §7): shaped line width with the
@@ -511,6 +522,8 @@ impl CraftApp {
             override_page_key: None,
             override_targets_page_idx: 0,
             override_list_page_idx: 0,
+            swap_picker_open: false,
+            swap_page_idx: 0,
         }
     }
 

@@ -2421,6 +2421,130 @@ fn detach_and_swap_ui(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn swap_chooser_controls_bounded_closed_and_open(cx: &mut TestAppContext) {
+    // Sol PR32: selecting an instance in a document with many
+    // tiny component families must not clone every other
+    // family name and build a button + listener per family on
+    // every Properties render. Closed, the Swap chooser is
+    // ONE toggle control; open, one bounded page of targets
+    // plus Prev/Next. Controls built = toggle + targets +
+    // pager buttons, exactly what render_instance_actions
+    // constructs from swap_chooser's window.
+    use crate::panels::properties::SWAP_PAGE_SIZE;
+    let mut doc = Document::new();
+    let frame = doc.create(NodeKind::Frame, 100.0, 80.0, 160.0, 48.0);
+    doc.find_mut(frame).unwrap().name = "Card".into();
+    let label = doc
+        .create_child(frame, NodeKind::Text, 112.0, 92.0, 80.0, 20.0)
+        .unwrap();
+    doc.set_text(label, "Hello");
+    let other_frame = doc.create(NodeKind::Frame, 400.0, 80.0, 160.0, 48.0);
+    doc.find_mut(other_frame).unwrap().name = "Panel".into();
+    let other_label = doc
+        .create_child(other_frame, NodeKind::Text, 412.0, 92.0, 80.0, 20.0)
+        .unwrap();
+    doc.set_text(other_label, "Other");
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, _window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        app.selection = vec![other_frame];
+        app.create_component_selection(cx);
+        let card = app.doc.components[0].id;
+        let panel = app.doc.components[1].id;
+        // 119 more tiny families beside Panel: 120 swap targets.
+        let template = app.doc.components[1].clone();
+        for i in 0..119u64 {
+            let mut def = template.clone();
+            def.id = 10_000 + i;
+            def.name = format!("Family {i}");
+            app.doc.components.push(def);
+        }
+        let controls = |targets: usize, page: usize, has_more: bool| {
+            1 + targets + if page > 0 || has_more { 2 } else { 0 }
+        };
+
+        // Closed (the default on selecting the instance, no
+        // overrides, 120 targets): one toggle, zero targets.
+        app.selection = vec![frame];
+        let _ = app.render_properties(cx);
+        assert!(!app.swap_picker_open, "chooser starts closed");
+        let (total, targets, page, has_more) = app.swap_chooser(card);
+        assert_eq!(total, 120);
+        assert!(targets.is_empty(), "closed builds no target controls");
+        assert_eq!(controls(targets.len(), page, has_more), 1);
+
+        // Open: one bounded page, not 120 buttons.
+        app.toggle_swap_picker(cx);
+        assert!(app.swap_picker_open);
+        let _ = app.render_properties(cx);
+        let (total, targets, page, has_more) = app.swap_chooser(card);
+        assert_eq!(total, 120);
+        assert_eq!(targets.len(), SWAP_PAGE_SIZE);
+        assert_eq!(targets[0].0, panel, "first target is Panel");
+        assert_eq!(page, 0);
+        assert!(has_more);
+        assert_eq!(
+            controls(targets.len(), page, has_more),
+            1 + SWAP_PAGE_SIZE + 2,
+            "open controls stay page-bounded"
+        );
+
+        // Next replaces the window; the last page clamps from
+        // a deep raw index and Prev steps from the effective
+        // page — controls bounded on every page.
+        app.step_swap_page(true, page, cx);
+        let (_, targets, page, has_more) = app.swap_chooser(card);
+        assert_eq!(targets.len(), SWAP_PAGE_SIZE);
+        assert_eq!(targets[0].0, 10_019, "second window, earlier rows gone");
+        assert_eq!(page, 1);
+        assert!(has_more);
+        app.swap_page_idx = 99;
+        let (_, targets, page, has_more) = app.swap_chooser(card);
+        assert_eq!(page, 5, "120 targets / page size = 6 pages, clamped");
+        assert_eq!(targets.len(), SWAP_PAGE_SIZE);
+        assert!(!has_more);
+        assert_eq!(
+            controls(targets.len(), page, has_more),
+            1 + SWAP_PAGE_SIZE + 2
+        );
+        app.step_swap_page(false, page, cx);
+        let (_, _, page, _) = app.swap_chooser(card);
+        assert_eq!(page, 4, "Prev steps from the effective page");
+
+        // Selection change closes the chooser; returning does
+        // not resurrect it open or on its old page.
+        app.selection = Vec::new();
+        let _ = app.render_properties(cx);
+        assert!(!app.swap_picker_open, "selection change closes chooser");
+        assert_eq!(app.swap_page_idx, 0);
+        app.selection = vec![frame];
+        let _ = app.render_properties(cx);
+        assert!(!app.swap_picker_open, "returning stays closed");
+        let (_, targets, _, _) = app.swap_chooser(card);
+        assert!(targets.is_empty());
+
+        // Swapping from the open chooser closes it.
+        app.toggle_swap_picker(cx);
+        assert!(app.swap_picker_open);
+        app.swap_selection_component(panel, cx);
+        assert_eq!(
+            app.doc
+                .find(frame)
+                .unwrap()
+                .instance
+                .as_ref()
+                .unwrap()
+                .component,
+            panel
+        );
+        assert!(!app.swap_picker_open, "swap closes the chooser");
+        assert_eq!(app.swap_page_idx, 0);
+    });
+}
+
+#[gpui::test]
 fn cache_selection_guards_ui(cx: &mut TestAppContext) {
     // PR32 §9 matrix: first click selects instance, double-click
     // cache selects the cache node, drag/delete on cache are

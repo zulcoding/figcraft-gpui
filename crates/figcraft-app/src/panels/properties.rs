@@ -21,6 +21,15 @@ pub(crate) const SWATCHES: [Color; 8] = [
 /// Show-more button ever revealed.
 pub(crate) const OVERRIDE_PAGE_SIZE: usize = 50;
 
+/// Swap targets built per Properties render while the Swap
+/// chooser is open (Sol PR32): a document with many tiny
+/// component families must not clone every other family name
+/// and build a button + listener per family on every render
+/// of a selected instance. Closed, the chooser builds only
+/// its toggle; open, one page window of this size plus a
+/// Prev/Next pager.
+pub(crate) const SWAP_PAGE_SIZE: usize = 20;
+
 impl CraftApp {
     pub(crate) fn field(
         &self,
@@ -484,6 +493,12 @@ impl CraftApp {
             self.override_page_key = key;
             self.override_targets_page_idx = 0;
             self.override_list_page_idx = 0;
+            // The Swap chooser belongs to the same page context
+            // (Sol PR32): a selection/component change closes
+            // it and resets its page, so it never resurrects
+            // open for another instance.
+            self.swap_picker_open = false;
+            self.swap_page_idx = 0;
         }
     }
 
@@ -876,6 +891,80 @@ impl CraftApp {
         section
     }
 
+    /// The Swap chooser window the panel renders (Sol PR32):
+    /// `(total other families, page targets, effective page,
+    /// has_more)`. Closed, targets are empty — rendering
+    /// builds only the toggle control and clones no family
+    /// name, however many families the document has. Open, at
+    /// most [`SWAP_PAGE_SIZE`] names are cloned (the page
+    /// window; earlier families are counted past by id, never
+    /// cloned or retained), and the page clamps to the last
+    /// valid window if families were deleted under a deep
+    /// raw index. `render_instance_actions` builds exactly
+    /// one toggle + these targets + a Prev/Next pager when
+    /// `page > 0 || has_more`, so tests bound the controls
+    /// built closed and open through this window.
+    pub(crate) fn swap_chooser(&self, component: u64) -> (usize, Vec<(u64, String)>, usize, bool) {
+        let total = self
+            .doc
+            .components
+            .iter()
+            .filter(|c| c.id != component)
+            .count();
+        if !self.swap_picker_open || total == 0 {
+            return (total, Vec::new(), 0, false);
+        }
+        let last_page = (total - 1) / SWAP_PAGE_SIZE;
+        let page = self.swap_page_idx.min(last_page);
+        let start = page * SWAP_PAGE_SIZE;
+        let targets: Vec<(u64, String)> = self
+            .doc
+            .components
+            .iter()
+            .filter(|c| c.id != component)
+            .skip(start)
+            .take(SWAP_PAGE_SIZE)
+            .map(|c| (c.id, c.name.clone()))
+            .collect();
+        let has_more = start + targets.len() < total;
+        (total, targets, page, has_more)
+    }
+
+    /// Open/close the Swap chooser: chrome navigation like
+    /// the component picker, so it finishes any inline edit
+    /// first and a refusal leaves the chooser as it was.
+    /// Closing resets the page; reopening starts at page one.
+    pub(crate) fn toggle_swap_picker(&mut self, cx: &mut Context<Self>) {
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
+        self.flush_active_field();
+        self.swap_picker_open = !self.swap_picker_open;
+        if !self.swap_picker_open {
+            self.swap_page_idx = 0;
+        }
+        cx.notify();
+    }
+
+    /// Prev/Next for the Swap chooser, stepping from the
+    /// effective (clamped) page it was rendered with. Only
+    /// moves the rendered window — no document or selection
+    /// change — so, like the override pager, it needs no
+    /// inline-edit gate.
+    pub(crate) fn step_swap_page(
+        &mut self,
+        forward: bool,
+        effective_page: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.swap_page_idx = if forward {
+            effective_page.saturating_add(1)
+        } else {
+            effective_page.saturating_sub(1)
+        };
+        cx.notify();
+    }
+
     /// Instance actions (§13): Edit master / Detach / Reset
     /// overrides / Swap to another component.
     pub(crate) fn render_instance_actions(
@@ -917,22 +1006,69 @@ impl CraftApp {
         } else {
             reset_btn
         });
-        let others: Vec<(u64, String)> = self
-            .doc
-            .components
-            .iter()
-            .filter(|c| c.id != component)
-            .map(|c| (c.id, c.name.clone()))
-            .collect();
-        if !others.is_empty() {
-            section = section.child(self.section_label("Swap component (drops overrides)"));
-            for (other, name) in others {
-                section = section.child(
-                    self.segmented(format!("swap-{other}"), &format!("⇄ {name}"), false, true)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.swap_selection_component(other, cx);
-                        })),
-                );
+        // Bounded Swap chooser (Sol PR32): closed, this is the
+        // ONE toggle control and no family name is cloned;
+        // open, one page window of targets plus a pager. The
+        // unbounded per-family button list is gone.
+        let (swap_total, swap_targets, swap_page, swap_has_more) = self.swap_chooser(component);
+        if swap_total > 0 {
+            let open = self.swap_picker_open;
+            section = section.child(
+                self.segmented(
+                    "swap-picker-toggle".to_string(),
+                    &if open {
+                        "Swap component (drops overrides) ▾".to_string()
+                    } else {
+                        format!("Swap component… ({swap_total})")
+                    },
+                    open,
+                    true,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_swap_picker(cx);
+                })),
+            );
+            if open {
+                let start = swap_page * SWAP_PAGE_SIZE;
+                let shown = swap_targets.len();
+                for (other, name) in swap_targets {
+                    section = section.child(
+                        self.segmented(format!("swap-{other}"), &format!("⇄ {name}"), false, true)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.swap_selection_component(other, cx);
+                            })),
+                    );
+                }
+                if swap_page > 0 || swap_has_more {
+                    let prev =
+                        self.segmented("swap-prev".to_string(), "← Prev", false, swap_page > 0);
+                    let next =
+                        self.segmented("swap-next".to_string(), "Next →", false, swap_has_more);
+                    section = section.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(if swap_page > 0 {
+                                prev.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.step_swap_page(false, swap_page, cx);
+                                }))
+                            } else {
+                                prev
+                            })
+                            .child(div().flex_1().text_xs().text_color(rgb(TEXT_MUTED)).child(
+                                format!("Targets {}–{} of {swap_total}", start + 1, start + shown),
+                            ))
+                            .child(if swap_has_more {
+                                next.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.step_swap_page(true, swap_page, cx);
+                                }))
+                            } else {
+                                next
+                            }),
+                    );
+                }
             }
         }
         section
@@ -998,9 +1134,11 @@ impl CraftApp {
     // back-to-instance here; sizing/layout/align/distribute in
     // state.rs; target select, resets, pin, detach, swap, and
     // Edit master in master.rs; Delete/Create via do_action;
-    // field activation via activate_field. The override
-    // Prev/Next pager only moves the rendered page window —
-    // no document or selection change — so it needs no gate.
+    // field activation via activate_field. The override and
+    // Swap Prev/Next pagers only move the rendered page
+    // window — no document or selection change — so they
+    // need no gate; the Swap chooser toggle does gate
+    // (toggle_swap_picker).
     // No handler mutates or navigates over a pending buffer.
     pub(crate) fn render_properties(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         // Observe the selection before building anything: a
@@ -1087,8 +1225,22 @@ impl CraftApp {
                 let Some(node) = self.doc.find(sel) else {
                     return panel;
                 };
-                let is_cache = self.doc.is_cache_descendant(sel);
-                let owner = self.selected_instance_owner();
+                // Resolve the selected cache node ONCE per
+                // render (Sol PR32): `(owner, path)` answers
+                // is-cache, the owning instance, and every
+                // per-field override marker below (Layout /
+                // Text / FontSize / Fill) — each marker check
+                // previously re-walked the document, past any
+                // large earlier subtree, to re-derive the same
+                // path. `None` is a plain node or an instance
+                // root (its owner is itself).
+                let selected_override = self.doc.cache_override_path(sel);
+                let is_cache = selected_override.is_some();
+                let owner = match &selected_override {
+                    Some((owner, _)) => Some(*owner),
+                    None if node.instance.is_some() => Some(sel),
+                    None => None,
+                };
                 panel = panel
                     .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
                         "{} · id {}{}",
@@ -1133,7 +1285,12 @@ impl CraftApp {
                 // cache node is a boundary — no layout section.
                 if node.kind == NodeKind::Frame && node.instance.is_none() {
                     panel = panel.child(self.layout_section(node, cx));
-                    if is_cache && self.cache_field_overridden(OverrideKind::Layout) {
+                    if is_cache
+                        && self.cache_field_overridden_at(
+                            selected_override.as_ref(),
+                            OverrideKind::Layout,
+                        )
+                    {
                         panel = panel.child(self.override_reset_row(
                             OverrideKind::Layout,
                             "Layout",
@@ -1262,7 +1419,12 @@ impl CraftApp {
                 }
                 if node.kind == NodeKind::Text && node.instance.is_none() {
                     panel = panel.child(self.labeled_field("Text", FieldId::Text, cx));
-                    if is_cache && self.cache_field_overridden(OverrideKind::Text) {
+                    if is_cache
+                        && self.cache_field_overridden_at(
+                            selected_override.as_ref(),
+                            OverrideKind::Text,
+                        )
+                    {
                         panel =
                             panel.child(self.override_reset_row(OverrideKind::Text, "Text", cx));
                     } else if is_cache {
@@ -1284,7 +1446,12 @@ impl CraftApp {
                         );
                     }
                     panel = panel.child(self.labeled_field("Font", FieldId::FontSize, cx));
-                    if is_cache && self.cache_field_overridden(OverrideKind::FontSize) {
+                    if is_cache
+                        && self.cache_field_overridden_at(
+                            selected_override.as_ref(),
+                            OverrideKind::FontSize,
+                        )
+                    {
                         panel = panel.child(self.override_reset_row(
                             OverrideKind::FontSize,
                             "Font size",
@@ -1323,7 +1490,10 @@ impl CraftApp {
                     )
                     .child(swatches)
                     .child(self.labeled_field("#", FieldId::Hex, cx));
-                if is_cache && self.cache_field_overridden(OverrideKind::Fill) {
+                if is_cache
+                    && self
+                        .cache_field_overridden_at(selected_override.as_ref(), OverrideKind::Fill)
+                {
                     panel = panel.child(self.override_reset_row(OverrideKind::Fill, "Fill", cx));
                 }
                 if !is_cache {

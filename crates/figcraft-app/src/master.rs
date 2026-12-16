@@ -514,10 +514,24 @@ impl CraftApp {
         let Some(sel) = self.single_selection() else {
             return false;
         };
-        let Some((owner, path)) = self.doc.cache_override_path(sel) else {
+        let resolved = self.doc.cache_override_path(sel);
+        self.cache_field_overridden_at(resolved.as_ref(), kind)
+    }
+
+    /// Marker check against an ALREADY resolved `(owner, path)`
+    /// (Sol PR32): Properties resolves the selected cache node
+    /// once per render and asks this for every field kind
+    /// (Layout/Text/FontSize/Fill), instead of re-walking the
+    /// document — past any large earlier subtree — per marker.
+    pub(crate) fn cache_field_overridden_at(
+        &self,
+        resolved: Option<&(u64, Vec<OverrideSegment>)>,
+        kind: OverrideKind,
+    ) -> bool {
+        let Some((owner, path)) = resolved else {
             return false;
         };
-        self.doc.override_value(owner, &path, kind).is_some()
+        self.doc.override_value(*owner, path, kind).is_some()
     }
 
     /// Apply one override value to the selected cache node through
@@ -755,6 +769,12 @@ impl CraftApp {
                 if self.relayout(cx) {
                     self.history.push_snapshot(snapshot);
                     self.selection = vec![owner];
+                    // Chooser served its purpose (Sol PR32): the
+                    // component changed, so it closes and its
+                    // page resets rather than listing targets
+                    // for the new component unasked.
+                    self.swap_picker_open = false;
+                    self.swap_page_idx = 0;
                     self.status = format!(
                         "Swapped to {}{}",
                         self.component_name(component),

@@ -2072,43 +2072,82 @@ impl Document {
     /// node itself yields a path ending at that instance node,
     /// which override operations reject as an endpoint (§6.2).
     pub fn cache_override_path(&self, id: u64) -> Option<(u64, Vec<OverrideSegment>)> {
+        self.cache_override_path_counted(id, &mut 0)
+    }
+
+    /// [`Document::cache_override_path`] plus the prefix work it
+    /// did — boundary segments pushed onto the shared prefix
+    /// plus segments copied into the returned path — so tests
+    /// can bound allocation/copy work when the selected node
+    /// sits after a large earlier subtree (Sol PR32). The walk
+    /// necessarily EXAMINES every earlier node (there is no id
+    /// index), but it must not clone the prefix per visited
+    /// node: one prefix vec is reused push/pop across the whole
+    /// traversal, plain nodes change neither it nor the
+    /// `(owner, family)` context, and leaves are never recursed
+    /// into. Prefix work is therefore O(boundaries entered +
+    /// path length), independent of how many flat cache
+    /// children precede the selected node.
+    fn cache_override_path_counted(
+        &self,
+        id: u64,
+        prefix_work: &mut usize,
+    ) -> Option<(u64, Vec<OverrideSegment>)> {
         fn walk(
             nodes: &[Node],
-            ctx: Option<(u64, u64, Vec<OverrideSegment>)>,
+            ctx: &mut Option<(u64, u64)>,
+            prefix: &mut Vec<OverrideSegment>,
             id: u64,
+            prefix_work: &mut usize,
         ) -> Option<(u64, Vec<OverrideSegment>)> {
             for node in nodes {
                 if node.id == id {
-                    let (owner, family, mut path) = ctx?;
+                    let (owner, family) = (*ctx)?;
+                    // The one copy: the returned path itself.
+                    *prefix_work += prefix.len() + 1;
+                    let mut path = prefix.clone();
                     path.push(OverrideSegment {
                         key: node.key,
                         component: family,
                     });
                     return Some((owner, path));
                 }
-                let child_ctx = match &node.instance {
-                    Some(inst) => match &ctx {
+                if node.children.is_empty() {
+                    continue;
+                }
+                let saved = *ctx;
+                let pushed = match &node.instance {
+                    Some(inst) => match saved {
                         // Outermost authored instance: owner of every
                         // override addressed into its cache (§9.1).
-                        None => Some((node.id, inst.component, Vec::new())),
-                        Some((owner, family, prefix)) => {
-                            let mut prefix = prefix.clone();
+                        None => {
+                            *ctx = Some((node.id, inst.component));
+                            false
+                        }
+                        Some((owner, family)) => {
                             prefix.push(OverrideSegment {
                                 key: node.key,
-                                component: *family,
+                                component: family,
                             });
-                            Some((*owner, inst.component, prefix))
+                            *prefix_work += 1;
+                            *ctx = Some((owner, inst.component));
+                            true
                         }
                     },
-                    None => ctx.clone(),
+                    None => false,
                 };
-                if let Some(found) = walk(&node.children, child_ctx, id) {
-                    return Some(found);
+                let found = walk(&node.children, ctx, prefix, id, prefix_work);
+                if pushed {
+                    prefix.pop();
+                }
+                *ctx = saved;
+                if found.is_some() {
+                    return found;
                 }
             }
             None
         }
-        walk(&self.nodes, None, id)
+        walk(&self.nodes, &mut None, &mut Vec::new(), id, prefix_work)
     }
 
     /// Stored override value for `(path, kind)` on a canvas
@@ -4019,6 +4058,88 @@ mod master_tests {
             .is_empty());
         assert!(doc.reset_override(owner, &path, OverrideKind::Text));
         assert!(cache_texts(&doc, 3).contains(&"Button".to_string()));
+    }
+
+    #[test]
+    fn cache_override_path_prefix_work_bounded_after_large_subtree() {
+        // Sol PR32: a nested instance with 60,000 flat cache
+        // children sits BEFORE a second instance; resolving the
+        // second instance's text child (what every Properties
+        // override-marker check does) walks the earlier subtree
+        // but must not clone the nonempty prefix per visited
+        // leaf — neither instance has overrides, so no marker
+        // work may scale with the earlier cache. Prefix work
+        // counts boundary pushes + the returned-path copy; the
+        // old per-node clone would count ~60,000 here.
+        let rect = |id: u64, key: u64| {
+            authored(
+                id,
+                NodeKind::Rectangle,
+                "c",
+                1.0,
+                1.0,
+                key,
+                Some(Point { x: 0.0, y: 0.0 }),
+            )
+        };
+        let instance = |id: u64, key: u64, component: u64, variant: u64| {
+            let mut n = authored(id, NodeKind::Frame, "instance", 100.0, 100.0, key, None);
+            n.instance = Some(InstanceRef {
+                component,
+                variant,
+                overrides: Vec::new(),
+            });
+            n
+        };
+        let mut nested = instance(2, 2, 100, 101);
+        nested.children = (0..60_000u64).map(|i| rect(10_000 + i, i + 2)).collect();
+        let mut first = instance(1, 0, 300, 301);
+        first.children = vec![nested];
+        let mut second = instance(3, 0, 100, 101);
+        let mut label = authored(
+            4,
+            NodeKind::Text,
+            "Label",
+            80.0,
+            20.0,
+            3,
+            Some(Point { x: 8.0, y: 8.0 }),
+        );
+        label.text = "Second".into();
+        second.children = vec![label];
+        let mut doc = Document::new();
+        doc.schema_version = 2;
+        doc.nodes = vec![first, second];
+        doc.next_id = 100_000;
+
+        // Selected after the large subtree: the shared prefix
+        // was pushed once entering the nested instance, popped
+        // leaving it, and the returned path is the only copy —
+        // owner/path are the SECOND instance's, unpolluted by
+        // the first subtree's boundary segment.
+        let mut work = 0;
+        assert_eq!(
+            doc.cache_override_path_counted(4, &mut work),
+            Some((3, vec![seg(100, 3)]))
+        );
+        assert!(
+            work <= 4,
+            "prefix work {work} must stay O(depth), not clone \
+             the prefix for each of 60,000 earlier cache leaves"
+        );
+
+        // Selected as the LAST of the 60,000 flat children:
+        // same bound, with the nested boundary segment kept.
+        let mut work = 0;
+        assert_eq!(
+            doc.cache_override_path_counted(69_999, &mut work),
+            Some((1, vec![seg(300, 2), seg(100, 60_001)]))
+        );
+        assert!(
+            work <= 4,
+            "prefix work {work} must stay O(depth) inside the \
+             large flat cache too"
+        );
     }
 
     #[test]
