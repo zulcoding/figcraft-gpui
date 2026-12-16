@@ -520,7 +520,12 @@ impl CraftApp {
                 }
                 // Components (PR30 basic): instance identity, or
                 // create-from-frame for a plain frame.
-                panel = panel.child(self.section_label("Component"));
+                if node.instance.is_some()
+                    || (node.kind == NodeKind::Frame && !self.doc.is_cache_descendant(sel))
+                    || !self.doc.components.is_empty()
+                {
+                    panel = panel.child(self.section_label("Component"));
+                }
                 if let Some(inst) = &node.instance {
                     let comp_name = self
                         .doc
@@ -534,7 +539,7 @@ impl CraftApp {
                             "◈ Instance of {comp_name} · {} override(s)",
                             inst.overrides.len()
                         )));
-                } else if node.kind == NodeKind::Frame {
+                } else if node.kind == NodeKind::Frame && !self.doc.is_cache_descendant(sel) {
                     panel = panel.child(self.action_button(
                         "Create component",
                         ActionKind::CreateComponent,

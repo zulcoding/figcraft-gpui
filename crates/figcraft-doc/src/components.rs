@@ -1528,9 +1528,19 @@ impl Document {
             root.offset = None;
             author(&mut root, &mut next_key, &mut alloc, false, (0.0, 0.0));
             let _ = root_freeform;
-            root.x = 0.0;
-            root.y = 0.0;
-            let _ = (root_x, root_y);
+            // Normalize root to origin: translate the whole authored
+            // subtree so cached coords stay parent+offset (Gemini
+            // PR30 P1: otherwise canonicalize rewrites offsets).
+            fn shift(node: &mut Node, dx: f32, dy: f32) {
+                node.x += dx;
+                node.y += dy;
+                if node.instance.is_none() {
+                    for child in &mut node.children {
+                        shift(child, dx, dy);
+                    }
+                }
+            }
+            shift(&mut root, -root_x, -root_y);
             let (fill, layout) = (root.fill, root.layout);
             doc.components.push(ComponentDef {
                 id: component_id,
@@ -1570,7 +1580,7 @@ impl Document {
     /// size). Transactional like `create_component_from_frame`.
     /// Returns the new instance node id.
     pub fn insert_instance(&mut self, component_id: u64, x: f32, y: f32) -> Option<u64> {
-        if !x.is_finite() || !y.is_finite() {
+        if !x.is_finite() || !y.is_finite() || x.abs() > 1e6 || y.abs() > 1e6 {
             return None;
         }
         let def = find_component(&self.components, component_id)?;
@@ -3152,6 +3162,23 @@ mod tests {
         let hit = doc.hit_test(312.0, 92.0).expect("hit");
         assert_eq!(doc.outermost_instance_ancestor(hit), Some(second));
         assert!(doc.to_svg().contains("Hello"));
+
+        // Freeform master save/load keeps child geometry (P1).
+        let mut free = Document::new();
+        let ff = free.create(NodeKind::Frame, 100.0, 80.0, 160.0, 48.0);
+        let fc = free
+            .create_child(ff, NodeKind::Rectangle, 112.0, 92.0, 16.0, 16.0)
+            .unwrap();
+        let _ = fc;
+        let fcomp = free.create_component_from_frame(ff).unwrap();
+        let fjson = free.to_json().unwrap();
+        let fback = Document::from_json(&fjson).unwrap();
+        let child = &fback.find(ff).unwrap().children[0];
+        assert_eq!((child.x, child.y), (112.0, 92.0));
+        let mut free2 = fback;
+        let inst2 = free2.insert_instance(fcomp, 300.0, 80.0).unwrap();
+        let child2 = &free2.find(inst2).unwrap().children[0];
+        assert_eq!((child2.x, child2.y), (312.0, 92.0));
 
         // Round-trip byte-stable.
         let json = doc.to_json().unwrap();
