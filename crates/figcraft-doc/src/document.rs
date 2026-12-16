@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{AxisSizing, Color, LayoutSizing, Node, NodeKind, Point, SizeMode};
+use crate::{
+    ApproxTextMeasurer, AxisSizing, Color, ComponentDef, LayoutSizing, Node, NodeKind, Point,
+    SizeMode, TextMeasurer,
+};
 
 fn legacy_schema_version() -> u32 {
     1
@@ -38,6 +41,11 @@ pub struct Document {
         skip_serializing_if = "is_legacy_schema_version"
     )]
     pub schema_version: u32,
+    /// Component definition registry (RFC 0002 §5); omitted when
+    /// empty so component-free documents serialize byte-identically
+    /// to pre-PR29 output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentDef>,
 }
 impl Default for Document {
     fn default() -> Self {
@@ -51,6 +59,7 @@ impl Document {
             nodes: Vec::new(),
             next_id: 1,
             schema_version: 1,
+            components: Vec::new(),
         }
     }
 
@@ -84,12 +93,16 @@ impl Document {
         w: f32,
         h: f32,
     ) -> Option<u64> {
+        // RFC 0002 §9: structure inside an instance is the master's.
+        if self.is_instance(parent_id) || self.is_cache_descendant(parent_id) {
+            return None;
+        }
+        if self.find(parent_id).map(|p| p.kind) != Some(NodeKind::Frame) {
+            return None;
+        }
         let name = self.default_name(kind);
         let id = self.alloc_id();
         let parent = self.find_mut(parent_id)?;
-        if parent.kind != NodeKind::Frame {
-            return None;
-        }
         let mut node = Node::new(id, kind, name, x, y, w, h);
         if parent.layout.is_none() {
             node.offset = Some(Point {
@@ -148,8 +161,12 @@ impl Document {
         walk(&mut self.nodes, id)
     }
 
-    /// Remove a node (and its subtree) from the document.
+    /// Remove a node (and its subtree) from the document. Cache
+    /// descendants are not removable (RFC 0002 §9); instances are.
     pub fn remove(&mut self, id: u64) -> Option<Node> {
+        if self.is_cache_descendant(id) {
+            return None;
+        }
         fn walk(nodes: &mut Vec<Node>, id: u64) -> Option<Node> {
             let mut i = 0;
             while i < nodes.len() {
@@ -171,7 +188,8 @@ impl Document {
     /// resolved cache of its subtree. Managed children are owned by
     /// their parent layout: rejected (false, no mutation).
     pub fn move_node(&mut self, id: u64, dx: f32, dy: f32) -> bool {
-        if !dx.is_finite() || !dy.is_finite() || self.is_managed(id) {
+        if !dx.is_finite() || !dy.is_finite() || self.is_managed(id) || self.is_cache_descendant(id)
+        {
             return false;
         }
         let parent = self
@@ -208,7 +226,7 @@ impl Document {
     /// hot path), updating position intent for each delta root.
     /// Managed roots are skipped (align/distribute reject earlier).
     pub fn move_nodes(&mut self, deltas: &std::collections::HashMap<u64, (f32, f32)>) -> bool {
-        if deltas.is_empty() {
+        if deltas.is_empty() || deltas.keys().any(|&id| self.is_cache_descendant(id)) {
             return false;
         }
         // Parent layout/origin index for intent updates.
@@ -294,6 +312,9 @@ impl Document {
 
     /// Set a node's rect (position + size), clamped to a minimum of 1pt.
     pub fn set_rect(&mut self, id: u64, x: f32, y: f32, w: f32, h: f32) {
+        if self.is_cache_descendant(id) {
+            return;
+        }
         if let Some(n) = self.find_mut(id) {
             n.x = x;
             n.y = y;
@@ -317,6 +338,9 @@ impl Document {
         orig_offset: Option<Point>,
         orig_sizing: LayoutSizing,
     ) -> bool {
+        if self.is_cache_descendant(id) {
+            return false;
+        }
         let (x, y, w, h) = target;
         if ![x, y, w, h].iter().all(|v| v.is_finite())
             || !(1.0..=1e6).contains(&w)
@@ -402,7 +426,7 @@ impl Document {
     /// domain-preflighted atomically. Managed x/y is layout-owned;
     /// w/h only change on effectively-Fixed axes.
     pub fn set_rect_axis_intent(&mut self, id: u64, axis: RectAxis, value: f32) -> RectEdit {
-        if !value.is_finite() {
+        if !value.is_finite() || self.is_cache_descendant(id) {
             return RectEdit::Rejected;
         }
         let parent = self
@@ -462,8 +486,9 @@ impl Document {
                 if !(1.0..=1e6).contains(&value) {
                     return RectEdit::Rejected;
                 }
-                let hug_supported =
-                    (n.kind == NodeKind::Frame && n.layout.is_some()) || n.kind == NodeKind::Text;
+                let hug_supported = (n.kind == NodeKind::Frame && n.layout.is_some())
+                    || n.kind == NodeKind::Text
+                    || n.instance.is_some();
                 let mode = if axis == RectAxis::W {
                     n.sizing.width.mode
                 } else {
@@ -486,19 +511,30 @@ impl Document {
         }
     }
 
+    /// Fill is master intent on instances (root projection) and
+    /// cache nodes (RFC 0002 §7.3/§9): rejected there.
     pub fn set_fill(&mut self, id: u64, fill: Color) {
+        if self.is_instance(id) || self.is_cache_descendant(id) {
+            return;
+        }
         if let Some(n) = self.find_mut(id) {
             n.fill = fill;
         }
     }
 
     pub fn set_name(&mut self, id: u64, name: &str) {
+        if self.is_cache_descendant(id) {
+            return;
+        }
         if let Some(n) = self.find_mut(id) {
             n.name = name.to_string();
         }
     }
 
     pub fn set_text(&mut self, id: u64, text: &str) {
+        if self.is_instance(id) || self.is_cache_descendant(id) {
+            return;
+        }
         if let Some(n) = self.find_mut(id) {
             n.text = text.to_string();
         }
@@ -586,28 +622,52 @@ impl Document {
 
     /// Serialize to pretty JSON. Canonicalizes a clone first (offset
     /// sync from current geometry, basis cleanup, derived schema
-    /// version) so stale offsets can never be written (RFC §8.1).
+    /// version, and for component documents the complete resolve
+    /// pass, RFC 0002 §10.1) so stale cache can never be written.
+    /// Geometry is resolved with the approximate measurer; see
+    /// [`Document::to_json_with`] for the app's shaped measurer.
+    /// Byte-stable round-trip is qualified to the same measurement
+    /// environment (§6.2).
     pub fn to_json(&self) -> Result<String, String> {
+        self.to_json_with(&ApproxTextMeasurer)
+    }
+
+    pub fn to_json_with(&self, measurer: &dyn TextMeasurer) -> Result<String, String> {
         let mut doc = self.clone();
-        doc.canonicalize();
+        doc.canonicalize_with(measurer);
         // Never write a document that cannot reopen (Astra B1).
-        crate::validate::validate_and_migrate(&mut doc)?;
+        // Validation only here: canonicalize already resolved with
+        // the caller's measurer, rebuilding would overwrite it.
+        crate::validate::validate_only(&mut doc)?;
         serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
     }
 
     pub fn from_json(s: &str) -> Result<Self, String> {
+        // Serialized ingestion cap (§6.2): reject before parsing so
+        // cache payload is counted before any expansion allocation.
+        if s.len() as u64 > crate::components::MAX_SERIALIZED_BYTES {
+            return Err("serialized document exceeds 512 MiB ingestion cap".into());
+        }
         let mut doc: Self = serde_json::from_str(s).map_err(|e| e.to_string())?;
         crate::validate::validate_and_migrate(&mut doc)?;
         let max = doc.flatten().iter().map(|n| n.id).max().unwrap_or(0);
-        doc.next_id = doc.next_id.max(max + 1);
+        doc.next_id = doc.next_id.max(max.saturating_add(1));
         Ok(doc)
     }
 
     /// Sync derived state with current geometry/intent: freeform-child
     /// offsets from x/y, clear offsets elsewhere, clear non-Fill basis,
-    /// derive schema_version from content.
+    /// derive schema_version from content. Component documents also
+    /// refresh root projections, strip definition caches, sort
+    /// variant props, and run the complete resolve pass (§10.1) —
+    /// but only after cap validation, so canonicalize never expands
+    /// an invalid document.
     pub fn canonicalize(&mut self) {
-        fn walk(nodes: &mut [Node], parent: Option<(bool, f64, f64)>) {
+        self.canonicalize_with(&ApproxTextMeasurer);
+    }
+
+    pub fn canonicalize_with(&mut self, measurer: &dyn TextMeasurer) {
+        fn walk(nodes: &mut [Node], parent: Option<(bool, f64, f64)>, in_cache: bool) {
             for n in nodes {
                 match parent {
                     None => n.offset = None,
@@ -632,30 +692,167 @@ impl Document {
                         axis.basis = 0.0;
                     }
                 }
+                if !in_cache {
+                    // Keys live only in variant trees and cache
+                    // annotations (§10.1).
+                    n.key = 0;
+                }
+                if n.instance.is_some() && !in_cache {
+                    n.text = String::new();
+                    n.font_size = 16.0;
+                }
                 let freeform = n.layout.is_none();
                 let (wx, wy) = match (parent, n.offset) {
                     (Some((true, px, py)), Some(o)) => (px + f64::from(o.x), py + f64::from(o.y)),
                     _ => (f64::from(n.x), f64::from(n.y)),
                 };
-                walk(&mut n.children, Some((freeform, wx, wy)));
+                let child_in_cache = in_cache || n.instance.is_some();
+                walk(&mut n.children, Some((freeform, wx, wy)), child_in_cache);
             }
         }
-        walk(&mut self.nodes, None);
-        self.schema_version = if self.has_layout_payload() { 2 } else { 1 };
+        walk(&mut self.nodes, None, false);
+        if self.has_components() {
+            self.canonicalize_definitions();
+            // Resolve only a cap-valid document (§6.2); an invalid
+            // one is left untouched for validate to reject loudly.
+            if crate::components::validate_component_document(self).is_ok() {
+                self.resolve_with(measurer);
+                // Resolve rewrote cache geometry; offsets inside the
+                // cache follow the same sync rules as authored nodes.
+                walk(&mut self.nodes, None, false);
+            }
+        }
+        self.schema_version = if self.has_layout_payload() || self.has_components() {
+            2
+        } else {
+            1
+        };
     }
 
+    /// Definition-side canonicalization (§10.1): props sorted by axis
+    /// declaration order, nested-instance caches stripped and root
+    /// projections refreshed, authored offsets synced.
+    fn canonicalize_definitions(&mut self) {
+        // Root projections need the registry; snapshot (fill, layout)
+        // per (component, variant) first.
+        let projections: std::collections::HashMap<(u64, u64), (Color, Option<crate::AutoLayout>)> =
+            self.components
+                .iter()
+                .flat_map(|def| {
+                    def.variants
+                        .iter()
+                        .map(move |v| ((def.id, v.id), (v.root.fill, v.root.layout)))
+                })
+                .collect();
+        fn walk(
+            node: &mut Node,
+            parent: Option<(bool, f64, f64)>,
+            projections: &std::collections::HashMap<(u64, u64), (Color, Option<crate::AutoLayout>)>,
+        ) {
+            match parent {
+                None => node.offset = None,
+                Some((true, px, py)) => {
+                    fn sync(origin: f64, cached: f32, old: Option<f32>) -> f32 {
+                        match old {
+                            Some(o) if (origin + f64::from(o)) as f32 == cached => o,
+                            _ => (f64::from(cached) - origin) as f32,
+                        }
+                    }
+                    node.offset = Some(Point {
+                        x: sync(px, node.x, node.offset.map(|o| o.x)),
+                        y: sync(py, node.y, node.offset.map(|o| o.y)),
+                    });
+                }
+                Some((false, _, _)) => node.offset = None,
+            }
+            for axis in [&mut node.sizing.width, &mut node.sizing.height] {
+                if axis.mode != SizeMode::Fill {
+                    axis.basis = 0.0;
+                }
+            }
+            if let Some(inst) = &node.instance {
+                if let Some((fill, layout)) = projections.get(&(inst.component, inst.variant)) {
+                    node.fill = *fill;
+                    node.layout = *layout;
+                }
+                node.children.clear();
+                node.text = String::new();
+                node.font_size = 16.0;
+                return;
+            }
+            let freeform = node.layout.is_none();
+            let (wx, wy) = match (parent, node.offset) {
+                (Some((true, px, py)), Some(o)) => (px + f64::from(o.x), py + f64::from(o.y)),
+                _ => (f64::from(node.x), f64::from(node.y)),
+            };
+            for child in &mut node.children {
+                walk(child, Some((freeform, wx, wy)), projections);
+            }
+        }
+        for def in &mut self.components {
+            let axis_order: Vec<String> = def.axes.iter().map(|a| a.name.clone()).collect();
+            for variant in &mut def.variants {
+                variant.props.sort_by_key(|(name, _)| {
+                    axis_order
+                        .iter()
+                        .position(|a| a == name)
+                        .unwrap_or(usize::MAX)
+                });
+                walk(&mut variant.root, None, &projections);
+            }
+        }
+    }
+
+    /// Layout payload in authored state (canvas authored nodes and
+    /// definition trees; cache projections do not count on their
+    /// own). Schema version is derived from this or component
+    /// payload (§10.1).
     pub fn has_layout_payload(&self) -> bool {
-        self.flatten()
-            .iter()
-            .any(|n| n.layout.is_some() || !n.sizing.is_default() || n.offset.is_some())
+        fn authored(nodes: &[Node]) -> bool {
+            nodes.iter().any(|n| {
+                n.layout.is_some()
+                    || !n.sizing.is_default()
+                    || n.offset.is_some()
+                    || (n.instance.is_none() && authored(&n.children))
+            })
+        }
+        if authored(&self.nodes) {
+            return true;
+        }
+        self.components.iter().any(|def| {
+            def.variants.iter().any(|variant| {
+                fn walk(n: &Node) -> bool {
+                    n.layout.is_some()
+                        || !n.sizing.is_default()
+                        || n.offset.is_some()
+                        || (n.instance.is_none() && n.children.iter().any(walk))
+                }
+                walk(&variant.root)
+            })
+        })
     }
 
     pub fn save(&self, path: &std::path::Path) -> Result<(), std::io::Error> {
-        let json = self.to_json().map_err(std::io::Error::other)?;
+        self.save_with(path, &ApproxTextMeasurer)
+    }
+
+    pub fn save_with(
+        &self,
+        path: &std::path::Path,
+        measurer: &dyn TextMeasurer,
+    ) -> Result<(), std::io::Error> {
+        let json = self.to_json_with(measurer).map_err(std::io::Error::other)?;
         std::fs::write(path, json)
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self, std::io::Error> {
+        // Ingestion cap before reading the file into memory (§6.2).
+        let len = std::fs::metadata(path)?.len();
+        if len > crate::components::MAX_SERIALIZED_BYTES {
+            return Err(std::io::Error::other(
+                "serialized document exceeds 512 MiB ingestion cap",
+            ));
+        }
         let s = std::fs::read_to_string(path)?;
         Self::from_json(&s).map_err(std::io::Error::other)
     }

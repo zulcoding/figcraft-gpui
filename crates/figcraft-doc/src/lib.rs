@@ -6,6 +6,7 @@
 
 mod align;
 mod color;
+mod components;
 mod document;
 mod edit;
 mod geom;
@@ -19,6 +20,9 @@ mod validate;
 
 pub use align::{selection_bbox, snap_move, Align, Distribute, SnapGuide};
 pub use color::Color;
+pub use components::{
+    ComponentDef, InstanceRef, Override, OverrideSegment, OverrideValue, Variant, VariantAxis,
+};
 pub use document::{Document, RectAxis, RectEdit};
 pub use edit::{Clipboard, DropDestination, ZOrder, DUPLICATE_OFFSET};
 pub use geom::{

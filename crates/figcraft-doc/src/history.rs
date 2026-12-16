@@ -175,6 +175,23 @@ impl History {
 /// serialization. Saturating so pathological capacities cannot
 /// overflow the accounting.
 pub fn estimated_bytes(doc: &Document) -> usize {
+    fn overrides_bytes(overrides: &[crate::Override], total: &mut usize) {
+        *total = total.saturating_add(
+            overrides
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::Override>()),
+        );
+        for ov in overrides {
+            *total = total.saturating_add(
+                ov.path
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<crate::OverrideSegment>()),
+            );
+            if let crate::OverrideValue::Text(s) = &ov.value {
+                *total = total.saturating_add(s.capacity());
+            }
+        }
+    }
     fn walk(nodes: &[Node], total: &mut usize) {
         for node in nodes {
             *total = total
@@ -185,15 +202,65 @@ pub fn estimated_bytes(doc: &Document) -> usize {
                         .capacity()
                         .saturating_mul(std::mem::size_of::<Node>()),
                 );
+            if let Some(inst) = &node.instance {
+                overrides_bytes(&inst.overrides, total);
+            }
             walk(&node.children, total);
         }
     }
-    let mut total = std::mem::size_of::<Document>().saturating_add(
-        doc.nodes
-            .capacity()
-            .saturating_mul(std::mem::size_of::<Node>()),
-    );
+    let mut total = std::mem::size_of::<Document>()
+        .saturating_add(
+            doc.nodes
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Node>()),
+        )
+        .saturating_add(
+            doc.components
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::ComponentDef>()),
+        );
     walk(&doc.nodes, &mut total);
+    // RFC 0002 §12: definitions, variants, axes, names, authored
+    // trees, and nested refs count toward retained heap, so the
+    // 128 MiB cap bounds definition-heavy/canvas-light documents.
+    for def in &doc.components {
+        total = total
+            .saturating_add(def.name.capacity())
+            .saturating_add(
+                def.axes
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<crate::VariantAxis>()),
+            )
+            .saturating_add(
+                def.variants
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<crate::Variant>()),
+            );
+        for axis in &def.axes {
+            total = total.saturating_add(axis.name.capacity()).saturating_add(
+                axis.values
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>()),
+            );
+            for value in &axis.values {
+                total = total.saturating_add(value.capacity());
+            }
+        }
+        for variant in &def.variants {
+            total = total.saturating_add(
+                variant
+                    .props
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(String, String)>()),
+            );
+            for (name, value) in &variant.props {
+                total = total
+                    .saturating_add(name.capacity())
+                    .saturating_add(value.capacity());
+            }
+            walk(std::slice::from_ref(&variant.root), &mut total);
+        }
+    }
     total
 }
 

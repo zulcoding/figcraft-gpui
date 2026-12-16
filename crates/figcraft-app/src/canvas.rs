@@ -105,8 +105,20 @@ impl CraftApp {
                     return;
                 }
 
-                if let Some(hit) = self.doc.hit_test(wx, wy) {
+                if let Some(raw_hit) = self.doc.hit_test(wx, wy) {
+                    // RFC 0002 §9: clicking cache selects the instance;
+                    // override editing inside instances lands in PR32.
+                    let hit = self
+                        .doc
+                        .outermost_instance_ancestor(raw_hit)
+                        .unwrap_or(raw_hit);
+                    if hit != raw_hit && ev.click_count >= 2 {
+                        self.status =
+                            "Component internals are edited via overrides/master (PR31/PR32)"
+                                .to_string();
+                    }
                     if ev.click_count >= 2
+                        && hit == raw_hit
                         && self.doc.find(hit).map(|n| n.kind) == Some(NodeKind::Text)
                     {
                         let snapshot = self.doc.clone();
@@ -435,6 +447,19 @@ impl CraftApp {
                     h = 40.0;
                 }
                 if w >= 4.0 && h >= 4.0 {
+                    // Creating inside an instance is master structure
+                    // (RFC 0002 §9): reject instead of falling through
+                    // to a root node over the instance.
+                    if kind != NodeKind::Frame {
+                        if let Some(hit) = self.doc.hit_test(start.0, start.1) {
+                            if self.doc.is_instance(hit) || self.doc.is_cache_descendant(hit) {
+                                self.status =
+                                    "Cannot create inside a component instance".to_string();
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
                     if kind != NodeKind::Text {
                         self.history.commit(&self.doc);
                     }

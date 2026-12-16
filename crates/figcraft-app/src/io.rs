@@ -19,7 +19,8 @@ impl CraftApp {
     pub(crate) fn save(&mut self, cx: &mut Context<Self>) {
         self.relayout(cx);
         let path = Self::doc_path();
-        match self.doc.save(&path) {
+        let measurer = self.measurer(cx);
+        match self.doc.save_with(&path, &measurer) {
             Ok(()) => self.status = format!("Saved to {}", path.display()),
             Err(e) => self.status = format!("Save failed: {e}"),
         }

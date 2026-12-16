@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{AutoLayout, Color, LayoutSizing, Point};
+use crate::{AutoLayout, Color, InstanceRef, LayoutSizing, Point};
 
 /// What kind of node this is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -68,6 +68,19 @@ pub struct Node {
     /// Position intent iff child of a freeform frame (RFC §5.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<Point>,
+    /// Component instance ref (RFC 0002 §5); `Some` only on Frame.
+    /// Its `children` are the expanded cache and its `fill`/`layout`
+    /// are root-projection cache (§8.4), never intent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<InstanceRef>,
+    /// Template key inside a variant tree (RFC 0002 §6.1); 0 = not
+    /// in a master. Cache nodes carry it as a read-only annotation.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub key: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 impl Node {
@@ -92,6 +105,8 @@ impl Node {
             layout: None,
             sizing: LayoutSizing::default(),
             offset: None,
+            instance: None,
+            key: 0,
         }
     }
 

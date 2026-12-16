@@ -1,0 +1,625 @@
+{
+  "nodes": [
+    {
+      "id": 1,
+      "kind": "Frame",
+      "name": "Save button",
+      "x": 100.0,
+      "y": 80.0,
+      "w": 163.2,
+      "h": 35.2,
+      "fill": {
+        "r": 59,
+        "g": 130,
+        "b": 246,
+        "a": 255
+      },
+      "text": "",
+      "font_size": 16.0,
+      "children": [
+        {
+          "id": 2,
+          "kind": "Rectangle",
+          "name": "Icon",
+          "x": 112.0,
+          "y": 88.0,
+          "w": 16.0,
+          "h": 16.0,
+          "fill": {
+            "r": 255,
+            "g": 255,
+            "b": 255,
+            "a": 255
+          },
+          "text": "",
+          "font_size": 16.0,
+          "children": [],
+          "key": 2
+        },
+        {
+          "id": 3,
+          "kind": "Text",
+          "name": "Label",
+          "x": 136.0,
+          "y": 88.0,
+          "w": 115.2,
+          "h": 19.2,
+          "fill": {
+            "r": 255,
+            "g": 255,
+            "b": 255,
+            "a": 255
+          },
+          "text": "Save changes",
+          "font_size": 16.0,
+          "children": [],
+          "sizing": {
+            "width": {
+              "mode": "Hug"
+            },
+            "height": {
+              "mode": "Hug"
+            }
+          },
+          "key": 3
+        }
+      ],
+      "layout": {
+        "axis": "Horizontal",
+        "gap": 8.0,
+        "padding": {
+          "left": 12.0,
+          "right": 12.0,
+          "top": 8.0,
+          "bottom": 8.0
+        }
+      },
+      "sizing": {
+        "width": {
+          "mode": "Hug"
+        },
+        "height": {
+          "mode": "Hug"
+        }
+      },
+      "instance": {
+        "component": 57,
+        "variant": 58,
+        "overrides": [
+          {
+            "path": [
+              {
+                "key": 3,
+                "component": 57
+              }
+            ],
+            "value": {
+              "Text": "Save changes"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": 4,
+      "kind": "Frame",
+      "name": "Project card instance",
+      "x": 100.0,
+      "y": 200.0,
+      "w": 185.6,
+      "h": 103.2,
+      "fill": {
+        "r": 42,
+        "g": 42,
+        "b": 46,
+        "a": 255
+      },
+      "text": "",
+      "font_size": 16.0,
+      "children": [
+        {
+          "id": 5,
+          "kind": "Text",
+          "name": "Title",
+          "x": 116.0,
+          "y": 216.0,
+          "w": 144.0,
+          "h": 24.0,
+          "fill": {
+            "r": 228,
+            "g": 228,
+            "b": 231,
+            "a": 255
+          },
+          "text": "Project card",
+          "font_size": 20.0,
+          "children": [],
+          "sizing": {
+            "width": {
+              "mode": "Hug"
+            },
+            "height": {
+              "mode": "Hug"
+            }
+          },
+          "key": 2
+        },
+        {
+          "id": 6,
+          "kind": "Frame",
+          "name": "Nested button",
+          "x": 116.0,
+          "y": 252.0,
+          "w": 153.6,
+          "h": 35.2,
+          "fill": {
+            "r": 59,
+            "g": 130,
+            "b": 246,
+            "a": 255
+          },
+          "text": "",
+          "font_size": 16.0,
+          "children": [
+            {
+              "id": 7,
+              "kind": "Rectangle",
+              "name": "Icon",
+              "x": 128.0,
+              "y": 260.0,
+              "w": 16.0,
+              "h": 16.0,
+              "fill": {
+                "r": 255,
+                "g": 255,
+                "b": 255,
+                "a": 255
+              },
+              "text": "",
+              "font_size": 16.0,
+              "children": [],
+              "key": 2
+            },
+            {
+              "id": 8,
+              "kind": "Text",
+              "name": "Label",
+              "x": 152.0,
+              "y": 260.0,
+              "w": 105.6,
+              "h": 19.2,
+              "fill": {
+                "r": 255,
+                "g": 255,
+                "b": 255,
+                "a": 255
+              },
+              "text": "Nested save",
+              "font_size": 16.0,
+              "children": [],
+              "sizing": {
+                "width": {
+                  "mode": "Hug"
+                },
+                "height": {
+                  "mode": "Hug"
+                }
+              },
+              "key": 3
+            }
+          ],
+          "layout": {
+            "axis": "Horizontal",
+            "gap": 8.0,
+            "padding": {
+              "left": 12.0,
+              "right": 12.0,
+              "top": 8.0,
+              "bottom": 8.0
+            }
+          },
+          "sizing": {
+            "width": {
+              "mode": "Hug"
+            },
+            "height": {
+              "mode": "Hug"
+            }
+          },
+          "instance": {
+            "component": 57,
+            "variant": 58,
+            "overrides": [
+              {
+                "path": [
+                  {
+                    "key": 3,
+                    "component": 57
+                  }
+                ],
+                "value": {
+                  "Text": "Nested save"
+                }
+              }
+            ]
+          },
+          "key": 3
+        }
+      ],
+      "layout": {
+        "axis": "Vertical",
+        "gap": 12.0,
+        "padding": {
+          "left": 16.0,
+          "right": 16.0,
+          "top": 16.0,
+          "bottom": 16.0
+        }
+      },
+      "sizing": {
+        "width": {
+          "mode": "Hug"
+        },
+        "height": {
+          "mode": "Hug"
+        }
+      },
+      "instance": {
+        "component": 66,
+        "variant": 67,
+        "overrides": [
+          {
+            "path": [
+              {
+                "key": 2,
+                "component": 66
+              }
+            ],
+            "value": {
+              "Text": "Project card"
+            }
+          },
+          {
+            "path": [
+              {
+                "key": 3,
+                "component": 66
+              },
+              {
+                "key": 3,
+                "component": 57
+              }
+            ],
+            "value": {
+              "Text": "Nested save"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "next_id": 71,
+  "schema_version": 2,
+  "components": [
+    {
+      "id": 57,
+      "name": "Button",
+      "axes": [
+        {
+          "name": "Style",
+          "values": [
+            "Primary",
+            "Secondary"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": 58,
+          "props": [
+            [
+              "Style",
+              "Primary"
+            ]
+          ],
+          "root": {
+            "id": 60,
+            "kind": "Frame",
+            "name": "Button",
+            "x": 0.0,
+            "y": 0.0,
+            "w": 105.6,
+            "h": 35.2,
+            "fill": {
+              "r": 59,
+              "g": 130,
+              "b": 246,
+              "a": 255
+            },
+            "text": "",
+            "font_size": 16.0,
+            "children": [
+              {
+                "id": 61,
+                "kind": "Rectangle",
+                "name": "Icon",
+                "x": 12.0,
+                "y": 8.0,
+                "w": 16.0,
+                "h": 16.0,
+                "fill": {
+                  "r": 255,
+                  "g": 255,
+                  "b": 255,
+                  "a": 255
+                },
+                "text": "",
+                "font_size": 16.0,
+                "children": [],
+                "key": 2
+              },
+              {
+                "id": 62,
+                "kind": "Text",
+                "name": "Label",
+                "x": 36.0,
+                "y": 8.0,
+                "w": 57.6,
+                "h": 19.2,
+                "fill": {
+                  "r": 255,
+                  "g": 255,
+                  "b": 255,
+                  "a": 255
+                },
+                "text": "Button",
+                "font_size": 16.0,
+                "children": [],
+                "sizing": {
+                  "width": {
+                    "mode": "Hug"
+                  },
+                  "height": {
+                    "mode": "Hug"
+                  }
+                },
+                "key": 3
+              }
+            ],
+            "layout": {
+              "axis": "Horizontal",
+              "gap": 8.0,
+              "padding": {
+                "left": 12.0,
+                "right": 12.0,
+                "top": 8.0,
+                "bottom": 8.0
+              }
+            },
+            "sizing": {
+              "width": {
+                "mode": "Hug"
+              },
+              "height": {
+                "mode": "Hug"
+              }
+            },
+            "key": 1
+          }
+        },
+        {
+          "id": 59,
+          "props": [
+            [
+              "Style",
+              "Secondary"
+            ]
+          ],
+          "root": {
+            "id": 63,
+            "kind": "Frame",
+            "name": "Button",
+            "x": 0.0,
+            "y": 0.0,
+            "w": 105.6,
+            "h": 35.2,
+            "fill": {
+              "r": 82,
+              "g": 82,
+              "b": 91,
+              "a": 255
+            },
+            "text": "",
+            "font_size": 16.0,
+            "children": [
+              {
+                "id": 64,
+                "kind": "Rectangle",
+                "name": "Icon",
+                "x": 12.0,
+                "y": 8.0,
+                "w": 16.0,
+                "h": 16.0,
+                "fill": {
+                  "r": 255,
+                  "g": 255,
+                  "b": 255,
+                  "a": 255
+                },
+                "text": "",
+                "font_size": 16.0,
+                "children": [],
+                "key": 2
+              },
+              {
+                "id": 65,
+                "kind": "Text",
+                "name": "Label",
+                "x": 36.0,
+                "y": 8.0,
+                "w": 57.6,
+                "h": 19.2,
+                "fill": {
+                  "r": 255,
+                  "g": 255,
+                  "b": 255,
+                  "a": 255
+                },
+                "text": "Button",
+                "font_size": 16.0,
+                "children": [],
+                "sizing": {
+                  "width": {
+                    "mode": "Hug"
+                  },
+                  "height": {
+                    "mode": "Hug"
+                  }
+                },
+                "key": 3
+              }
+            ],
+            "layout": {
+              "axis": "Horizontal",
+              "gap": 8.0,
+              "padding": {
+                "left": 12.0,
+                "right": 12.0,
+                "top": 8.0,
+                "bottom": 8.0
+              }
+            },
+            "sizing": {
+              "width": {
+                "mode": "Hug"
+              },
+              "height": {
+                "mode": "Hug"
+              }
+            },
+            "key": 1
+          }
+        }
+      ],
+      "default_variant": 58,
+      "next_key": 4
+    },
+    {
+      "id": 66,
+      "name": "Card",
+      "variants": [
+        {
+          "id": 67,
+          "root": {
+            "id": 68,
+            "kind": "Frame",
+            "name": "Card",
+            "x": 0.0,
+            "y": 0.0,
+            "w": 152.0,
+            "h": 103.2,
+            "fill": {
+              "r": 42,
+              "g": 42,
+              "b": 46,
+              "a": 255
+            },
+            "text": "",
+            "font_size": 16.0,
+            "children": [
+              {
+                "id": 69,
+                "kind": "Text",
+                "name": "Title",
+                "x": 16.0,
+                "y": 16.0,
+                "w": 120.0,
+                "h": 24.0,
+                "fill": {
+                  "r": 228,
+                  "g": 228,
+                  "b": 231,
+                  "a": 255
+                },
+                "text": "Card title",
+                "font_size": 20.0,
+                "children": [],
+                "sizing": {
+                  "width": {
+                    "mode": "Hug"
+                  },
+                  "height": {
+                    "mode": "Hug"
+                  }
+                },
+                "key": 2
+              },
+              {
+                "id": 70,
+                "kind": "Frame",
+                "name": "Nested button",
+                "x": 16.0,
+                "y": 52.0,
+                "w": 105.6,
+                "h": 35.2,
+                "fill": {
+                  "r": 59,
+                  "g": 130,
+                  "b": 246,
+                  "a": 255
+                },
+                "text": "",
+                "font_size": 16.0,
+                "children": [],
+                "layout": {
+                  "axis": "Horizontal",
+                  "gap": 8.0,
+                  "padding": {
+                    "left": 12.0,
+                    "right": 12.0,
+                    "top": 8.0,
+                    "bottom": 8.0
+                  }
+                },
+                "sizing": {
+                  "width": {
+                    "mode": "Hug"
+                  },
+                  "height": {
+                    "mode": "Hug"
+                  }
+                },
+                "instance": {
+                  "component": 57,
+                  "variant": 58
+                },
+                "key": 3
+              }
+            ],
+            "layout": {
+              "axis": "Vertical",
+              "gap": 12.0,
+              "padding": {
+                "left": 16.0,
+                "right": 16.0,
+                "top": 16.0,
+                "bottom": 16.0
+              }
+            },
+            "sizing": {
+              "width": {
+                "mode": "Hug"
+              },
+              "height": {
+                "mode": "Hug"
+              }
+            },
+            "key": 1
+          }
+        }
+      ],
+      "default_variant": 67,
+      "next_key": 4
+    }
+  ]
+}

@@ -123,9 +123,31 @@ impl Document {
         }
     }
 
+    /// True when a subtree contains an instance or sits in cache.
+    /// Intermediate guard (RFC 0002 §14): duplicate/copy/paste of
+    /// instances lands with clipboard closure in PR34; until then
+    /// these operations reject rather than corrupt.
+    fn subtree_has_instance(node: &Node) -> bool {
+        node.instance.is_some() || node.children.iter().any(Self::subtree_has_instance)
+    }
+
+    fn roots_blocked_for_clone(&self, roots: &[u64]) -> bool {
+        roots.iter().any(|&id| {
+            self.is_cache_descendant(id)
+                || self
+                    .find(id)
+                    .map(Self::subtree_has_instance)
+                    .unwrap_or(false)
+        })
+    }
+
     /// Deep-clone the top-level selected subtrees (detached, original
-    /// ids kept). This is the copy payload; see `paste`.
+    /// ids kept). This is the copy payload; see `paste`. Selections
+    /// containing instances/cache copy nothing until PR34 closure.
     pub fn copy(&self, ids: &[u64]) -> Clipboard {
+        if self.roots_blocked_for_clone(&self.top_level_ids(ids)) {
+            return Clipboard::default();
+        }
         let nodes = self
             .top_level_ids(ids)
             .iter()
@@ -140,6 +162,9 @@ impl Document {
     /// copied deep and no offset (RFC §9). Fresh ids throughout.
     pub fn duplicate(&mut self, ids: &[u64]) -> Vec<u64> {
         let roots = self.top_level_ids(ids);
+        if self.roots_blocked_for_clone(&roots) {
+            return Vec::new();
+        }
         // Atomic destination preflight before ID allocation
         // (Astra PR24 P2-06).
         for &id in &roots {
@@ -208,6 +233,15 @@ impl Document {
     /// - `None` / unknown: root, offset (+16,+16).
     pub fn paste(&mut self, clipboard: &Clipboard, target: Option<u64>) -> Vec<u64> {
         if clipboard.is_empty() {
+            return Vec::new();
+        }
+        // Intermediate guard (§14): no instance payloads (closure is
+        // PR34) and never paste into an instance/cache (§9).
+        if clipboard.nodes.iter().any(Self::subtree_has_instance)
+            || target
+                .map(|id| self.is_instance(id) || self.is_cache_descendant(id))
+                .unwrap_or(false)
+        {
             return Vec::new();
         }
         enum Dest {
@@ -293,7 +327,7 @@ impl Document {
     /// boundary and empty selections are safe no-ops.
     pub fn z_order(&mut self, ids: &[u64], op: ZOrder) -> bool {
         let roots = self.top_level_ids(ids);
-        if roots.is_empty() {
+        if roots.is_empty() || roots.iter().any(|&id| self.is_cache_descendant(id)) {
             return false;
         }
         // Group by parent, preserving first-seen parent order.
@@ -349,6 +383,16 @@ impl Document {
         new_parent: Option<u64>,
         insert_index: Option<usize>,
     ) -> bool {
+        // Cache nodes never reparent, and nothing reparents into an
+        // instance/cache (§9). Instances reparent like frames, with
+        // §6.2 caps revalidated transactionally below.
+        if self.is_cache_descendant(id)
+            || new_parent
+                .map(|pid| self.is_instance(pid) || self.is_cache_descendant(pid))
+                .unwrap_or(false)
+        {
+            return false;
+        }
         let Some(node) = self.find(id) else {
             return false;
         };
@@ -407,8 +451,8 @@ impl Document {
         if old_parent != new_parent {
             // Destination may reflow once the node leaves its old
             // parent; resolve before deriving offset intent.
-            if self.has_layout() {
-                self.relayout();
+            if self.has_layout() || self.has_components() {
+                self.resolve();
             }
             match dest_auto {
                 Some(true) => node.offset = None,
@@ -452,8 +496,14 @@ impl Document {
                     .map(|i| i.min(siblings.len()))
                     .unwrap_or(siblings.len());
                 siblings.insert(at, node);
-                if self.has_layout() {
-                    self.relayout();
+                if self.has_components()
+                    && crate::components::validate_component_document(self).is_err()
+                {
+                    *self = backup;
+                    return false;
+                }
+                if self.has_layout() || self.has_components() {
+                    self.resolve();
                 }
                 true
             }
@@ -495,6 +545,9 @@ impl Document {
     /// within its ancestor clip, or root. Clip semantics match
     /// canvas hit-testing (Astra PR24 P2-07).
     pub fn drop_destination(&self, dragged: u64, px: f32, py: f32) -> DropDestination {
+        if self.is_cache_descendant(dragged) {
+            return DropDestination::Reject;
+        }
         type Clip = Option<(f32, f32, f32, f32)>;
         fn in_clip(clip: Clip, px: f32, py: f32) -> bool {
             match clip {
@@ -560,6 +613,11 @@ impl Document {
                 if n.id == dragged {
                     continue;
                 }
+                // Instances/cache are never drop targets (§9); the
+                // search falls through to their authored parent.
+                if n.instance.is_some() {
+                    continue;
+                }
                 if n.kind == NodeKind::Frame
                     && n.contains(px, py)
                     && best.map(|(d, _)| depth >= d).unwrap_or(true)
@@ -597,7 +655,9 @@ pub enum DropDestination {
 /// Fill -> Fixed at resolved size, Hug leaf -> Fixed, Hug on
 /// text/auto-frame preserved.
 fn convert_sizing_for_freeform(node: &mut Node, kind: NodeKind, has_layout: bool) {
-    let hug_supported = (kind == NodeKind::Frame && has_layout) || kind == NodeKind::Text;
+    let hug_supported = (kind == NodeKind::Frame && has_layout)
+        || kind == NodeKind::Text
+        || node.instance.is_some();
     for axis in [&mut node.sizing.width, &mut node.sizing.height] {
         match axis.mode {
             SizeMode::Fill => *axis = AxisSizing::fixed(),
