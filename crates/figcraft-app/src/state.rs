@@ -553,6 +553,70 @@ impl CraftApp {
         }
         cx.notify();
     }
+    /// PR30 basic components UI: turn the selected plain frame into
+    /// a component; the canvas node becomes its first instance.
+    pub(crate) fn create_component_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.single_selection() else {
+            self.status = "Select one frame to create a component".to_string();
+            cx.notify();
+            return;
+        };
+        let snapshot = self.doc.clone();
+        match self.doc.create_component_from_frame(id) {
+            Some(comp) if self.relayout(cx) => {
+                self.history.push_snapshot(snapshot);
+                let name = self
+                    .doc
+                    .components
+                    .iter()
+                    .find(|c| c.id == comp)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default();
+                self.status = format!("Component '{name}' created; node is now an instance");
+            }
+            Some(_) => {
+                self.doc = snapshot;
+                self.status = "Create component refused: resolve failed".to_string();
+            }
+            None => {
+                self.status =
+                    "Create component needs a plain frame (not an instance or cache node)"
+                        .to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Insert an instance of the most recently created component
+    /// near the viewport center (basic PR30 insert; a component
+    /// picker lands with master-edit UI in PR31).
+    pub(crate) fn insert_instance_action(&mut self, cx: &mut Context<Self>) {
+        let Some(comp) = self.doc.components.last().map(|c| c.id) else {
+            self.status = "No components yet: select a frame, then Component".to_string();
+            cx.notify();
+            return;
+        };
+        let (_, _, cw, ch) = self.canvas_rect.get();
+        let x = (cw / 2.0 - self.pan.0) / self.zoom;
+        let y = (ch / 2.0 - self.pan.1) / self.zoom;
+        let snapshot = self.doc.clone();
+        match self.doc.insert_instance(comp, x, y) {
+            Some(id) if self.relayout(cx) => {
+                self.history.push_snapshot(snapshot);
+                self.selection = vec![id];
+                self.status = "Instance inserted".to_string();
+            }
+            Some(_) => {
+                self.doc = snapshot;
+                self.status = "Insert instance refused: resolve failed".to_string();
+            }
+            None => {
+                self.status = "Insert instance refused: component caps or allocator".to_string();
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn copy_selection(&mut self, cx: &mut Context<Self>) {
         let clip = self.doc.copy(&self.selection);
         if clip.is_empty() {

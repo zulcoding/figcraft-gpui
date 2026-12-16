@@ -518,6 +518,41 @@ impl CraftApp {
                 if node.kind == NodeKind::Frame {
                     panel = panel.child(self.layout_section(&node, cx));
                 }
+                // Components (PR30 basic): instance identity, or
+                // create-from-frame for a plain frame.
+                panel = panel.child(self.section_label("Component"));
+                if let Some(inst) = &node.instance {
+                    let comp_name = self
+                        .doc
+                        .components
+                        .iter()
+                        .find(|c| c.id == inst.component)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "?".to_string());
+                    panel =
+                        panel.child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
+                            "◈ Instance of {comp_name} · {} override(s)",
+                            inst.overrides.len()
+                        )));
+                } else if node.kind == NodeKind::Frame {
+                    panel = panel.child(self.action_button(
+                        "Create component",
+                        ActionKind::CreateComponent,
+                        cx,
+                    ));
+                }
+                if !self.doc.components.is_empty() {
+                    panel = panel
+                        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
+                            "{} component(s) in document",
+                            self.doc.components.len()
+                        )))
+                        .child(self.action_button(
+                            "Insert instance",
+                            ActionKind::InsertInstance,
+                            cx,
+                        ));
+                }
                 if node.kind == NodeKind::Text {
                     panel = panel.child(self.labeled_field("Text", FieldId::Text, cx));
                 }

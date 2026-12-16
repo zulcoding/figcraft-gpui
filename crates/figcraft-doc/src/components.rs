@@ -1444,6 +1444,178 @@ impl Document {
         self.find(id).map(|n| n.instance.is_some()).unwrap_or(false)
     }
 
+    /// Create a component from a plain canvas frame (RFC 0002 §9,
+    /// PR30 basic wiring): the frame becomes the master root in the
+    /// registry and the canvas node is replaced in place by an
+    /// instance preserving id, name, placement, offset, and sizing.
+    /// Authored nodes get fresh ids and template keys (nested
+    /// instances keep their refs, caches stripped). Transactional:
+    /// any refusal (non-frame, instance, cache descendant, caps,
+    /// allocator) mutates nothing. Returns the component id.
+    pub fn create_component_from_frame(&mut self, id: u64) -> Option<u64> {
+        let source = self.find(id)?;
+        if source.kind != NodeKind::Frame
+            || source.instance.is_some()
+            || self.is_cache_descendant(id)
+        {
+            return None;
+        }
+        fn authored_count(node: &Node) -> u64 {
+            1 + if node.instance.is_some() {
+                0
+            } else {
+                node.children.iter().map(authored_count).sum::<u64>()
+            }
+        }
+        let count = authored_count(source) + 2; // component + variant ids
+        let backup = self.clone();
+        let component_id = self.apply_growth(count, true, |doc, start| {
+            let mut next = start;
+            let mut alloc = || {
+                let id = next;
+                next += 1;
+                id
+            };
+            let component_id = alloc();
+            let variant_id = alloc();
+            // Unique component name from the frame name.
+            let base = {
+                let n = doc.find(id)?.name.trim().to_string();
+                if n.is_empty() {
+                    "Component".to_string()
+                } else {
+                    n
+                }
+            };
+            let mut name = base.clone();
+            let mut suffix = 2;
+            while doc.components.iter().any(|c| c.name == name) {
+                name = format!("{base} {suffix}");
+                suffix += 1;
+            }
+            // Build the authored master tree from a clone.
+            let mut root = doc.find(id)?.clone();
+            let (root_x, root_y) = (root.x, root.y);
+            let root_freeform = root.layout.is_none();
+            fn author(
+                node: &mut Node,
+                next_key: &mut u64,
+                alloc: &mut dyn FnMut() -> u64,
+                parent_freeform: bool,
+                parent_xy: (f32, f32),
+            ) {
+                node.id = alloc();
+                node.key = *next_key;
+                *next_key += 1;
+                if parent_freeform && node.offset.is_none() {
+                    node.offset = Some(crate::Point {
+                        x: node.x - parent_xy.0,
+                        y: node.y - parent_xy.1,
+                    });
+                }
+                if node.instance.is_some() {
+                    node.children.clear();
+                    return;
+                }
+                let freeform = node.kind == NodeKind::Frame && node.layout.is_none();
+                let xy = (node.x, node.y);
+                for child in &mut node.children {
+                    author(child, next_key, alloc, freeform, xy);
+                }
+            }
+            let mut next_key = 1u64;
+            // Root first so keys are preorder; root has no offset.
+            root.offset = None;
+            author(&mut root, &mut next_key, &mut alloc, false, (0.0, 0.0));
+            let _ = root_freeform;
+            root.x = 0.0;
+            root.y = 0.0;
+            let _ = (root_x, root_y);
+            let (fill, layout) = (root.fill, root.layout);
+            doc.components.push(ComponentDef {
+                id: component_id,
+                name,
+                axes: Vec::new(),
+                variants: vec![Variant {
+                    id: variant_id,
+                    props: Vec::new(),
+                    root,
+                }],
+                default_variant: variant_id,
+                next_key,
+            });
+            // Replace the canvas frame with its instance in place.
+            let node = doc.find_mut(id)?;
+            node.instance = Some(InstanceRef {
+                component: component_id,
+                variant: variant_id,
+                overrides: Vec::new(),
+            });
+            node.children.clear();
+            node.fill = fill;
+            node.layout = layout;
+            node.key = 0;
+            Some(component_id)
+        })?;
+        if !self.resolve() {
+            *self = backup;
+            return None;
+        }
+        Some(component_id)
+    }
+
+    /// Insert an instance of `component_id`'s default variant at
+    /// (x, y) as a top-level node (RFC 0002 D6: Hug per axis when
+    /// the root is auto-layout/hug on that axis, else Fixed at root
+    /// size). Transactional like `create_component_from_frame`.
+    /// Returns the new instance node id.
+    pub fn insert_instance(&mut self, component_id: u64, x: f32, y: f32) -> Option<u64> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let def = find_component(&self.components, component_id)?;
+        let variant = find_variant(def, def.default_variant)?;
+        let root = &variant.root;
+        let hug = |mode: crate::SizeMode| {
+            if root.layout.is_some() || mode == crate::SizeMode::Hug {
+                crate::AxisSizing::hug()
+            } else {
+                crate::AxisSizing::fixed()
+            }
+        };
+        let (name, w, h, fill, layout, sizing, variant_id) = (
+            def.name.clone(),
+            root.w,
+            root.h,
+            root.fill,
+            root.layout,
+            crate::LayoutSizing {
+                width: hug(root.sizing.width.mode),
+                height: hug(root.sizing.height.mode),
+            },
+            variant.id,
+        );
+        let backup = self.clone();
+        let node_id = self.apply_growth(1, true, |doc, id| {
+            let mut node = Node::new(id, NodeKind::Frame, name, x, y, w, h);
+            node.fill = fill;
+            node.layout = layout;
+            node.sizing = sizing;
+            node.instance = Some(InstanceRef {
+                component: component_id,
+                variant: variant_id,
+                overrides: Vec::new(),
+            });
+            doc.nodes.push(node);
+            Some(id)
+        })?;
+        if !self.resolve() {
+            *self = backup;
+            return None;
+        }
+        Some(node_id)
+    }
+
     /// Complete resolve pass with the approximate measurer (§8.1).
     pub fn resolve(&mut self) -> bool {
         self.resolve_with(&ApproxTextMeasurer)
@@ -2932,5 +3104,59 @@ mod tests {
                 .unwrap_or(d - 1)
         }
         assert_eq!(depth(&doc.nodes, 1), 48);
+    }
+
+    #[test]
+    fn create_component_from_frame_and_insert_instance() {
+        let mut doc = Document::new();
+        let frame = doc.create(NodeKind::Frame, 100.0, 80.0, 160.0, 48.0);
+        doc.find_mut(frame).unwrap().name = "Card".into();
+        doc.find_mut(frame).unwrap().layout = Some(auto_h(8.0, 12.0));
+        let label = doc
+            .create_child(frame, NodeKind::Text, 112.0, 92.0, 80.0, 20.0)
+            .unwrap();
+        doc.set_text(label, "Hello");
+        let rect = doc.create(NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0);
+
+        // Non-frame refused, no mutation.
+        let before = doc.clone();
+        assert_eq!(doc.create_component_from_frame(rect), None);
+        assert_eq!(doc, before);
+
+        let comp = doc.create_component_from_frame(frame).expect("created");
+        assert_eq!(doc.components.len(), 1);
+        assert_eq!(doc.components[0].name, "Card");
+        assert_eq!(doc.components[0].next_key, 3);
+        let inst = doc.find(frame).unwrap();
+        assert!(inst.instance.is_some());
+        assert_eq!((inst.x, inst.y), (100.0, 80.0));
+        // Cache expanded from master.
+        assert_eq!(inst.children.len(), 1);
+        assert_eq!(inst.children[0].text, "Hello");
+        // Instance/cache refused as new master.
+        assert_eq!(doc.create_component_from_frame(frame), None);
+        let cache_id = inst.children[0].id;
+        assert_eq!(doc.create_component_from_frame(cache_id), None);
+
+        // Insert a second instance: Hug/Hug (auto root), resolved.
+        let second = doc.insert_instance(comp, 300.0, 80.0).expect("inserted");
+        let node = doc.find(second).unwrap();
+        assert_eq!(node.name, "Card");
+        assert_eq!(node.sizing.width.mode, SizeMode::Hug);
+        assert_eq!(node.children[0].text, "Hello");
+        assert!(node.w >= 100.0 && node.h >= 40.0);
+        assert_eq!(doc.insert_instance(999_999, 0.0, 0.0), None);
+        assert_eq!(doc.insert_instance(comp, f32::NAN, 0.0), None);
+
+        // Hit-test resolves to cache, SVG carries instance content.
+        let hit = doc.hit_test(312.0, 92.0).expect("hit");
+        assert_eq!(doc.outermost_instance_ancestor(hit), Some(second));
+        assert!(doc.to_svg().contains("Hello"));
+
+        // Round-trip byte-stable.
+        let json = doc.to_json().unwrap();
+        let back = Document::from_json(&json).unwrap();
+        assert_eq!(back.to_json().unwrap(), json);
+        assert_eq!(back.components.len(), 1);
     }
 }
