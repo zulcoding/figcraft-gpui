@@ -555,9 +555,12 @@ impl CraftApp {
     ///
     /// Fetches go through the retained authored index (Sol
     /// PR32): repeated renders of the same page at the same
-    /// authored revision reuse the memoized master keys, so
-    /// even the last page of a near-cap instance costs no new
-    /// authored traversal per render.
+    /// authored revision are served from the retained window
+    /// with zero cache visits, so even the last page of a
+    /// near-cap instance neither re-traverses the master nor
+    /// recounts past ~offset cache entries per render. The
+    /// stranded fetch and its clamped refetch are both
+    /// retained, so that pair is visit-free on repeats too.
     pub(crate) fn override_targets_page(
         &mut self,
         owner: u64,

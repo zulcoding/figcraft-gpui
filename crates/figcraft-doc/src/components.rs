@@ -1850,6 +1850,27 @@ impl Document {
             return false;
         };
         // Apply: assign fresh ids depth-first in pending order.
+        // Track whether any cache's target identity actually
+        // changes (Sol PR32): materializing a stale/empty cache
+        // or dropping stale entries must invalidate retained
+        // override-target windows, while an idempotent resolve
+        // (the app's per-render relayout, ids preserved by
+        // semantic identity) must not — otherwise no window
+        // would ever hit. Identity is exactly what a target
+        // row carries: id, key, kind, name, boundary lineage.
+        fn cache_identity_changed(old: &[Node], new: &[Node]) -> bool {
+            old.len() != new.len()
+                || old.iter().zip(new).any(|(o, n)| {
+                    o.id != n.id
+                        || o.key != n.key
+                        || o.kind != n.kind
+                        || o.name != n.name
+                        || o.instance.as_ref().map(|i| (i.component, i.variant))
+                            != n.instance.as_ref().map(|i| (i.component, i.variant))
+                        || cache_identity_changed(&o.children, &n.children)
+                })
+        }
+        let mut identity_changed = false;
         let mut next = alloc_start;
         for item in pending {
             let Pending {
@@ -1870,6 +1891,7 @@ impl Document {
             }
             assign_fresh(&mut children, &mut next);
             if let Some(node) = self.find_mut(instance_id) {
+                identity_changed |= cache_identity_changed(&node.children, &children);
                 node.children = children;
                 node.fill = fill;
                 node.layout = layout;
@@ -1889,6 +1911,9 @@ impl Document {
         self.next_id = alloc_end.max(self.next_id);
         // Layout solver over the expanded tree (§8.1 step 2).
         self.relayout_with(measurer);
+        if identity_changed {
+            self.invalidate_authored_revision();
+        }
         true
     }
 }

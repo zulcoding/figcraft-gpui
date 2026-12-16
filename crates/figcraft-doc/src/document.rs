@@ -65,12 +65,20 @@ pub struct Document {
     /// it is unchanged. Canvas/cache/override edits do not move
     /// it; registry mutations through the document API
     /// (master edit, create/delete/rename component) take a
-    /// fresh stamp, as does loading. Never serialized, and
+    /// fresh stamp, as does loading — including DIRECT Serde
+    /// deserialization, which bypasses
+    /// [`Document::from_json`]: the skipped field's default is
+    /// a fresh stamp, never `0`, so two deserialized documents
+    /// can never alias one retained index. Swap/detach/remove
+    /// also take a fresh stamp: they change which cache an
+    /// owner expands to without touching the registry, and a
+    /// retained target window keyed by this stamp must not
+    /// serve the previous expansion. Never serialized, and
     /// excluded from equality: it identifies a state, it is not
-    /// document content. Direct writes to `components` bypass
-    /// the API and must call
+    /// document content. Direct writes to `components` or to
+    /// instance refs/cache bypass the API and must call
     /// [`Document::invalidate_authored_revision`] afterwards.
-    #[serde(skip)]
+    #[serde(skip, default = "fresh_authored_revision")]
     authored_revision: u64,
 }
 
@@ -399,7 +407,14 @@ impl Document {
             }
             None
         }
-        walk(&mut self.nodes, id)
+        let removed = walk(&mut self.nodes, id);
+        if removed.is_some() {
+            // The removed subtree may have been (or contained)
+            // an instance owner whose target window is retained
+            // under the current stamp (Sol PR32).
+            self.invalidate_authored_revision();
+        }
+        removed
     }
 
     /// Move a free node by a delta, updating position *intent*

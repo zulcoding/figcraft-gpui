@@ -4095,6 +4095,11 @@ fn override_targets_last_page_reuses_retained_index_across_renders(cx: &mut Test
         let page_ids: Vec<u64> = page.iter().map(|t| t.cache_id).collect();
         let built = app.override_target_index.authored_work();
         assert!(built > 0, "first last-page fetch built the index");
+        // Cache visits (Sol PR32): authored-work reuse alone
+        // still recounted past ~100 cache entries per render;
+        // the retained window must make repeats visit-free.
+        let visits = app.override_target_index.cache_visits();
+        assert!(visits > 100, "first last-page fetch walked the cache");
 
         for render in 0..3 {
             let _ = app.render_properties(cx);
@@ -4109,6 +4114,11 @@ fn override_targets_last_page_reuses_retained_index_across_renders(cx: &mut Test
                 app.override_target_index.authored_work(),
                 built,
                 "render {render}: retained index reused, no authored rebuild"
+            );
+            assert_eq!(
+                app.override_target_index.cache_visits(),
+                visits,
+                "render {render}: retained window, zero cache visits"
             );
         }
     });

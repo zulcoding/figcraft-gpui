@@ -1510,6 +1510,9 @@ impl Document {
             && validate_component_document(self).is_ok()
             && self.resolve()
         {
+            // The owner no longer expands a cache (Sol PR32):
+            // a retained target window for it must not serve.
+            self.invalidate_authored_revision();
             true
         } else {
             *self = backup;
@@ -2182,6 +2185,32 @@ impl FamilyLookup {
 /// nodes are never endpoints, boundary lineage comes from the
 /// authored nested ref, stale cache is skipped, and paths
 /// past `MAX_REF_DEPTH` never resolve.
+///
+/// The index also retains the most recent bounded target
+/// WINDOWS (Sol PR32): memoizing authored keys alone still
+/// left every render of a late page walking ~offset cache
+/// entries (and their lookups, plus temporary boundary
+/// paths) to recount past them. A repeated fetch of the same
+/// `(owner, offset, limit)` at the same authored revision is
+/// now served from the retained window with ZERO cache
+/// visits — the owner search included — so late-page render
+/// cost is page-bounded, not offset-bounded. Invalidation is
+/// explicit and total: a revision change (registry mutation,
+/// swap/detach/remove, a resolve that changes cache identity
+/// such as materializing a stale cache, load/deserialize,
+/// undo/redo to another stamped state) clears every
+/// window before the fetch, and `clear_families` (owner/context switch) drops
+/// them too. Override/canvas edits do not move the revision
+/// and cannot change a window's rows: cache ids are preserved
+/// by semantic identity across resolve, and override kinds
+/// never rename/rekind a target. Direct writes to instance
+/// refs or cache bypass the API and must call
+/// [`Document::invalidate_authored_revision`], exactly like
+/// direct registry writes. Only bounded windows are retained
+/// (see `MAX_RETAINED_WINDOW_LIMIT`), at most
+/// `MAX_RETAINED_WINDOWS` of them — enough for the panel's
+/// stranded-page fetch plus its clamped refetch, and for
+/// Prev/Next stepping, without retaining a near-cap list.
 pub struct OverrideTargetIndex {
     revision: u64,
     families: HashMap<(u64, u64), Option<FamilyLookup>>,
@@ -2194,7 +2223,38 @@ pub struct OverrideTargetIndex {
     /// a repeated fetch reused it (delta zero) instead of
     /// rebuilding, and a wide-family fetch stays linear.
     work: usize,
+    /// Most-recent retained windows for `revision`, oldest
+    /// first (Sol PR32); see the struct documentation.
+    windows: Vec<RetainedWindow>,
+    /// Cumulative cache nodes examined by fetches through
+    /// this index since the last reset — the owner search and
+    /// the enumeration walk, counted honestly — so tests can
+    /// prove a repeated late-page fetch visits no cache at
+    /// all instead of recounting past ~offset entries.
+    cache_visits: usize,
 }
+
+/// One retained override-target window (Sol PR32): the exact
+/// `(targets, seen)` a fetch returned, keyed by owner and
+/// window geometry. The authored revision is the index's own
+/// (a revision change clears all windows), so it is not
+/// repeated here.
+struct RetainedWindow {
+    owner: u64,
+    offset: usize,
+    limit: usize,
+    targets: Vec<OverrideTarget>,
+    seen: usize,
+}
+
+/// Largest fetch limit whose window is retained (Sol PR32):
+/// the panel fetches one page plus a probe (51); a
+/// whole-instance enumeration must never pin a near-cap
+/// target list in the retained index.
+const MAX_RETAINED_WINDOW_LIMIT: usize = 512;
+/// Retained windows kept (Sol PR32): the current page, its
+/// stranded/clamped pair, and a Prev/Next neighbour or two.
+const MAX_RETAINED_WINDOWS: usize = 4;
 
 impl Default for OverrideTargetIndex {
     fn default() -> Self {
@@ -2209,6 +2269,8 @@ impl OverrideTargetIndex {
             families: HashMap::new(),
             positions: None,
             work: 0,
+            windows: Vec::new(),
+            cache_visits: 0,
         }
     }
 
@@ -2221,6 +2283,8 @@ impl OverrideTargetIndex {
         self.families.clear();
         self.positions = None;
         self.work = 0;
+        self.windows.clear();
+        self.cache_visits = 0;
     }
 
     /// Drop only the retained family lookups (Sol PR32): the
@@ -2233,6 +2297,9 @@ impl OverrideTargetIndex {
     /// [`Self::clear`] inside the fetch.
     pub fn clear_families(&mut self) {
         self.families.clear();
+        // Retained windows belong to the previous owner's
+        // page context (Sol PR32).
+        self.windows.clear();
     }
 
     /// Cumulative work spent building this index since
@@ -2241,6 +2308,17 @@ impl OverrideTargetIndex {
     /// across a repeated fetch at the same authored revision.
     pub fn authored_work(&self) -> usize {
         self.work
+    }
+
+    /// Cumulative cache nodes examined by fetches through
+    /// this index since creation/`clear` (Sol PR32): owner
+    /// search plus enumeration walk. Unchanged across a
+    /// repeated fetch of a retained window — that delta-zero
+    /// is what proves a late page no longer recounts past
+    /// ~offset cache entries per render, which
+    /// [`Self::authored_work`] alone could not show.
+    pub fn cache_visits(&self) -> usize {
+        self.cache_visits
     }
 
     /// Build the registry position map for the current
@@ -2603,9 +2681,13 @@ impl Document {
     /// [`Document::override_targets_range_counted`] through a
     /// retained index: work is only the cursor advance (and
     /// any not-yet-built registry positions) this fetch
-    /// actually needed, so repeating the same page at the
-    /// same authored revision costs zero work however deep
-    /// the page is.
+    /// actually needed, and a repeated fetch of a retained
+    /// window (Sol PR32) costs zero authored work AND zero
+    /// cache visits however deep the page is — it neither
+    /// recounts past ~offset cache entries nor re-searches
+    /// for the owner. A first fetch of a window still walks
+    /// the cache up to the window's end, counting every node
+    /// examined in `index.cache_visits`.
     fn override_targets_range_counted_indexed(
         &self,
         index: &mut OverrideTargetIndex,
@@ -2618,14 +2700,68 @@ impl Document {
             index.clear();
             index.revision = self.authored_revision();
         }
+        // Retained-window hit (Sol PR32): same owner/window at
+        // the same authored revision. Serve the exact rows
+        // without touching the cache at all — no owner search,
+        // no recount past the offset, no boundary paths. The
+        // revision key is the invalidation: every API mutation
+        // that could change these rows takes a fresh stamp
+        // (see the index documentation).
+        if let Some(pos) = index
+            .windows
+            .iter()
+            .position(|w| w.owner == instance_id && w.offset == offset && w.limit == limit)
+        {
+            // Most-recently-used last, so the stranded/clamped
+            // pair and Prev/Next neighbours survive eviction.
+            let window = index.windows.remove(pos);
+            let result = (window.targets.clone(), window.seen);
+            index.windows.push(window);
+            *authored_work = 0;
+            return result;
+        }
         let mut out = Vec::new();
-        let Some(node) = self.find(instance_id) else {
+        // One counted owner search with early exit (Sol PR32),
+        // replacing `find` + `is_cache_descendant` — the latter
+        // walked the owner's whole cache on EVERY fetch, which
+        // alone made a late page scale with the instance size.
+        fn find_owner<'a>(
+            nodes: &'a [Node],
+            id: u64,
+            inside_cache: bool,
+            visits: &mut usize,
+        ) -> Option<(&'a Node, bool)> {
+            for node in nodes {
+                *visits += 1;
+                if node.id == id {
+                    return Some((node, inside_cache));
+                }
+                if let Some(found) = find_owner(
+                    &node.children,
+                    id,
+                    inside_cache || node.instance.is_some(),
+                    visits,
+                ) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let mut visits = 0usize;
+        let Some((node, inside_cache)) = find_owner(&self.nodes, instance_id, false, &mut visits)
+        else {
+            index.cache_visits += visits;
+            *authored_work = 0;
             return (out, 0);
         };
         let Some(inst) = &node.instance else {
+            index.cache_visits += visits;
+            *authored_work = 0;
             return (out, 0);
         };
-        if self.is_cache_descendant(instance_id) {
+        if inside_cache {
+            index.cache_visits += visits;
+            *authored_work = 0;
             return (out, 0);
         }
         let (owner_component, owner_variant) = (inst.component, inst.variant);
@@ -2640,6 +2776,7 @@ impl Document {
             offset: usize,
             seen: &mut usize,
             limit: usize,
+            visits: &mut usize,
         ) {
             if out.len() >= limit || prefix.len() as u32 >= MAX_REF_DEPTH {
                 return;
@@ -2648,6 +2785,7 @@ impl Document {
                 if out.len() >= limit {
                     return;
                 }
+                *visits += 1; // examining this cache node
                 match &node.instance {
                     Some(nested) => {
                         // Boundary: the authored nested ref is the
@@ -2681,6 +2819,7 @@ impl Document {
                             offset,
                             seen,
                             limit,
+                            visits,
                         );
                     }
                     None => {
@@ -2729,6 +2868,7 @@ impl Document {
                             offset,
                             seen,
                             limit,
+                            visits,
                         );
                     }
                 }
@@ -2751,9 +2891,29 @@ impl Document {
                 offset,
                 &mut seen,
                 limit,
+                &mut visits,
             );
         }
         index.work += work;
+        index.cache_visits += visits;
+        // Retain this bounded window (Sol PR32) so the next
+        // render of the same page is served with zero cache
+        // visits. Unbounded enumerations are never retained.
+        if limit <= MAX_RETAINED_WINDOW_LIMIT {
+            index
+                .windows
+                .retain(|w| !(w.owner == instance_id && w.offset == offset && w.limit == limit));
+            index.windows.push(RetainedWindow {
+                owner: instance_id,
+                offset,
+                limit,
+                targets: out.clone(),
+                seen,
+            });
+            while index.windows.len() > MAX_RETAINED_WINDOWS {
+                index.windows.remove(0);
+            }
+        }
         *authored_work = work;
         (out, seen)
     }
@@ -3187,8 +3347,28 @@ impl Document {
     /// graph is untouched); authored instances inside masters are
     /// not addressable here and keep the master-edit guards.
     pub fn swap_component(&mut self, instance_id: u64, new_component: u64) -> SwapComponentOutcome {
+        self.swap_component_with_snapshot(instance_id, new_component)
+            .0
+    }
+
+    /// [`Document::swap_component`] returning the ONE
+    /// transaction snapshot (Sol PR32), like
+    /// [`Document::set_override_with_snapshot`]: the pre-swap
+    /// clone that rollback would restore, handed to the caller
+    /// on `Swapped` so it becomes the history entry (and the
+    /// restore point if the caller's measured relayout then
+    /// refuses) instead of the caller cloning the expanded
+    /// document a second time before the caps are checked.
+    /// `Unchanged`/`Refused` return `None` — a cap-refused
+    /// swap has consumed its snapshot as the rollback, so it
+    /// pays for one full copy, never two live at once.
+    pub fn swap_component_with_snapshot(
+        &mut self,
+        instance_id: u64,
+        new_component: u64,
+    ) -> (SwapComponentOutcome, Option<Document>) {
         if self.is_cache_descendant(instance_id) {
-            return SwapComponentOutcome::Refused;
+            return (SwapComponentOutcome::Refused, None);
         }
         // Borrowed scalars only: cloning the InstanceRef would
         // copy every stored override just to count them.
@@ -3197,16 +3377,16 @@ impl Document {
             .and_then(|n| n.instance.as_ref())
             .map(|inst| (inst.component, inst.overrides.len()))
         else {
-            return SwapComponentOutcome::Refused;
+            return (SwapComponentOutcome::Refused, None);
         };
         if component == new_component {
-            return SwapComponentOutcome::Unchanged;
+            return (SwapComponentOutcome::Unchanged, None);
         }
         let Some(def) = find_component(&self.components, new_component) else {
-            return SwapComponentOutcome::Refused;
+            return (SwapComponentOutcome::Refused, None);
         };
         let Some(variant) = find_variant(def, def.default_variant) else {
-            return SwapComponentOutcome::Refused;
+            return (SwapComponentOutcome::Refused, None);
         };
         let root = &variant.root;
         let hug = |mode: SizeMode| {
@@ -3243,10 +3423,16 @@ impl Document {
             node.key = 0;
         }
         if validate_component_document(self).is_ok() && self.resolve() {
-            SwapComponentOutcome::Swapped { dropped }
+            // The owner now expands a different cache (Sol
+            // PR32): retained target windows keyed by the old
+            // stamp must not serve, even after swapping back.
+            // The snapshot keeps the old stamp, so undoing to
+            // it is a revision change too.
+            self.invalidate_authored_revision();
+            (SwapComponentOutcome::Swapped { dropped }, Some(backup))
         } else {
             *self = backup;
-            SwapComponentOutcome::Refused
+            (SwapComponentOutcome::Refused, None)
         }
     }
 }
@@ -4558,10 +4744,13 @@ mod master_tests {
         );
         // Swap to Card: overrides drop, cache is Card's, sizing
         // follows the insert rule for the freeform root (Fixed).
-        assert_eq!(
-            doc.swap_component(1, 200),
-            SwapComponentOutcome::Swapped { dropped: 1 }
-        );
+        // The transaction hands back its ONE snapshot (Sol
+        // PR32): the exact pre-swap document, so the app
+        // records history without cloning a second time.
+        let before_swap = doc.clone();
+        let (outcome, snapshot) = doc.swap_component_with_snapshot(1, 200);
+        assert_eq!(outcome, SwapComponentOutcome::Swapped { dropped: 1 });
+        assert_eq!(snapshot.as_ref(), Some(&before_swap), "pre-swap snapshot");
         let node = doc.find(1).unwrap();
         let inst = node.instance.as_ref().unwrap();
         assert_eq!((inst.component, inst.variant), (200, 201));
@@ -4570,9 +4759,13 @@ mod master_tests {
         assert_eq!((node.w, node.h), (200.0, 120.0));
         assert_eq!(node.sizing.width.mode, SizeMode::Fixed);
         assert_eq!(node.name, "Button instance", "instance name is intent");
-        assert_eq!(doc.swap_component(1, 200), SwapComponentOutcome::Unchanged);
+        let (outcome, snapshot) = doc.swap_component_with_snapshot(1, 200);
+        assert_eq!(outcome, SwapComponentOutcome::Unchanged);
+        assert!(snapshot.is_none(), "unchanged swap retains no snapshot");
         let before = doc.clone();
-        assert_eq!(doc.swap_component(1, 999), SwapComponentOutcome::Refused);
+        let (outcome, snapshot) = doc.swap_component_with_snapshot(1, 999);
+        assert_eq!(outcome, SwapComponentOutcome::Refused);
+        assert!(snapshot.is_none(), "refused swap consumed its snapshot");
         assert_eq!(doc, before, "refused swap mutates nothing");
         // Swap back: no overrides resurrect.
         assert_eq!(
@@ -4858,6 +5051,15 @@ mod master_tests {
         );
         let built = index.authored_work();
         assert_eq!(built, work);
+        // Cache visits (Sol PR32): the first last-page fetch
+        // examined the owner plus every cache entry it
+        // counted past — that is the cost a repeated render
+        // must NOT pay again. `authored_work == 0` alone
+        // could not prove it: memoized lookups still walked
+        // ~60,000 cache entries per render before the
+        // retained window.
+        let visits = index.cache_visits();
+        assert_eq!(visits, 60_001, "owner search + full cache walk once");
         for render in 0..3 {
             let mut work = 0;
             let (again, seen) =
@@ -4870,13 +5072,31 @@ mod master_tests {
                  retained index, no authored re-traversal"
             );
             assert_eq!(index.authored_work(), built, "no rebuild work");
+            assert_eq!(
+                index.cache_visits(),
+                visits,
+                "render {render}: retained window served with \
+                 zero cache visits, not an offset recount"
+            );
         }
         // Earlier pages reuse the same retained cursor too.
+        // A NEW window still walks the cache up to its end
+        // (owner + 51 entries), then is retained itself.
         let mut work = 0;
         let (first, _) =
             doc.override_targets_range_counted_indexed(&mut index, 1, 0, 51, &mut work);
         assert_eq!(first.len(), 51);
         assert_eq!(work, 0, "first page after last page is memoized");
+        assert_eq!(index.cache_visits(), visits + 52);
+        let mut work = 0;
+        let (first_again, _) =
+            doc.override_targets_range_counted_indexed(&mut index, 1, 0, 51, &mut work);
+        assert_eq!(first_again, first);
+        assert_eq!(
+            index.cache_visits(),
+            visits + 52,
+            "repeated first page is visit-free too"
+        );
 
         // A registry mutation takes a fresh authored revision
         // and the retained index rebuilds instead of serving
@@ -4890,6 +5110,185 @@ mod master_tests {
             doc.override_targets_range_counted_indexed(&mut index, 1, 59_950, 51, &mut work);
         assert_eq!((page.len(), seen), (50, 60_000));
         assert!(work > 100_000, "revision change rebuilds the index: {work}");
+        assert_eq!(
+            index.cache_visits(),
+            60_001,
+            "revision change dropped the retained window: \
+             the cache was walked again (counter reset by clear)"
+        );
+    }
+
+    #[test]
+    fn direct_deserialize_gets_fresh_revision_index_not_aliased() {
+        // Sol PR32: `Document::from_json` took a fresh authored
+        // stamp, but DIRECT Serde deserialization left the
+        // skipped field at `0` — two deserialized documents
+        // with the same owner/family/variant ids aliased one
+        // retained index, whose consumed cursor then served
+        // stale (empty) targets for the second document.
+        let build = |child_key: u64| {
+            let mut root = authored(110, NodeKind::Frame, "Box", 100.0, 100.0, 1, None);
+            root.children = vec![authored(
+                111,
+                NodeKind::Rectangle,
+                "leaf",
+                8.0,
+                8.0,
+                child_key,
+                Some(Point { x: 2.0, y: 2.0 }),
+            )];
+            let mut instance = Node::new(
+                1,
+                NodeKind::Frame,
+                "Box instance".into(),
+                0.0,
+                0.0,
+                100.0,
+                100.0,
+            );
+            instance.instance = Some(InstanceRef {
+                component: 100,
+                variant: 101,
+                overrides: Vec::new(),
+            });
+            instance.children = vec![authored(
+                500,
+                NodeKind::Rectangle,
+                "leaf",
+                8.0,
+                8.0,
+                child_key,
+                Some(Point { x: 2.0, y: 2.0 }),
+            )];
+            let mut doc = Document::new();
+            doc.schema_version = 2;
+            doc.components = vec![def(100, "Box", 101, root, 4)];
+            doc.nodes = vec![instance];
+            doc.next_id = 1000;
+            serde_json::to_string(&doc).unwrap()
+        };
+        // Same owner (1), family (100), variant (101); only the
+        // master/cache child key differs: 2 vs 3.
+        let first: Document = serde_json::from_str(&build(2)).unwrap();
+        let second: Document = serde_json::from_str(&build(3)).unwrap();
+        assert_ne!(first.authored_revision(), 0, "fresh stamp, never 0");
+        assert_ne!(
+            first.authored_revision(),
+            second.authored_revision(),
+            "direct deserializations never share a stamp"
+        );
+
+        // Reuse ONE retained index across both documents: the
+        // second fetch must rebuild and find key 3, not serve
+        // the first document's consumed cursor/window.
+        let mut index = OverrideTargetIndex::new();
+        let mut work = 0;
+        let (page, seen) =
+            first.override_targets_range_counted_indexed(&mut index, 1, 0, 51, &mut work);
+        assert_eq!(seen, 1);
+        assert_eq!(page[0].path, vec![seg(100, 2)]);
+        let mut work = 0;
+        let (page, seen) =
+            second.override_targets_range_counted_indexed(&mut index, 1, 0, 51, &mut work);
+        assert_eq!(seen, 1, "second document's target is found");
+        assert_eq!(
+            page[0].path,
+            vec![seg(100, 3)],
+            "not the stale key-2 window"
+        );
+        assert!(work > 0, "revision change rebuilt the index");
+    }
+
+    #[test]
+    fn retained_window_invalidated_by_swap_detach_and_remove() {
+        // Sol PR32: a retained window is keyed by authored
+        // revision, so every API mutation that changes what
+        // an owner expands to — swap, detach, remove — takes
+        // a fresh stamp. Without that, swapping away and back
+        // would serve the pre-swap cache ids.
+        let mut doc = override_doc();
+        let mut index = OverrideTargetIndex::new();
+        let fetch = |doc: &Document, index: &mut OverrideTargetIndex| {
+            let mut work = 0;
+            doc.override_targets_range_counted_indexed(index, 1, 0, 51, &mut work)
+                .0
+        };
+        let button = fetch(&doc, &mut index);
+        assert_eq!(button.len(), 4);
+        let visits = index.cache_visits();
+        assert_eq!(fetch(&doc, &mut index), button);
+        assert_eq!(index.cache_visits(), visits, "repeat is visit-free");
+
+        // Swap to Card: same owner/offset/limit, new rows.
+        assert_eq!(
+            doc.swap_component(1, 200),
+            SwapComponentOutcome::Swapped { dropped: 0 }
+        );
+        let card = fetch(&doc, &mut index);
+        assert_eq!(card.len(), 1, "Card window, not retained Button rows");
+        assert_eq!(card[0].name, "Title");
+
+        // Swap back: Button rows again, but with the NEW cache
+        // ids from re-expansion, never the retained pre-swap ids.
+        assert_eq!(
+            doc.swap_component(1, 100),
+            SwapComponentOutcome::Swapped { dropped: 0 }
+        );
+        let button_again = fetch(&doc, &mut index);
+        assert_eq!(button_again.len(), 4);
+        assert_ne!(
+            button_again.iter().map(|t| t.cache_id).collect::<Vec<_>>(),
+            button.iter().map(|t| t.cache_id).collect::<Vec<_>>(),
+            "re-expanded cache ids, not the stale retained window"
+        );
+
+        // Stale/unmaterialized cache (Sol PR32): an empty
+        // window retained before resolve must not serve after
+        // resolve materializes the cache with fresh ids.
+        let mut stale = override_doc();
+        stale.nodes[0].children.clear();
+        stale.invalidate_authored_revision();
+        let mut stale_index = OverrideTargetIndex::new();
+        assert!(fetch(&stale, &mut stale_index).is_empty());
+        assert!(stale.resolve(), "stale cache materializes");
+        assert_eq!(
+            fetch(&stale, &mut stale_index).len(),
+            4,
+            "resolve identity change invalidated the empty window"
+        );
+        // Idempotent resolve keeps the stamp: repeats hit.
+        let visits = stale_index.cache_visits();
+        assert!(stale.resolve());
+        assert_eq!(fetch(&stale, &mut stale_index).len(), 4);
+        assert_eq!(
+            stale_index.cache_visits(),
+            visits,
+            "idempotent resolve: visit-free"
+        );
+
+        // Detach: the owner is no longer an instance.
+        assert!(doc.detach_instance(1));
+        assert!(
+            fetch(&doc, &mut index).is_empty(),
+            "detached owner has no targets"
+        );
+
+        // Remove: a retained window for another owner must not
+        // resurrect it after removal.
+        let card_owner = fetch(&doc, &mut index);
+        assert!(card_owner.is_empty(), "owner 1 stays detached");
+        let mut work = 0;
+        let (outer, _) =
+            doc.override_targets_range_counted_indexed(&mut index, 3, 0, 51, &mut work);
+        assert!(!outer.is_empty());
+        assert!(doc.remove(3).is_some());
+        let mut work = 0;
+        let (gone, seen) =
+            doc.override_targets_range_counted_indexed(&mut index, 3, 0, 51, &mut work);
+        assert!(
+            gone.is_empty() && seen == 0,
+            "removed owner serves no window"
+        );
     }
 
     #[test]
@@ -5476,9 +5875,10 @@ mod master_tests {
         // would expand to 110,051. Serialized (~180 MB),
         // expanded-byte (~42 MiB), and authored-node (~61k)
         // totals stay below their caps, so expanded nodes bind.
-        // Filler caches are unmaterialized (stale-cache state,
-        // §10.2; accounting is authoritative-summary based); the
-        // target cache is resolved so its ids are real.
+        // Filler caches are MATERIALIZED before the swap (Sol
+        // PR32): the refused transaction's one snapshot clone
+        // is a full ~50,000-node expanded document, exactly
+        // the peak the app must not double by cloning first.
         let mut small_root = authored(110, NodeKind::Frame, "Small", 160.0, 48.0, 1, None);
         let mut small_label = authored(
             112,
@@ -5561,14 +5961,25 @@ mod master_tests {
             validate_component_document(&doc).is_ok(),
             "valid document below the expanded-node cap"
         );
+        assert!(doc.resolve(), "filler caches materialize below the cap");
+        assert_eq!(
+            doc.find(100_000).unwrap().children.len(),
+            1_000,
+            "filler cache is fully expanded, not stale/empty"
+        );
 
         let before = doc.clone();
         let next_id = doc.next_id;
+        // Snapshot-returning form (Sol PR32): a cap-refused
+        // swap returns no snapshot — its one clone was the
+        // rollback — so the app never holds a second copy.
+        let (outcome, snapshot) = doc.swap_component_with_snapshot(1, 300);
         assert_eq!(
-            doc.swap_component(1, 300),
+            outcome,
             SwapComponentOutcome::Refused,
             "swap expansion crosses the document-wide expanded-node cap"
         );
+        assert!(snapshot.is_none(), "cap-refused swap retains no snapshot");
         assert!(doc == before, "refusal restores the exact document");
         assert_eq!(
             doc.find(1)

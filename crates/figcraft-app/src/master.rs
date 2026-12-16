@@ -778,9 +778,13 @@ impl CraftApp {
             cx.notify();
             return;
         };
-        let snapshot = self.doc.clone();
-        match self.doc.swap_component(owner, component) {
-            SwapComponentOutcome::Swapped { dropped } => {
+        // One transaction snapshot (Sol PR32): the doc op's
+        // rollback clone becomes the history entry on commit
+        // (and the restore point if the measured relayout
+        // refuses), so a cap-refused swap never holds two
+        // full copies of the expanded document at once.
+        match self.doc.swap_component_with_snapshot(owner, component) {
+            (SwapComponentOutcome::Swapped { dropped }, Some(snapshot)) => {
                 if self.relayout(cx) {
                     self.history.push_snapshot(snapshot);
                     self.selection = vec![owner];
@@ -804,10 +808,14 @@ impl CraftApp {
                     self.status = "Swap refused: resolve failed".to_string();
                 }
             }
-            SwapComponentOutcome::Unchanged => {
+            (SwapComponentOutcome::Unchanged, _) => {
                 self.status = "Already an instance of that component".to_string();
             }
-            SwapComponentOutcome::Refused => {
+            // `Swapped` without its snapshot cannot happen (the
+            // doc transaction always returns it); treat it as a
+            // refusal rather than record no history for a
+            // committed swap.
+            (SwapComponentOutcome::Swapped { .. }, None) | (SwapComponentOutcome::Refused, _) => {
                 self.status = "Swap refused: component caps or unknown component".to_string();
             }
         }

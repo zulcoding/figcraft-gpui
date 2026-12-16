@@ -374,7 +374,9 @@ pub(crate) struct CraftApp {
     /// Retained authored index for override-target pages
     /// (Sol PR32): reused across Properties renders of the
     /// same authored revision, so a repeated deep/last page
-    /// does not rebuild a near-full master index per render.
+    /// is served from its retained window with zero cache
+    /// visits instead of rebuilding a near-full master index
+    /// or recounting past ~offset cache entries per render.
     /// Family lookups are dropped when the pagination context
     /// changes (selection / component / variant / master-edit)
     /// in `sync_override_pagination`; the registry position
