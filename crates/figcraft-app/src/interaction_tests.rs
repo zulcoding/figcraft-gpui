@@ -3283,6 +3283,193 @@ fn override_sections_paginate_bounded_and_reset_on_selection_change(cx: &mut Tes
 }
 
 #[gpui::test]
+fn override_targets_page_clamps_after_shrink_via_undo_same_selection(cx: &mut TestAppContext) {
+    // Sol PR32: page deep into an instance's targets, then
+    // undo the master edits that added the descendants while
+    // the SAME instance stays selected. Owner/component/
+    // variant are unchanged, so pagination does not reset —
+    // the rendered window must clamp to the last valid page
+    // (effective page), not strand on an empty page that
+    // Prev leaves one empty page at a time.
+    use crate::panels::properties::OVERRIDE_PAGE_SIZE;
+    let (doc, frame, _label) = component_doc();
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, _window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let comp = app.doc.components[0].id;
+        let variant = app.doc.components[0].default_variant;
+        let root = app.doc.components[0].variants[0].root.id;
+        assert_eq!(app.doc.override_targets(frame).len(), 1);
+
+        // Two master edits, one undo entry each: 1 -> 60 -> 120
+        // targets.
+        for count in [59usize, 60] {
+            app.history.commit(&app.doc);
+            for _ in 0..count {
+                let (outcome, created) = app.doc.master_add_child(
+                    comp,
+                    variant,
+                    root,
+                    NodeKind::Rectangle,
+                    8.0,
+                    8.0,
+                    4.0,
+                    4.0,
+                );
+                assert!(outcome.is_changed(), "master add refused");
+                assert!(created.is_some());
+            }
+        }
+        assert_eq!(app.doc.override_targets(frame).len(), 120);
+
+        // Select the instance, render (adopts its page key),
+        // and page to the last window.
+        app.selection = vec![frame];
+        let _ = app.render_properties(cx);
+        app.step_override_page(frame, true, true, 0, cx);
+        app.step_override_page(frame, true, true, 1, cx);
+        let (page, has_more, page_idx) = app.override_targets_page(frame);
+        assert_eq!(page.len(), 20);
+        assert!(!has_more);
+        assert_eq!(page_idx, 2);
+
+        // Undo the second master edit: 60 targets remain, the
+        // same instance is still selected, and the raw page
+        // index (2) is past the end. The window clamps to
+        // effective page 1 with the final 10 targets.
+        app.undo(cx);
+        assert_eq!(app.selection, vec![frame], "same instance selected");
+        assert!(!app.in_master());
+        let _ = app.render_properties(cx);
+        let remaining: Vec<u64> = app
+            .doc
+            .override_targets(frame)
+            .iter()
+            .map(|t| t.cache_id)
+            .collect();
+        assert_eq!(remaining.len(), 60);
+        let (page, has_more, page_idx) = app.override_targets_page(frame);
+        assert_eq!(page_idx, 1, "clamped to the last valid page");
+        assert_eq!(page.len(), 10);
+        assert_eq!(
+            page.iter().map(|t| t.cache_id).collect::<Vec<_>>(),
+            remaining[OVERRIDE_PAGE_SIZE..]
+        );
+        assert!(!has_more);
+
+        // Undo the first master edit too: one target remains
+        // under the same selection and deep raw index. The
+        // window clamps all the way to page 0 — no empty
+        // pages to step back through.
+        app.undo(cx);
+        assert_eq!(app.selection, vec![frame], "same instance selected");
+        let _ = app.render_properties(cx);
+        let (page, has_more, page_idx) = app.override_targets_page(frame);
+        assert_eq!(page_idx, 0, "clamped to the only valid page");
+        assert_eq!(page.len(), 1);
+        assert!(!has_more);
+
+        // Redo restores 60 targets; still clamped to page 1,
+        // and the FIRST Prev steps from that effective page
+        // to page 0 (not from the raw index 2 to another
+        // clamped/empty page).
+        app.redo(cx);
+        assert_eq!(app.selection, vec![frame], "same instance selected");
+        let _ = app.render_properties(cx);
+        let (page, has_more, page_idx) = app.override_targets_page(frame);
+        assert_eq!((page.len(), has_more, page_idx), (10, false, 1));
+        app.step_override_page(frame, true, false, page_idx, cx);
+        let (page, has_more, page_idx) = app.override_targets_page(frame);
+        assert_eq!(page_idx, 0, "Prev steps from the effective page");
+        assert_eq!(page.len(), OVERRIDE_PAGE_SIZE);
+        assert!(has_more);
+    });
+}
+
+#[gpui::test]
+fn layers_override_dots_skip_no_override_owner_work(cx: &mut TestAppContext) {
+    // Sol PR32: Layers dots must not enter a no-override
+    // owner's cache at all — a flat 60,000-child instance
+    // with zero overrides examines only the owner node, not
+    // 60,000 temporary path vectors for an empty dot set.
+    // With an override, the same cache is walked with
+    // borrowed stored paths and one reused path buffer
+    // (push/pop), and the dotted node is still found.
+    let json = include_str!("../../../examples/components.craft.json");
+    let doc = Document::from_json(json).expect("components fixture loads");
+    let (fixture_app, fixture_cx) =
+        cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    fixture_app.update_in(fixture_cx, |app, _window, _cx| {
+        // Nested boundary paths still dot exactly the
+        // overridden cache nodes (fixture ids: Label 3,
+        // Title 5, nested Label 8; not Icon 2/7 or the
+        // nested instance node 6 itself).
+        let dotted = app.overridden_cache_ids();
+        assert_eq!(dotted, HashSet::from([3, 5, 8]));
+    });
+
+    let (doc, frame, _label) = component_doc();
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, _window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let comp = app.doc.components[0].id;
+        // Expanded-cache stand-in: 60,000 flat cache children,
+        // keys 2..=60,001, ids 100,000..=159,999.
+        app.doc.find_mut(frame).unwrap().children = (0..60_000u64)
+            .map(|i| {
+                let mut node = Node::new(
+                    100_000 + i,
+                    NodeKind::Rectangle,
+                    "c".into(),
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                );
+                node.key = i + 2;
+                node
+            })
+            .collect();
+
+        // Zero overrides: the owner is examined, its cache
+        // subtree is skipped whole.
+        let mut work = 0;
+        let dotted = app.overridden_cache_ids_counted(&mut work);
+        assert!(dotted.is_empty());
+        assert_eq!(
+            work, 1,
+            "no-override owner skipped: cache children never examined"
+        );
+
+        // One override on the last cache child: the cache is
+        // walked (owner + 60,000 children) and only that
+        // child is dotted.
+        app.doc
+            .find_mut(frame)
+            .unwrap()
+            .instance
+            .as_mut()
+            .unwrap()
+            .overrides
+            .push(Override {
+                path: vec![OverrideSegment {
+                    key: 60_001,
+                    component: comp,
+                }],
+                value: OverrideValue::Fill(Color::rgb(1, 2, 3)),
+            });
+        let mut work = 0;
+        let dotted = app.overridden_cache_ids_counted(&mut work);
+        assert_eq!(dotted, HashSet::from([159_999]));
+        assert_eq!(work, 60_001, "owner + every cache child examined once");
+    });
+}
+
+#[gpui::test]
 fn numeric_reformat_unchanged_does_not_pin_layout_override(cx: &mut TestAppContext) {
     // Sol PR32: on an unoverridden cache frame with gap 8,
     // entering `8.0` (or padding `4.00`) is a reformat, not an

@@ -2161,6 +2161,29 @@ impl Document {
         limit: usize,
     ) -> Vec<OverrideTarget> {
         self.override_targets_range_counted(instance_id, offset, limit, &mut 0)
+            .0
+    }
+
+    /// [`Document::override_targets_range`] plus the exact
+    /// target total, but ONLY when enumeration exhausted the
+    /// targets before filling `limit` (Sol PR32): a full
+    /// window stops early and reports `None` rather than
+    /// counting the whole instance on every render, while a
+    /// short/empty window necessarily counted every target
+    /// past `offset`, so its total is already known for free.
+    /// The Properties pager uses that total to clamp a page
+    /// stranded past the end by a shrink (e.g. undoing a
+    /// master edit) straight to the last valid page, instead
+    /// of stepping back one empty page per Prev click.
+    pub fn override_targets_range_with_total(
+        &self,
+        instance_id: u64,
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<OverrideTarget>, Option<usize>) {
+        let (out, seen) = self.override_targets_range_counted(instance_id, offset, limit, &mut 0);
+        let total = (out.len() < limit).then_some(seen);
+        (out, total)
     }
 
     /// [`Document::override_targets_range`] plus the authored
@@ -2169,23 +2192,25 @@ impl Document {
     /// bound the work a page render does against a near-cap
     /// master (Sol PR32) instead of only checking returned
     /// rows. Counting scheduling is what catches a cursor
-    /// that queues every sibling up front.
+    /// that queues every sibling up front. The second return
+    /// is the targets counted past or returned (`seen`): the
+    /// exact total iff the window came back short of `limit`.
     fn override_targets_range_counted(
         &self,
         instance_id: u64,
         offset: usize,
         limit: usize,
         authored_work: &mut usize,
-    ) -> Vec<OverrideTarget> {
+    ) -> (Vec<OverrideTarget>, usize) {
         let mut out = Vec::new();
         let Some(node) = self.find(instance_id) else {
-            return out;
+            return (out, 0);
         };
         let Some(inst) = &node.instance else {
-            return out;
+            return (out, 0);
         };
         if self.is_cache_descendant(instance_id) {
-            return out;
+            return (out, 0);
         }
         let (owner_component, owner_variant) = (inst.component, inst.variant);
         // Bounded master-key lookup (Sol PR32): each variant
@@ -2433,7 +2458,7 @@ impl Document {
             .filter_map(|lookup| lookup.as_ref())
             .map(|lookup| lookup.work)
             .sum();
-        out
+        (out, seen)
     }
 
     /// Authored name of ONE override target, borrowed (Sol
@@ -4100,6 +4125,34 @@ mod master_tests {
         assert!(doc.override_targets_range(1, 4, 50).is_empty());
         assert!(doc.override_targets_range(1, 2, 0).is_empty());
         assert_eq!(doc.override_targets_range(3, 1, 2), outer[1..3]);
+        // Total-on-exhaustion (Sol PR32): a short or empty
+        // window reports the exact total it already counted
+        // (the pager clamps a shrink-stranded page from it);
+        // a full window reports none, never counting the
+        // whole instance to fill one page.
+        assert_eq!(
+            doc.override_targets_range_with_total(1, 3, 99),
+            (targets[3..].to_vec(), Some(4))
+        );
+        assert_eq!(
+            doc.override_targets_range_with_total(1, 4, 50),
+            (Vec::new(), Some(4)),
+            "past-the-end window knows the total it counted past"
+        );
+        assert_eq!(
+            doc.override_targets_range_with_total(1, 0, 2),
+            (targets[..2].to_vec(), None),
+            "full window stops early, total unknown"
+        );
+        assert_eq!(
+            doc.override_targets_range_with_total(999, 0, 50),
+            (Vec::new(), Some(0))
+        );
+        assert_eq!(
+            doc.override_targets_range_with_total(1, 2, 0),
+            (Vec::new(), None),
+            "zero limit enumerates nothing, total unknown"
+        );
         // Batched names (Sol PR32): one shared traversal per
         // family/depth, results in input order, semantics
         // identical to the single-path lookup — nested lineage
@@ -4239,7 +4292,8 @@ mod master_tests {
 
         for render in 0..2 {
             let mut work = 0;
-            let page = doc.override_targets_range_counted(1, 0, 51, &mut work);
+            let (page, seen) = doc.override_targets_range_counted(1, 0, 51, &mut work);
+            assert_eq!(seen, 51, "full window counts only offset + limit");
             assert_eq!(page.len(), 51, "page + has-more probe");
             assert_eq!(page[0].path, vec![seg(300, 2)]);
             assert_eq!(page[50].path, vec![seg(300, 52)]);
@@ -4257,7 +4311,8 @@ mod master_tests {
         // targets counted past), still never the whole master
         // for an early page.
         let mut work = 0;
-        let page = doc.override_targets_range_counted(1, 50, 51, &mut work);
+        let (page, seen) = doc.override_targets_range_counted(1, 50, 51, &mut work);
+        assert_eq!(seen, 101, "full window counts only offset + limit");
         assert_eq!(page.len(), 51);
         assert_eq!(page[0].path, vec![seg(300, 52)]);
         assert!(

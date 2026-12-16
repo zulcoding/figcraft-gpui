@@ -509,15 +509,45 @@ impl CraftApp {
     /// current page — bounded independent of the document cap
     /// and of how far the user has paged — plus whether a
     /// next page exists (one extra target is probed, never
-    /// rendered) and the page index. Targets before the
-    /// window are counted past by the doc range enumeration,
-    /// never cloned or retained.
+    /// rendered) and the EFFECTIVE page index. Targets before
+    /// the window are counted past by the doc range
+    /// enumeration, never cloned or retained.
+    ///
+    /// The effective page clamps to the last valid page when
+    /// the target list shrank under a deep raw index — e.g.
+    /// paging deep into an instance, then undoing the master
+    /// edit that added its descendants while the same
+    /// instance stays selected (owner/component/variant key
+    /// unchanged, so pagination does not reset). Without the
+    /// clamp the panel stranded on an empty page and each
+    /// Prev click stepped back only one more empty page.
+    /// Clamping costs no extra counting on a valid page: the
+    /// doc enumeration reports the exact total only when the
+    /// window came back short/empty (it already counted
+    /// every target then), and only that stranded case
+    /// refetches the last valid window. Prev/Next step from
+    /// the effective page the pager was rendered with.
     pub(crate) fn override_targets_page(&self, owner: u64) -> (Vec<OverrideTarget>, bool, usize) {
         let page = self.override_page_idx(owner, true);
         let offset = page.saturating_mul(OVERRIDE_PAGE_SIZE);
-        let mut fetched = self
-            .doc
-            .override_targets_range(owner, offset, OVERRIDE_PAGE_SIZE + 1);
+        let (mut fetched, total) =
+            self.doc
+                .override_targets_range_with_total(owner, offset, OVERRIDE_PAGE_SIZE + 1);
+        if fetched.is_empty() && page > 0 {
+            if let Some(total) = total {
+                let effective = total.saturating_sub(1) / OVERRIDE_PAGE_SIZE;
+                if effective < page {
+                    let (mut clamped, _) = self.doc.override_targets_range_with_total(
+                        owner,
+                        effective * OVERRIDE_PAGE_SIZE,
+                        OVERRIDE_PAGE_SIZE + 1,
+                    );
+                    let has_more = clamped.len() > OVERRIDE_PAGE_SIZE;
+                    clamped.truncate(OVERRIDE_PAGE_SIZE);
+                    return (clamped, has_more, effective);
+                }
+            }
+        }
         let has_more = fetched.len() > OVERRIDE_PAGE_SIZE;
         fetched.truncate(OVERRIDE_PAGE_SIZE);
         (fetched, has_more, page)
@@ -539,12 +569,13 @@ impl CraftApp {
 
     /// Prev/Next: move one section's rendered window by one
     /// page for this owner, stepping from `effective_page` —
-    /// the page actually displayed, which the stored-override
-    /// window clamps when the list shrank under a deep raw
-    /// index (Sol PR32: decrementing the raw index made the
-    /// first Prev after a shrink redisplay the same clamped
-    /// page). The window replaces the previous page; nothing
-    /// accumulates. A stale page key (selection moved since
+    /// the page actually displayed, which both windows clamp
+    /// when their list shrank under a deep raw index (Sol
+    /// PR32: decrementing the raw index made the first Prev
+    /// after a shrink redisplay the same clamped page, or
+    /// step through empty target pages). The window replaces
+    /// the previous page; nothing accumulates. A stale page
+    /// key (selection moved since
     /// the indices were stored, without a render sync in
     /// between) resets both sections first and steps from 0.
     pub(crate) fn step_override_page(
@@ -582,8 +613,8 @@ impl CraftApp {
     /// Prev/Next pager row for one override section: Prev is
     /// disabled on the first page, Next on the last; the
     /// label states the rendered window. Rendered whenever
-    /// either direction can move, so a deep page whose rows
-    /// vanished (master shrank) still offers a way back.
+    /// either direction can move from the effective
+    /// (clamped) page it was built with.
     pub(crate) fn override_pager(
         &self,
         id_prefix: &str,
