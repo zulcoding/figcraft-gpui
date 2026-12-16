@@ -93,8 +93,54 @@ impl CraftApp {
 
         match self.tool {
             Tool::Select => {
-                // Resize handle first (single selection only).
-                let handle_hit = if self.selection.len() == 1 {
+                // Instance double-click takes precedence over
+                // resize capture (Sol PR32): the first click
+                // selects the instance, so a cache child entirely
+                // inside the selected instance's handle zone (e.g.
+                // 2px inside the top-left corner at 100% zoom)
+                // would otherwise have its second click swallowed
+                // by the handle and could never enter instance
+                // context. The same applies to the instance's own
+                // frame/padding in that zone (raw hit is the
+                // selected instance itself, no cache owner): its
+                // second click must reach master-edit below.
+                // Single clicks in the handle zone still resize.
+                // The exception is ONLY for the selected instance
+                // itself or cache it owns: a neighboring
+                // instance's cache overlapping a plain node's
+                // handle tolerance must not steal its resize, and
+                // a plain node's own double-click still resizes.
+                let raw_hit = self.doc.hit_test(wx, wy);
+                // Shift takes precedence over every double-click
+                // entry (Sol PR32): a Shift-double-click is two
+                // authored toggles, never cache entry / inline
+                // editing / master-edit / plain-text editing
+                // discarding the multi-selection on click two.
+                let cache_double_click = !ev.modifiers.shift
+                    && ev.click_count >= 2
+                    && self.selection.len() == 1
+                    && raw_hit.is_some_and(|hit| {
+                        self.doc.outermost_instance_ancestor(hit) == Some(self.selection[0])
+                            || (hit == self.selection[0] && self.doc.is_instance(hit))
+                    });
+                // Shift-click on a node also takes precedence
+                // over resize capture (Sol PR32): with the
+                // instance already selected, both presses of a
+                // Shift-double-click on its cache child inside
+                // the handle zone must toggle the owner off and
+                // back on, not capture the handle twice. A
+                // Shift-click that hits no node (handle
+                // tolerance outside every node) still resizes,
+                // as does any plain single click.
+                let shift_toggle = ev.modifiers.shift && raw_hit.is_some();
+                // Resize handle next (single selection only).
+                // Cache nodes have no resize handles (§9: geometry is
+                // master intent).
+                let handle_hit = if !cache_double_click
+                    && !shift_toggle
+                    && self.selection.len() == 1
+                    && !self.doc.is_cache_descendant(self.selection[0])
+                {
                     self.doc.find(self.selection[0]).and_then(|node| {
                         let tol = 6.0 / self.zoom;
                         hit_handle(node, wx, wy, tol)
@@ -118,24 +164,80 @@ impl CraftApp {
                     return;
                 }
 
-                if let Some(raw_hit) = self.doc.hit_test(wx, wy) {
-                    // RFC 0002 §9: clicking cache selects the instance;
-                    // override editing inside instances lands in PR32.
-                    let hit = self
-                        .doc
-                        .outermost_instance_ancestor(raw_hit)
-                        .unwrap_or(raw_hit);
-                    if ev.click_count >= 2 && self.doc.is_instance(hit) {
-                        // §13: double-click an instance (or its cache)
-                        // enters master-edit for its variant.
-                        if let Some(inst) = self.doc.find(hit).and_then(|n| n.instance.clone()) {
-                            self.selection = vec![hit];
-                            self.enter_master(inst.component, inst.variant, cx);
-                            return;
+                if let Some(raw_hit) = raw_hit {
+                    // RFC 0002 §9: first click on cache selects the
+                    // instance; double-click enters instance context
+                    // and selects the cache node for override editing
+                    // (double-click cache text edits it via override).
+                    // Double-click on the instance frame itself (its
+                    // border/padding, §13) enters master-edit.
+                    let owner = self.doc.outermost_instance_ancestor(raw_hit);
+                    if ev.click_count >= 2 && !ev.modifiers.shift {
+                        if owner.is_some() {
+                            // Borrowed kind/instance only (Sol
+                            // PR32): cloning the hit node would
+                            // deep-copy its whole cache subtree
+                            // just to pick editor vs selection.
+                            let hit = self
+                                .doc
+                                .find(raw_hit)
+                                .map(|node| (node.kind, node.instance.is_some()));
+                            if let Some((kind, is_instance)) = hit {
+                                if kind == NodeKind::Text && !is_instance {
+                                    // No document snapshot clone
+                                    // (Sol PR32): the override
+                                    // session captures only the
+                                    // override identity and text.
+                                    self.begin_cache_text_edit(raw_hit, cx);
+                                    let (ox, oy, _, _) = self.canvas_rect.get();
+                                    self.text_click_at(window, sx - ox, sy - oy, false, cx);
+                                    self.drag = Drag::TextSelect;
+                                } else {
+                                    self.selection = vec![raw_hit];
+                                    self.drag = Drag::None;
+                                    self.status = if is_instance {
+                                        "Nested instance — double-click its children to override, or Edit master from Properties"
+                                            .to_string()
+                                    } else {
+                                        "Inside instance — edit Properties fields to set overrides"
+                                            .to_string()
+                                    };
+                                }
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        if self.doc.is_instance(raw_hit) {
+                            // Borrowed scalars only: cloning the
+                            // InstanceRef would copy every stored
+                            // override just to enter master-edit.
+                            if let Some((component, variant)) = self
+                                .doc
+                                .find(raw_hit)
+                                .and_then(|n| n.instance.as_ref())
+                                .map(|inst| (inst.component, inst.variant))
+                            {
+                                self.selection = vec![raw_hit];
+                                self.enter_master(component, variant, cx);
+                                return;
+                            }
                         }
                     }
+                    // Already inside this instance's context: a plain
+                    // click selects the cache node directly (and the
+                    // drag guard below rejects moving it, §9).
+                    let in_context = owner.is_some()
+                        && self.selection.len() == 1
+                        && self.doc.outermost_instance_ancestor(self.selection[0]) == owner;
+                    let hit = if in_context {
+                        raw_hit
+                    } else {
+                        owner.unwrap_or(raw_hit)
+                    };
                     if ev.click_count >= 2
+                        && !ev.modifiers.shift
                         && hit == raw_hit
+                        && owner.is_none()
                         && self.doc.find(hit).map(|n| n.kind) == Some(NodeKind::Text)
                     {
                         let snapshot = self.doc.clone();
@@ -147,10 +249,17 @@ impl CraftApp {
                         return;
                     }
                     if ev.modifiers.shift {
-                        if self.selection.contains(&hit) {
-                            self.selection.retain(|&i| i != hit);
+                        // Multi-selection is authored-only (Sol
+                        // PR32 P2, same invariant as Layers):
+                        // normalize the existing selection and
+                        // toggle the authored identity, never a
+                        // cache descendant.
+                        self.normalize_selection_to_authored();
+                        let toggle = owner.unwrap_or(raw_hit);
+                        if self.selection.contains(&toggle) {
+                            self.selection.retain(|&i| i != toggle);
                         } else {
-                            self.selection.push(hit);
+                            self.selection.push(toggle);
                         }
                     } else if !self.selection.contains(&hit) {
                         self.selection = vec![hit];
@@ -161,7 +270,14 @@ impl CraftApp {
                         .copied()
                         .filter(|&id| self.doc.is_managed(id))
                         .collect();
-                    if managed.len() == 1 && roots.len() == 1 {
+                    if roots.iter().any(|&id| self.doc.is_cache_descendant(id)) {
+                        // §9: cache nodes cannot move/reorder; the
+                        // selection stays for override editing.
+                        self.status =
+                            "Inside a component instance: position is master intent (override via Properties, or detach)"
+                                .to_string();
+                        self.drag = Drag::None;
+                    } else if managed.len() == 1 && roots.len() == 1 {
                         let id = managed[0];
                         let parent = self.doc.parent_id(id).unwrap();
                         let n = self.doc.find(id).unwrap();
@@ -273,8 +389,13 @@ impl CraftApp {
         };
         match self.tool {
             Tool::Select => {
-                // Resize handle first (single selection only).
-                if self.master_selection.len() == 1 {
+                let hit = self.master_hit(&preview.root, wx, wy);
+                // Resize handle first (single selection only),
+                // except Shift-click on a node toggles it
+                // (Sol PR32, same precedence as the canvas):
+                // both presses of a Shift-double-click inside
+                // the handle zone toggle, never capture resize.
+                if self.master_selection.len() == 1 && !(ev.modifiers.shift && hit.is_some()) {
                     let sel = self.master_selection[0];
                     fn find(node: &Node, id: u64) -> Option<Rect> {
                         if node.id == id {
@@ -309,16 +430,29 @@ impl CraftApp {
                         }
                     }
                 }
-                let hit = self.master_hit(&preview.root, wx, wy);
                 if let Some(hit) = hit {
-                    if ev.click_count >= 2 {
-                        let authored = self.doc.master_node(component, variant, hit);
-                        if let Some(inst) = authored.as_ref().and_then(|n| n.instance.clone()) {
+                    // Shift-double-click is two toggles (Sol
+                    // PR32), never nested-master entry or text
+                    // field activation discarding the selection.
+                    if ev.click_count >= 2 && !ev.modifiers.shift {
+                        // Borrowed kind/instance scalars only:
+                        // master_node() would deep-clone the
+                        // authored subtree (and instance.clone()
+                        // every stored override) to decide this.
+                        let authored = self.doc.master_node_ref(component, variant, hit).map(|n| {
+                            (
+                                n.kind,
+                                n.instance
+                                    .as_ref()
+                                    .map(|inst| (inst.component, inst.variant)),
+                            )
+                        });
+                        if let Some((_, Some((component, variant)))) = authored {
                             self.master_selection = vec![hit];
-                            self.enter_master(inst.component, inst.variant, cx);
+                            self.enter_master(component, variant, cx);
                             return;
                         }
-                        if authored.map(|n| n.kind) == Some(NodeKind::Text) {
+                        if authored.map(|(kind, _)| kind) == Some(NodeKind::Text) {
                             self.master_selection = vec![hit];
                             self.activate_field(FieldId::Text, window, cx);
                             return;
@@ -465,7 +599,11 @@ impl CraftApp {
                     orig_bbox.3,
                 );
                 let (mut corr_x, mut corr_y) = (0.0, 0.0);
-                if snap_on {
+                // Zero displacement is a click, not a drag: snapping
+                // the untouched bbox to a nearby target would move
+                // the node on mouse-up (the final synthesized move
+                // runs at the release point) with no pointer motion.
+                if snap_on && (wx != start_world.0 || wy != start_world.1) {
                     let (dx, dy, guides) = snap_move(proposed, &snap_targets, snap_threshold);
                     corr_x = dx;
                     corr_y = dy;
@@ -527,7 +665,11 @@ impl CraftApp {
                     }
                     h = 1.0;
                 }
-                if snap_on {
+                // Zero displacement is a handle click, not a resize:
+                // snapping the untouched edge to a neighbor within
+                // the threshold would resize on mouse-up with no
+                // pointer motion (Sol PR32 neighbor-cache test).
+                if snap_on && (dx != 0.0 || dy != 0.0) {
                     // Snap only the moving edge(s) to target lines.
                     let (ml2, mt2, mr2, mb2) = (ml, mt, mr, mb);
                     let probe = (
@@ -1081,14 +1223,11 @@ impl CraftApp {
                     return;
                 }
                 if w >= 4.0 && h >= 4.0 {
-                    let hits: Vec<u64> = self
-                        .doc
-                        .flatten()
-                        .iter()
-                        .filter(|n| n.x < x + w && n.right() > x && n.y < y + h && n.bottom() > y)
-                        .map(|n| n.id)
-                        .collect();
-                    self.selection = hits;
+                    // §9 mixed-selection normalization: one
+                    // traversal carrying the instance owner, cache
+                    // hits represented by it, HashSet-deduped in
+                    // hit order (Sol PR32 P2).
+                    self.selection = self.doc.marquee_selection((x, y, w, h));
                     self.status = format!("Selected {} nodes", self.selection.len());
                 }
             }

@@ -59,6 +59,9 @@ pub(crate) enum FieldId {
     /// Component rename field in the picker/banner; `target` is a
     /// component id, not a node id.
     ComponentName,
+    /// Font size: plain text intent, or a FontSize override when a
+    /// cache text node is selected (RFC 0002 §7.1, PR32).
+    FontSize,
 }
 
 impl FieldId {
@@ -77,6 +80,7 @@ impl FieldId {
             FieldId::PadTop => 10,
             FieldId::PadBottom => 11,
             FieldId::ComponentName => 12,
+            FieldId::FontSize => 13,
         }
     }
 }
@@ -123,7 +127,8 @@ pub(crate) fn sanitize_field_text(id: FieldId, text: &str) -> String {
             | FieldId::PadLeft
             | FieldId::PadRight
             | FieldId::PadTop
-            | FieldId::PadBottom => {
+            | FieldId::PadBottom
+            | FieldId::FontSize => {
                 c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+' | 'e' | 'E' | 'p' | 'x')
             }
             FieldId::Hex => c.is_ascii_hexdigit() || *c == '#',
@@ -326,7 +331,7 @@ pub(crate) struct CraftApp {
     pub(crate) drag: Drag,
     pub(crate) space_held: bool,
     pub(crate) status: String,
-    pub(crate) fields: [TextField; 13],
+    pub(crate) fields: [TextField; 14],
     pub(crate) active_field: Option<FieldId>,
     pub(crate) text_edit: Option<TextEditSession>,
     pub(crate) snap_enabled: bool,
@@ -351,6 +356,46 @@ pub(crate) struct CraftApp {
     pub(crate) picker_open: bool,
     /// Component awaiting the detach-all-or-cancel choice (D5).
     pub(crate) pending_delete_component: Option<u64>,
+    /// Properties override pagination (Sol PR32): the
+    /// `(owner, component, variant)` the page indices below
+    /// belong to. Rendering syncs this to the selected
+    /// instance owner (see `sync_override_pagination`): any
+    /// observed selection change — another instance, a swap to
+    /// another component/variant, no instance at all — resets
+    /// both indices to the first page, so returning to a
+    /// previously expanded instance never resurrects its page.
+    pub(crate) override_page_key: Option<(u64, u64, u64)>,
+    /// Override-target page index for `override_page_key`
+    /// (0 = first page). Prev/Next move the ONE rendered
+    /// window; earlier pages are never retained.
+    pub(crate) override_targets_page_idx: usize,
+    /// Stored-override page index for `override_page_key`.
+    pub(crate) override_list_page_idx: usize,
+    /// Retained authored index for override-target pages
+    /// (Sol PR32): reused across Properties renders of the
+    /// same authored revision, so a repeated deep/last page
+    /// is served from its retained window with zero cache
+    /// visits instead of rebuilding a near-full master index
+    /// or recounting past ~offset cache entries per render.
+    /// Family lookups are dropped when the pagination context
+    /// changes (selection / component / variant / master-edit)
+    /// in `sync_override_pagination`; the registry position
+    /// index is keyed by authored revision and survives owner
+    /// switches, and a changed authored revision (master edit,
+    /// undo/redo, load) resets the whole index inside the doc
+    /// fetch.
+    pub(crate) override_target_index: OverrideTargetIndex,
+    /// Properties Swap chooser (Sol PR32): closed by default so
+    /// rendering an instance builds ONE toggle control, never a
+    /// button + cloned name per other component family. Open,
+    /// it shows one bounded page (`swap_page_idx`) of targets.
+    /// Both reset with the override pagination key (selection /
+    /// component / variant change) in `sync_override_pagination`,
+    /// so a chooser opened for one instance never resurrects
+    /// for another.
+    pub(crate) swap_picker_open: bool,
+    /// Swap-target page index while `swap_picker_open`.
+    pub(crate) swap_page_idx: usize,
 }
 
 /// GPUI-backed text measurer (RFC §7): shaped line width with the
@@ -488,6 +533,12 @@ impl CraftApp {
             master_selection: Vec::new(),
             picker_open: true,
             pending_delete_component: None,
+            override_page_key: None,
+            override_targets_page_idx: 0,
+            override_list_page_idx: 0,
+            override_target_index: OverrideTargetIndex::new(),
+            swap_picker_open: false,
+            swap_page_idx: 0,
         }
     }
 
@@ -543,6 +594,76 @@ impl CraftApp {
     }
     pub(crate) fn prune_selection(&mut self) {
         self.selection.retain(|id| self.doc.find(*id).is_some());
+    }
+    /// Normalize the existing selection to authored identities
+    /// before a Shift-click toggle (Sol PR32 P2): a lone cache node
+    /// (instance context) becomes its outermost instance, stale ids
+    /// drop, and duplicates collapse — so a multi-selection can
+    /// never mix cache descendants with authored nodes, whatever
+    /// route produced the previous selection.
+    pub(crate) fn normalize_selection_to_authored(&mut self) {
+        self.normalize_selection_to_authored_counted(&mut 0);
+    }
+
+    /// [`Self::normalize_selection_to_authored`] plus the
+    /// traversal work it did — nodes examined — so tests can
+    /// bound a Shift-click against a near-cap cache (Sol PR32)
+    /// instead of only checking the normalized selection.
+    ///
+    /// An empty selection returns immediately: there is nothing
+    /// to normalize, so a Shift-click from no selection must not
+    /// index the whole document (e.g. a 60,000-child expanded
+    /// instance) just to toggle one unrelated node. For a
+    /// nonempty selection only the requested ids are retained —
+    /// no whole-document present/owner indexes — and the walk
+    /// stops as soon as every requested id is resolved. (A
+    /// stale id can only be proven absent by reaching the end,
+    /// so that case still walks the document once.) Selection
+    /// order, deduplication, and stale-id dropping match the
+    /// previous whole-index behavior.
+    pub(crate) fn normalize_selection_to_authored_counted(&mut self, work: &mut usize) {
+        if self.selection.is_empty() {
+            return;
+        }
+        fn walk(
+            nodes: &[Node],
+            owner: Option<u64>,
+            requested: &HashSet<u64>,
+            resolved: &mut HashMap<u64, u64>,
+            work: &mut usize,
+        ) -> bool {
+            for node in nodes {
+                *work += 1;
+                if requested.contains(&node.id) && !resolved.contains_key(&node.id) {
+                    resolved.insert(node.id, owner.unwrap_or(node.id));
+                    if resolved.len() == requested.len() {
+                        return true;
+                    }
+                }
+                let child_owner = match owner {
+                    Some(_) => owner,
+                    None if node.instance.is_some() => Some(node.id),
+                    None => None,
+                };
+                if walk(&node.children, child_owner, requested, resolved, work) {
+                    return true;
+                }
+            }
+            false
+        }
+        let requested: HashSet<u64> = self.selection.iter().copied().collect();
+        let mut resolved = HashMap::with_capacity(requested.len());
+        walk(&self.doc.nodes, None, &requested, &mut resolved, work);
+        let mut normalized: Vec<u64> = Vec::with_capacity(self.selection.len());
+        let mut seen = HashSet::new();
+        for id in std::mem::take(&mut self.selection) {
+            if let Some(&authored) = resolved.get(&id) {
+                if seen.insert(authored) {
+                    normalized.push(authored);
+                }
+            }
+        }
+        self.selection = normalized;
     }
     pub(crate) fn delete_selection(&mut self, cx: &mut Context<Self>) {
         if let Some((component, variant)) = self.master_target() {
@@ -973,6 +1094,12 @@ impl CraftApp {
         cx.notify();
     }
     pub(crate) fn align_selection(&mut self, align: Align, cx: &mut Context<Self>) {
+        // Properties/chrome mutation (Sol PR32 audit): finish
+        // any inline edit first; a refused commit aborts, so
+        // this never mutates over a pending text buffer.
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
         self.flush_active_field();
         if let Some((component, variant)) = self.master_target() {
             let snapshot = self.doc.clone();
@@ -1016,6 +1143,12 @@ impl CraftApp {
         cx.notify();
     }
     pub(crate) fn distribute_selection(&mut self, dir: Distribute, cx: &mut Context<Self>) {
+        // Properties/chrome mutation (Sol PR32 audit): finish
+        // any inline edit first; a refused commit aborts, so
+        // this never mutates over a pending text buffer.
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
         self.flush_active_field();
         if let Some((component, variant)) = self.master_target() {
             let snapshot = self.doc.clone();
@@ -1057,6 +1190,12 @@ impl CraftApp {
     // basis/geometry capture), snapshot once, mutate intent, relayout.
     // No-op/rejected edits record no history.
     pub(crate) fn toggle_auto_layout(&mut self, cx: &mut Context<Self>) {
+        // Properties/chrome mutation (Sol PR32 audit): finish
+        // any inline edit first; a refused commit aborts, so
+        // this never mutates over a pending text buffer.
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
         self.flush_active_field();
         if let Some((component, variant)) = self.master_target() {
             let Some(sel) = self.master_single_selection() else {
@@ -1135,6 +1274,12 @@ impl CraftApp {
         label: &str,
         cx: &mut Context<Self>,
     ) {
+        // Properties/chrome mutation (Sol PR32 audit): finish
+        // any inline edit first; a refused commit aborts, so
+        // this never mutates over a pending text buffer.
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
         self.flush_active_field();
         if let Some((component, variant)) = self.master_target() {
             let Some(sel) = self.master_single_selection() else {
@@ -1163,7 +1308,24 @@ impl CraftApp {
         let Some(mut layout) = self.doc.find(sel).and_then(|n| n.layout) else {
             return;
         };
+        let current = layout;
         edit(&mut layout);
+        if layout == current {
+            // Clicking the already-active direction/align (Sol
+            // PR32): no history, and on a cache frame no pinned
+            // Layout override for an unchanged effective value.
+            self.status = "Unchanged".to_string();
+            cx.notify();
+            return;
+        }
+        if self.doc.is_cache_descendant(sel) {
+            // Layout override (§7.1): whole AutoLayout value on the
+            // owning instance; nested-instance boundaries refuse in
+            // the doc API and surface as a status message.
+            self.apply_cache_override(OverrideValue::Layout(layout), label);
+            cx.notify();
+            return;
+        }
         self.relayout(cx);
         let snapshot = self.doc.clone();
         if self.doc.set_auto_layout(sel, layout) {
@@ -1177,6 +1339,12 @@ impl CraftApp {
         cx.notify();
     }
     pub(crate) fn set_sizing(&mut self, width_axis: bool, mode: SizeMode, cx: &mut Context<Self>) {
+        // Properties/chrome mutation (Sol PR32 audit): finish
+        // any inline edit first; a refused commit aborts, so
+        // this never mutates over a pending text buffer.
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
         self.flush_active_field();
         if let Some((component, variant)) = self.master_target() {
             let Some(sel) = self.master_single_selection() else {
@@ -1214,6 +1382,8 @@ impl CraftApp {
             } else {
                 self.doc = snapshot;
             }
+        } else if self.doc.is_cache_descendant(sel) {
+            self.status = "Sizing inside a component is master intent".to_string();
         }
         cx.notify();
     }
@@ -1255,6 +1425,9 @@ impl CraftApp {
                 FieldId::Name => true,
                 FieldId::Hex => !instance,
                 FieldId::ComponentName => false,
+                // Master font size is not edited in Properties yet;
+                // the field exists for canvas/override use.
+                FieldId::FontSize => false,
             };
         }
         let Some(sel) = self.single_selection() else {
@@ -1264,7 +1437,23 @@ impl CraftApp {
             return false;
         };
         if self.doc.is_cache_descendant(sel) {
-            return false;
+            // RFC 0002 §9 cache-node Properties: override-capable
+            // fields write overrides; geometry/name/sizing stay
+            // read-only master intent. A nested instance node is a
+            // boundary, never an override endpoint (§6.2).
+            if n.instance.is_some() {
+                return false;
+            }
+            return match id {
+                FieldId::Text | FieldId::FontSize => n.kind == NodeKind::Text,
+                FieldId::Hex => true,
+                FieldId::Gap
+                | FieldId::PadLeft
+                | FieldId::PadRight
+                | FieldId::PadTop
+                | FieldId::PadBottom => n.kind == NodeKind::Frame && n.layout.is_some(),
+                _ => false,
+            };
         }
         let instance = n.instance.is_some();
         match id {
@@ -1280,6 +1469,7 @@ impl CraftApp {
             FieldId::Name => true,
             FieldId::Hex => !instance,
             FieldId::ComponentName => false,
+            FieldId::FontSize => n.kind == NodeKind::Text && !instance,
         }
     }
     /// Snap targets: every node except the selection and its
@@ -1478,6 +1668,7 @@ impl CraftApp {
                 FieldId::PadTop => fmt_num(n.layout.map(|l| l.padding.top).unwrap_or(0.0)),
                 FieldId::PadBottom => fmt_num(n.layout.map(|l| l.padding.bottom).unwrap_or(0.0)),
                 FieldId::ComponentName => String::new(),
+                FieldId::FontSize => fmt_num(n.font_size),
             };
         }
         let Some(sel) = self.single_selection() else {
@@ -1500,6 +1691,7 @@ impl CraftApp {
             FieldId::PadTop => fmt_num(n.layout.map(|l| l.padding.top).unwrap_or(0.0)),
             FieldId::PadBottom => fmt_num(n.layout.map(|l| l.padding.bottom).unwrap_or(0.0)),
             FieldId::ComponentName => String::new(),
+            FieldId::FontSize => fmt_num(n.font_size),
         }
     }
     pub(crate) fn activate_field(
@@ -1625,22 +1817,28 @@ impl CraftApp {
             return true;
         }
         let sel = target.unwrap();
-        if self.doc.is_cache_descendant(sel)
-            || (self.doc.is_instance(sel)
-                && matches!(
-                    id,
-                    FieldId::Text
-                        | FieldId::Hex
-                        | FieldId::Gap
-                        | FieldId::PadLeft
-                        | FieldId::PadRight
-                        | FieldId::PadTop
-                        | FieldId::PadBottom
-                ))
+        if self.doc.is_cache_descendant(sel) {
+            // RFC 0002 §9: override-capable fields write overrides
+            // on the owning instance (PR32); everything else inside
+            // an instance stays master intent.
+            return self.commit_cache_field(id, buffer, original, marked);
+        }
+        if self.doc.is_instance(sel)
+            && matches!(
+                id,
+                FieldId::Text
+                    | FieldId::Hex
+                    | FieldId::Gap
+                    | FieldId::PadLeft
+                    | FieldId::PadRight
+                    | FieldId::PadTop
+                    | FieldId::PadBottom
+                    | FieldId::FontSize
+            )
         {
             self.deactivate_field(id);
-            self.status =
-                "Component internals are master intent (overrides land in PR32)".to_string();
+            self.status = "Instance root fields are master intent (override a descendant instead)"
+                .to_string();
             return true;
         }
         if buffer == original {
@@ -1795,10 +1993,141 @@ impl CraftApp {
                     }
                 }
             }
+            FieldId::FontSize => {
+                let Some(v) = parse_field_number(&buffer) else {
+                    return invalid(self, "Invalid number");
+                };
+                if v <= 0.0 || v > 1e6 {
+                    return invalid(self, "Font size must be in (0, 1000000]");
+                }
+                if self.doc.find(sel).map(|n| n.font_size) != Some(v) {
+                    let snapshot = self.doc.clone();
+                    if !self.doc.set_font_size(sel, v) {
+                        return invalid(self, "Font size refused: component caps exceeded");
+                    }
+                    if self.doc.has_components() && !self.doc.resolve() {
+                        self.doc = snapshot;
+                        return invalid(
+                            self,
+                            "Font size refused: resolve failed (component caps or id allocator)",
+                        );
+                    }
+                    self.history.push_snapshot(snapshot);
+                }
+                self.status = format!("Font size = {}", fmt_num(v));
+            }
             FieldId::ComponentName => unreachable!("handled above"),
         }
         self.deactivate_field(id);
         true
+    }
+
+    /// Cache-node Properties commit (RFC 0002 §9, PR32): the field
+    /// value becomes an override on the owning instance — one undo
+    /// step, refusal keeps the field active with its buffer (same
+    /// contract as plain commits). Geometry/name/sizing fields are
+    /// read-only here and never reach this path enabled.
+    fn commit_cache_field(
+        &mut self,
+        id: FieldId,
+        buffer: String,
+        original: String,
+        marked: Option<std::ops::Range<usize>>,
+    ) -> bool {
+        if buffer == original {
+            self.deactivate_field(id);
+            self.status = "Unchanged".to_string();
+            return true;
+        }
+        let invalid = |this: &mut Self, msg: &str| -> bool {
+            this.fields[id.idx()].input.marked = marked.clone();
+            this.fields[id.idx()].error = true;
+            this.status = msg.to_string();
+            false
+        };
+        let Some(sel) = self.single_selection() else {
+            self.deactivate_field(id);
+            return true;
+        };
+        let value = match id {
+            FieldId::Text => {
+                if buffer.chars().count() > 10_000 {
+                    return invalid(self, "Text too long (max 10000 chars)");
+                }
+                OverrideValue::Text(buffer)
+            }
+            FieldId::FontSize => {
+                let Some(v) = parse_field_number(&buffer) else {
+                    return invalid(self, "Invalid number");
+                };
+                if v <= 0.0 || v > 1e6 {
+                    return invalid(self, "Font size must be in (0, 1000000]");
+                }
+                OverrideValue::FontSize(v)
+            }
+            FieldId::Hex => match Color::from_hex(buffer.trim()) {
+                Some(c) => OverrideValue::Fill(c),
+                None => return invalid(self, "Invalid hex colour (use #rrggbb)"),
+            },
+            FieldId::Gap
+            | FieldId::PadLeft
+            | FieldId::PadRight
+            | FieldId::PadTop
+            | FieldId::PadBottom => {
+                let Some(v) = parse_layout_number(&buffer) else {
+                    return invalid(self, "Invalid number");
+                };
+                let Some(mut layout) = self.doc.find(sel).and_then(|n| n.layout) else {
+                    self.deactivate_field(id);
+                    self.status =
+                        "Layout overrides need an auto-layout frame in the master".to_string();
+                    return true;
+                };
+                match id {
+                    FieldId::Gap => layout.gap = v,
+                    FieldId::PadLeft => layout.padding.left = v,
+                    FieldId::PadRight => layout.padding.right = v,
+                    FieldId::PadTop => layout.padding.top = v,
+                    FieldId::PadBottom => layout.padding.bottom = v,
+                    _ => unreachable!(),
+                }
+                OverrideValue::Layout(layout)
+            }
+            _ => {
+                self.deactivate_field(id);
+                self.status =
+                    "That field is master intent inside a component (edit the master or detach)"
+                        .to_string();
+                return true;
+            }
+        };
+        // Parsed-vs-effective, not raw-string, equality (Sol
+        // PR32): reformatting an unchanged value (`8` -> `8.0`,
+        // `16` -> `16.0`, hex case) must not pin an override or
+        // record undo — the instance keeps tracking the master.
+        // An already-pinned override with this same effective
+        // value is left in place, also with no history.
+        let unchanged = self.doc.find(sel).is_some_and(|node| match &value {
+            OverrideValue::Text(s) => node.text == *s,
+            OverrideValue::Fill(c) => node.fill == *c,
+            OverrideValue::FontSize(v) => node.font_size == *v,
+            OverrideValue::Layout(l) => node.layout == Some(*l),
+        });
+        if unchanged {
+            self.deactivate_field(id);
+            self.status = "Unchanged".to_string();
+            return true;
+        }
+        let label = format!("{id:?} override");
+        if self.apply_cache_override(value, &label) {
+            self.deactivate_field(id);
+            true
+        } else {
+            // Refused (caps/eligibility): keep buffer + composition.
+            self.fields[id.idx()].input.marked = marked;
+            self.fields[id.idx()].error = true;
+            false
+        }
     }
 
     /// Component rename commit (picker/banner field): collision and
@@ -1962,6 +2291,9 @@ impl CraftApp {
                     .master_set_rect_axis_with(component, variant, sel, axis, v, &measurer)
             }
             FieldId::ComponentName => unreachable!("handled above"),
+            // Disabled in master mode (field_enabled); refuse if a
+            // stale activation ever reaches commit.
+            FieldId::FontSize => MasterEditOutcome::Refused,
         };
         match outcome {
             MasterEditOutcome::Changed { pruned } => {
@@ -1999,7 +2331,10 @@ impl CraftApp {
         }
         // Tab order follows panel order, skipping read-only fields
         // (managed x/y, Hug/Fill w/h) and absent sections.
-        let mut order = vec![FieldId::Name];
+        let mut order = Vec::new();
+        if self.field_enabled(FieldId::Name) {
+            order.push(FieldId::Name);
+        }
         for f in [FieldId::X, FieldId::Y, FieldId::W, FieldId::H] {
             if self.field_enabled(f) {
                 order.push(f);
@@ -2007,6 +2342,9 @@ impl CraftApp {
         }
         if self.field_enabled(FieldId::Text) {
             order.push(FieldId::Text);
+        }
+        if self.field_enabled(FieldId::FontSize) {
+            order.push(FieldId::FontSize);
         }
         if self.field_enabled(FieldId::Gap) {
             order.extend([
@@ -2019,6 +2357,9 @@ impl CraftApp {
         }
         if self.field_enabled(FieldId::Hex) {
             order.push(FieldId::Hex);
+        }
+        if order.is_empty() {
+            return id;
         }
         let pos = order.iter().position(|f| *f == id).unwrap_or(0);
         let len = order.len();
@@ -2267,7 +2608,12 @@ impl CraftApp {
                         self.status =
                             format!("Selected {} master nodes", self.master_selection.len());
                     } else {
-                        self.selection = self.doc.flatten().iter().map(|n| n.id).collect();
+                        // Cache descendants are not selectable en
+                        // masse (§9 mixed-selection normalization:
+                        // their instance represents them). One
+                        // traversal skipping cache subtrees
+                        // entirely (Sol PR32 P2).
+                        self.selection = self.doc.authored_selection_ids();
                         self.status = format!("Selected {} nodes", self.selection.len());
                     }
                     cx.notify();

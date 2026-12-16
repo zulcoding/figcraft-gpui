@@ -226,6 +226,31 @@ impl CraftApp {
         cx.notify();
     }
 
+    /// Properties "Edit master" for a nested instance selected
+    /// inside another instance's cache (Sol PR32 P3): enters the
+    /// NESTED component/variant's master, not the outer owner's.
+    /// Guarded to a single cache-descendant instance selection;
+    /// anything else is a status-only no-op.
+    pub(crate) fn edit_nested_instance_master(&mut self, cx: &mut Context<Self>) {
+        let target = self.single_selection().and_then(|sel| {
+            if self.doc.is_cache_descendant(sel) {
+                self.doc
+                    .find(sel)
+                    .and_then(|n| n.instance.as_ref())
+                    .map(|inst| (inst.component, inst.variant))
+            } else {
+                None
+            }
+        });
+        match target {
+            Some((component, variant)) => self.enter_master(component, variant, cx),
+            None => {
+                self.status = "Select a nested instance to edit its master".to_string();
+                cx.notify();
+            }
+        }
+    }
+
     /// Exit one master level, restoring the previous view.
     pub(crate) fn exit_master(&mut self, cx: &mut Context<Self>) {
         if self.text_edit.is_some() && !self.commit_text_edit(cx) {
@@ -407,7 +432,14 @@ impl CraftApp {
     ) {
         let name = self.component_name(component);
         let snapshot = self.doc.clone();
-        match self.doc.delete_component(component, detach_all) {
+        // Measured detach-all bake (Dot PR32): instances baked
+        // into plain frames freeze the painted bounds, not the
+        // approximate measurer's.
+        let measurer = self.paint_measurer();
+        match self
+            .doc
+            .delete_component_with(component, detach_all, &measurer)
+        {
             DeleteComponentOutcome::Deleted { detached, pruned } => {
                 self.history.push_snapshot(snapshot);
                 self.pending_delete_component = None;
@@ -473,6 +505,375 @@ impl CraftApp {
         self.active_field = Some(FieldId::ComponentName);
         self.status = "Rename component — Enter commit, Esc cancel".to_string();
         window.focus(&focus, cx);
+        cx.notify();
+    }
+    // -- Overrides / detach / swap (RFC 0002 §7/§9, PR32) -----------
+    // Every action: snapshot first, one history entry on commit,
+    // none on unchanged/refused; selection is reconciled to nodes
+    // that still exist after re-expansion (cache ids survive by
+    // semantic identity, §6.3, except across swap/detach where the
+    // instance node itself is the stable selection).
+
+    /// Whether the single canvas selection is a cache node whose
+    /// `(path, kind)` currently carries an override (Properties
+    /// "overridden" affordance + per-field reset).
+    pub(crate) fn cache_field_overridden(&self, kind: OverrideKind) -> bool {
+        let Some(sel) = self.single_selection() else {
+            return false;
+        };
+        let resolved = self.doc.cache_override_path(sel);
+        self.cache_field_overridden_at(resolved.as_ref(), kind)
+    }
+
+    /// Marker check against an ALREADY resolved `(owner, path)`
+    /// (Sol PR32): Properties resolves the selected cache node
+    /// once per render and asks this for every field kind
+    /// (Layout/Text/FontSize/Fill), instead of re-walking the
+    /// document — past any large earlier subtree — per marker.
+    pub(crate) fn cache_field_overridden_at(
+        &self,
+        resolved: Option<&(u64, Vec<OverrideSegment>)>,
+        kind: OverrideKind,
+    ) -> bool {
+        let Some((owner, path)) = resolved else {
+            return false;
+        };
+        // Borrowed predicate (Sol PR32): never clone the
+        // stored payload (up to 1 MiB of Text) for a marker.
+        self.doc.has_override(*owner, path, kind)
+    }
+
+    /// Apply one override value to the selected cache node through
+    /// the doc API. Returns true when committed or unchanged (the
+    /// field may deactivate), false when refused (field keeps its
+    /// buffer, like other invalid commits).
+    pub(crate) fn apply_cache_override(&mut self, value: OverrideValue, label: &str) -> bool {
+        let Some(sel) = self.single_selection() else {
+            return false;
+        };
+        let Some((owner, path)) = self.doc.cache_override_path(sel) else {
+            self.status = "Select a node inside an instance to override it".to_string();
+            return false;
+        };
+        self.apply_cache_override_at(owner, &path, value, label)
+    }
+
+    /// Apply one override to an explicitly captured `(owner, path)`
+    /// (Sol PR32 P2): the inline text session commits through here
+    /// with the identity captured when it opened, never through
+    /// whatever the selection happens to be at commit time.
+    ///
+    /// One measured transaction (Sol PR32): the doc op resolves
+    /// with the app's paint measurer before this records history,
+    /// so committed Hug/auto-layout bounds are the rendered
+    /// bounds; on refusal the document is exactly as before and
+    /// no history is recorded, so callers keep their editor/field
+    /// buffer open.
+    pub(crate) fn apply_cache_override_at(
+        &mut self,
+        owner: u64,
+        path: &[OverrideSegment],
+        value: OverrideValue,
+        label: &str,
+    ) -> bool {
+        // One transaction snapshot (Sol PR32): the doc op's
+        // rollback clone becomes the history entry on commit,
+        // so a cap-refused edit never pays for two full copies
+        // of the expanded document.
+        let measurer = self.paint_measurer();
+        match self
+            .doc
+            .set_override_with_snapshot(owner, path, value, &measurer)
+        {
+            (SetOverrideOutcome::Set, Some(snapshot)) => {
+                self.history.push_snapshot(snapshot);
+                self.prune_selection();
+                self.status = format!("Override set: {label}");
+                true
+            }
+            (SetOverrideOutcome::Unchanged, _) => {
+                self.status = "Unchanged".to_string();
+                true
+            }
+            // `Set` without its snapshot cannot happen (the doc
+            // transaction always returns it); treat it as a
+            // refusal rather than record no history for a
+            // committed edit.
+            (SetOverrideOutcome::Set, None) | (SetOverrideOutcome::Refused, _) => {
+                self.status = "Override refused: not overridable here, or component caps exceeded"
+                    .to_string();
+                false
+            }
+        }
+    }
+
+    /// Explicitly pin the displayed cache text as an override
+    /// (Sol PR32 P3): equal-to-master text is a real override the
+    /// editors cannot express, because an untouched commit is a
+    /// no-op. This action — and only this action — stores the
+    /// current value even when it equals the master's, so later
+    /// master edits no longer change this instance's label.
+    pub(crate) fn pin_cache_text_override(&mut self, cx: &mut Context<Self>) {
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
+        self.flush_active_field();
+        let Some(sel) = self.single_selection() else {
+            cx.notify();
+            return;
+        };
+        let Some(node) = self.doc.find(sel) else {
+            cx.notify();
+            return;
+        };
+        if node.kind != NodeKind::Text || node.instance.is_some() {
+            self.status = "Select a text node inside an instance to pin its text".to_string();
+            cx.notify();
+            return;
+        }
+        if self.cache_field_overridden(OverrideKind::Text) {
+            self.status = "Text already pinned by an override".to_string();
+            cx.notify();
+            return;
+        }
+        let text = node.text.clone();
+        if self.apply_cache_override(OverrideValue::Text(text), "Text (pinned)") {
+            self.status = "Text pinned — master edits will not change this instance".to_string();
+        }
+        cx.notify();
+    }
+
+    /// Per-field reset for the selected cache node (§7.4).
+    /// Measured transaction like `apply_cache_override_at`: the
+    /// reset resolves with the paint measurer before history is
+    /// recorded; refusal mutates nothing and records nothing.
+    pub(crate) fn reset_cache_override(&mut self, kind: OverrideKind, cx: &mut Context<Self>) {
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
+        self.flush_active_field();
+        let Some(sel) = self.single_selection() else {
+            return;
+        };
+        let Some((owner, path)) = self.doc.cache_override_path(sel) else {
+            return;
+        };
+        self.reset_override_measured(owner, &path, kind);
+        cx.notify();
+    }
+
+    /// Shared measured reset for the per-field and by-path
+    /// actions: history only after the measured resolve inside
+    /// the doc transaction succeeds; a present-but-refused reset
+    /// is reported as refused, not as a missing override.
+    fn reset_override_measured(
+        &mut self,
+        owner: u64,
+        path: &[OverrideSegment],
+        kind: OverrideKind,
+    ) {
+        if !self.doc.has_override(owner, path, kind) {
+            self.status = "No such override to reset".to_string();
+            return;
+        }
+        let measurer = self.paint_measurer();
+        let (reset, snapshot) = self
+            .doc
+            .reset_override_with_snapshot(owner, path, kind, &measurer);
+        if let (true, Some(snapshot)) = (reset, snapshot) {
+            self.history.push_snapshot(snapshot);
+            self.prune_selection();
+            // Neutral wording (Sol PR32): removing the owner's
+            // override may reveal an authored nested instance's
+            // own override, so do not promise master tracking.
+            self.status = format!("Override reset: {kind:?} override removed from this instance");
+        } else {
+            self.status = "Override reset refused: resolve failed (component caps or id allocator)"
+                .to_string();
+        }
+    }
+
+    /// Reset one stored override addressed by path (Properties
+    /// override list on the instance / cache selection).
+    pub(crate) fn reset_override_at(
+        &mut self,
+        owner: u64,
+        path: Vec<OverrideSegment>,
+        kind: OverrideKind,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
+        self.flush_active_field();
+        self.reset_override_measured(owner, &path, kind);
+        cx.notify();
+    }
+
+    /// Reset every override on the selected instance (or on the
+    /// owner of the selected cache node), §13. Measured
+    /// transaction: history only after the measured resolve
+    /// inside the doc op succeeds.
+    pub(crate) fn reset_all_overrides_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
+        self.flush_active_field();
+        let Some(owner) = self.selected_instance_owner() else {
+            self.status = "Select an instance to reset its overrides".to_string();
+            cx.notify();
+            return;
+        };
+        let present = self
+            .doc
+            .find(owner)
+            .and_then(|n| n.instance.as_ref())
+            .map(|inst| inst.overrides.len())
+            .unwrap_or(0);
+        let measurer = self.paint_measurer();
+        let (dropped, snapshot) = self.doc.reset_all_overrides_with_snapshot(owner, &measurer);
+        if dropped > 0 {
+            if let Some(snapshot) = snapshot {
+                self.history.push_snapshot(snapshot);
+            }
+            self.prune_selection();
+            // As above: nested authored overrides may remain.
+            self.status = format!("Reset {dropped} override(s) from this instance");
+        } else if present > 0 {
+            self.status =
+                "Reset overrides refused: resolve failed (component caps or id allocator)"
+                    .to_string();
+        } else {
+            self.status = "No overrides to reset".to_string();
+        }
+        cx.notify();
+    }
+
+    /// Detach the selected instance into a plain frame (§9.3),
+    /// baking overrides into authored children. Measured
+    /// transaction (Dot PR32): the doc op resolves with the
+    /// app's paint measurer before the bake and again before
+    /// this records history, so a non-auto Hug instance's
+    /// painted extent — not the approximate measurer's — is
+    /// what freezes into the detached frame. One transaction
+    /// snapshot becomes the history entry, like swap/overrides.
+    pub(crate) fn detach_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
+        self.flush_active_field();
+        let Some(owner) = self.selected_instance_owner() else {
+            self.status = "Select an instance to detach".to_string();
+            cx.notify();
+            return;
+        };
+        let measurer = self.paint_measurer();
+        match self.doc.detach_instance_with_snapshot(owner, &measurer) {
+            (true, Some(snapshot)) => {
+                if self.relayout(cx) {
+                    self.history.push_snapshot(snapshot);
+                    self.selection = vec![owner];
+                    self.status =
+                        "Instance detached — plain frame, appearance preserved".to_string();
+                } else {
+                    self.doc = snapshot;
+                    self.status = "Detach refused: component caps or id allocator".to_string();
+                }
+            }
+            // `true` without its snapshot cannot happen (the
+            // doc transaction always returns it); a refusal has
+            // already restored the exact prior document, so
+            // record no history either way.
+            (true, None) | (false, _) => {
+                self.status = "Detach refused: component caps or id allocator".to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Swap the selected instance to another component (§7.5):
+    /// overrides drop, count surfaced in the status line.
+    pub(crate) fn swap_selection_component(&mut self, component: u64, cx: &mut Context<Self>) {
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
+        self.flush_active_field();
+        let Some(owner) = self.selected_instance_owner() else {
+            self.status = "Select an instance to swap".to_string();
+            cx.notify();
+            return;
+        };
+        // One transaction snapshot (Sol PR32): the doc op's
+        // rollback clone becomes the history entry on commit
+        // (and the restore point if the measured relayout
+        // refuses), so a cap-refused swap never holds two
+        // full copies of the expanded document at once.
+        match self.doc.swap_component_with_snapshot(owner, component) {
+            (SwapComponentOutcome::Swapped { dropped }, Some(snapshot)) => {
+                if self.relayout(cx) {
+                    self.history.push_snapshot(snapshot);
+                    self.selection = vec![owner];
+                    // Chooser served its purpose (Sol PR32): the
+                    // component changed, so it closes and its
+                    // page resets rather than listing targets
+                    // for the new component unasked.
+                    self.swap_picker_open = false;
+                    self.swap_page_idx = 0;
+                    self.status = format!(
+                        "Swapped to {}{}",
+                        self.component_name(component),
+                        if dropped > 0 {
+                            format!(" — {dropped} override(s) dropped")
+                        } else {
+                            String::new()
+                        }
+                    );
+                } else {
+                    self.doc = snapshot;
+                    self.status = "Swap refused: resolve failed".to_string();
+                }
+            }
+            (SwapComponentOutcome::Unchanged, _) => {
+                self.status = "Already an instance of that component".to_string();
+            }
+            // `Swapped` without its snapshot cannot happen (the
+            // doc transaction always returns it); treat it as a
+            // refusal rather than record no history for a
+            // committed swap.
+            (SwapComponentOutcome::Swapped { .. }, None) | (SwapComponentOutcome::Refused, _) => {
+                self.status = "Swap refused: component caps or unknown component".to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    /// The authored canvas instance the current single selection
+    /// belongs to: itself when an instance is selected, its
+    /// outermost owner when a cache node is selected.
+    pub(crate) fn selected_instance_owner(&self) -> Option<u64> {
+        let sel = self.single_selection()?;
+        if self.doc.is_instance(sel) && !self.doc.is_cache_descendant(sel) {
+            return Some(sel);
+        }
+        self.doc.outermost_instance_ancestor(sel)
+    }
+
+    /// Select a cache node of an instance (Properties target list):
+    /// enters instance context without touching the document.
+    pub(crate) fn select_cache_node(&mut self, cache_id: u64, cx: &mut Context<Self>) {
+        // Target navigation (Sol PR32 P2): finish any inline edit
+        // against its captured node BEFORE selection moves; a
+        // refused commit keeps the session and the selection.
+        if !self.finish_inline_edit(cx) {
+            return;
+        }
+        self.flush_active_field();
+        if self.doc.is_cache_descendant(cache_id) {
+            self.selection = vec![cache_id];
+            self.status =
+                "Inside instance — edit fields to set overrides, Esc/click outside to leave"
+                    .to_string();
+        }
         cx.notify();
     }
 }

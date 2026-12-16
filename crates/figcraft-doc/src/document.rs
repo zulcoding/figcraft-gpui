@@ -28,9 +28,22 @@ pub enum RectEdit {
     Rejected,
 }
 
+/// Process-unique authored-revision stamps (Sol PR32): every
+/// registry mutation through the document API takes a fresh
+/// stamp, so a retained authored index keyed by stamp can never
+/// alias a different registry state — not after undo-then-edit
+/// branching, and not across two loaded documents. Clones copy
+/// the stamp (same registry content, so a retained index stays
+/// valid for a history snapshot of the same state).
+fn fresh_authored_revision() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// The document: a tree of nodes. Top-level nodes are in `nodes`;
 /// frames hold their own `children`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Document {
     pub nodes: Vec<Node>,
     /// Monotonic id counter; always greater than every id in the tree.
@@ -46,6 +59,36 @@ pub struct Document {
     /// to pre-PR29 output.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<ComponentDef>,
+    /// Editor-local stamp of the component registry's authored
+    /// state (Sol PR32): retained authored indexes (override
+    /// targets) are keyed by it and reused across renders while
+    /// it is unchanged. Canvas/cache/override edits do not move
+    /// it; registry mutations through the document API
+    /// (master edit, create/delete/rename component) take a
+    /// fresh stamp, as does loading — including DIRECT Serde
+    /// deserialization, which bypasses
+    /// [`Document::from_json`]: the skipped field's default is
+    /// a fresh stamp, never `0`, so two deserialized documents
+    /// can never alias one retained index. Swap/detach/remove
+    /// also take a fresh stamp: they change which cache an
+    /// owner expands to without touching the registry, and a
+    /// retained target window keyed by this stamp must not
+    /// serve the previous expansion. Never serialized, and
+    /// excluded from equality: it identifies a state, it is not
+    /// document content. Direct writes to `components` or to
+    /// instance refs/cache bypass the API and must call
+    /// [`Document::invalidate_authored_revision`] afterwards.
+    #[serde(skip, default = "fresh_authored_revision")]
+    authored_revision: u64,
+}
+
+impl PartialEq for Document {
+    fn eq(&self, other: &Self) -> bool {
+        self.nodes == other.nodes
+            && self.next_id == other.next_id
+            && self.schema_version == other.schema_version
+            && self.components == other.components
+    }
 }
 impl Default for Document {
     fn default() -> Self {
@@ -142,7 +185,24 @@ impl Document {
             next_id: 1,
             schema_version: 1,
             components: Vec::new(),
+            authored_revision: fresh_authored_revision(),
         }
+    }
+
+    /// Stamp of the current authored registry state (Sol PR32);
+    /// see the field documentation. Retained authored indexes
+    /// are valid exactly while this value is unchanged.
+    pub fn authored_revision(&self) -> u64 {
+        self.authored_revision
+    }
+
+    /// Take a fresh authored-revision stamp (Sol PR32): called
+    /// by every registry mutation through the document API, and
+    /// required after direct writes to `components` that bypass
+    /// it, so retained authored indexes rebuild instead of
+    /// serving the previous registry state.
+    pub fn invalidate_authored_revision(&mut self) {
+        self.authored_revision = fresh_authored_revision();
     }
 
     /// Largest id anywhere in the document (canvas incl. cache,
@@ -347,7 +407,14 @@ impl Document {
             }
             None
         }
-        walk(&mut self.nodes, id)
+        let removed = walk(&mut self.nodes, id);
+        if removed.is_some() {
+            // The removed subtree may have been (or contained)
+            // an instance owner whose target window is retained
+            // under the current stamp (Sol PR32).
+            self.invalidate_authored_revision();
+        }
+        removed
     }
 
     /// Move a free node by a delta, updating position *intent*
@@ -769,6 +836,47 @@ impl Document {
         }
     }
 
+    /// Set a text node's font size transactionally, like
+    /// [`Document::set_text`]: domain (0, 1e6] (the override domain,
+    /// RFC 0002 §7.1), instance/cache targets refused, and on a
+    /// component document the tentative document is validated
+    /// against the §6.2 caps before commit. Cache text font size
+    /// is edited through a FontSize override instead (PR32).
+    pub fn set_font_size(&mut self, id: u64, font_size: f32) -> bool {
+        if !font_size.is_finite() || font_size <= 0.0 || font_size > 1e6 {
+            return false;
+        }
+        if self.is_instance(id) || self.is_cache_descendant(id) {
+            return false;
+        }
+        let Some(node) = self.find(id) else {
+            return false;
+        };
+        if node.kind != crate::NodeKind::Text {
+            return false;
+        }
+        if node.font_size == font_size {
+            return true;
+        }
+        if self.has_components() {
+            let mut candidate = self.clone();
+            let Some(n) = candidate.find_mut(id) else {
+                return false;
+            };
+            n.font_size = font_size;
+            if crate::components::validate_component_document(&candidate).is_err() {
+                return false;
+            }
+            *self = candidate;
+            true
+        } else if let Some(n) = self.find_mut(id) {
+            n.font_size = font_size;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Topmost node at a document-space point, or `None`.
     /// Later siblings are on top; children are on top of their frame.
     /// Hit-testing respects frame clipping: a child spilling outside an
@@ -902,6 +1010,9 @@ impl Document {
         }
         let mut doc: Self = serde_json::from_str(s).map_err(|e| e.to_string())?;
         crate::validate::validate_and_migrate(&mut doc)?;
+        // A loaded registry is a new authored state (Sol PR32):
+        // never alias a retained index from another document.
+        doc.invalidate_authored_revision();
         let max = doc.flatten().iter().map(|n| n.id).max().unwrap_or(0);
         doc.next_id = doc.next_id.max(max.saturating_add(1));
         Ok(doc)
