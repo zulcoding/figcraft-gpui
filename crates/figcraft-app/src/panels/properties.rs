@@ -30,6 +30,26 @@ pub(crate) const OVERRIDE_PAGE_SIZE: usize = 50;
 /// Prev/Next pager.
 pub(crate) const SWAP_PAGE_SIZE: usize = 20;
 
+/// Direct variant-list rows built per Properties render
+/// (PR33): a component may carry far more variants than the
+/// panel can show, so the list renders ONE page window of
+/// this size with a Prev/Next pager, like the Swap chooser.
+/// The axis selectors above it are always rendered in full
+/// (§13: one selector per axis); the paged direct list keeps
+/// every existing variant reachable (§7.5) without building
+/// a button + cloned label per variant on every render.
+pub(crate) const VARIANT_PAGE_SIZE: usize = 20;
+
+/// Axis selectors rendered per Properties render (PR33):
+/// real components have a handful of axes, but the document
+/// caps admit far more, and building a selector section per
+/// axis on every render would hang the panel. Beyond this
+/// many axes (or [`VARIANT_PAGE_SIZE`] values on one axis)
+/// the section shows a note instead; every existing variant
+/// remains reachable through the direct list below, which is
+/// the §7.5 escape hatch for exactly this case.
+pub(crate) const AXIS_SELECTOR_LIMIT: usize = 8;
+
 impl CraftApp {
     pub(crate) fn field(
         &self,
@@ -509,6 +529,25 @@ impl CraftApp {
             // open for another instance.
             self.swap_picker_open = false;
             self.swap_page_idx = 0;
+        }
+        // Variant-list page (PR33): keyed by (owner, component)
+        // without the variant, so switching variant under the
+        // same owner keeps the page being browsed, while a
+        // different instance/component (or master-edit) resets
+        // it — a deep page never resurrects for another owner.
+        let variant_key = if self.in_master() {
+            None
+        } else {
+            self.selected_instance_owner().and_then(|owner| {
+                self.doc
+                    .find(owner)
+                    .and_then(|n| n.instance.as_ref())
+                    .map(|inst| (owner, inst.component))
+            })
+        };
+        if self.variant_page_key != variant_key {
+            self.variant_page_key = variant_key;
+            self.variant_page_idx = 0;
         }
     }
 
@@ -992,10 +1031,297 @@ impl CraftApp {
         cx.notify();
     }
 
+    /// The direct variant-list window the panel renders
+    /// (PR33): `(total variants, page rows, effective page,
+    /// has_more)` where each row is `(variant id, label,
+    /// is_current, is_default)`. At most [`VARIANT_PAGE_SIZE`]
+    /// labels are built (the page window; earlier variants are
+    /// skipped by position, never cloned), and the page clamps
+    /// to the last valid window if variants were removed under
+    /// a deep raw index. The stored page applies only while it
+    /// belongs to this `(owner, component)`; a stale key reads
+    /// as page one (render sync normally adopts the key first).
+    pub(crate) fn variant_list_window(
+        &self,
+        owner: u64,
+        component: u64,
+        current: u64,
+    ) -> (usize, Vec<(u64, String, bool, bool)>, usize, bool) {
+        let Some(def) = self.doc.components.iter().find(|c| c.id == component) else {
+            return (0, Vec::new(), 0, false);
+        };
+        let total = def.variants.len();
+        if total == 0 {
+            return (0, Vec::new(), 0, false);
+        }
+        let raw_page = if self.variant_page_key == Some((owner, component)) {
+            self.variant_page_idx
+        } else {
+            0
+        };
+        let page = raw_page.min((total - 1) / VARIANT_PAGE_SIZE);
+        let start = page * VARIANT_PAGE_SIZE;
+        let rows: Vec<(u64, String, bool, bool)> = def
+            .variants
+            .iter()
+            .skip(start)
+            .take(VARIANT_PAGE_SIZE)
+            .map(|v| {
+                let label = if v.props.is_empty() {
+                    "Default".to_string()
+                } else {
+                    v.props
+                        .iter()
+                        .map(|(axis, value)| format!("{axis}: {value}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                (v.id, label, v.id == current, v.id == def.default_variant)
+            })
+            .collect();
+        let has_more = start + rows.len() < total;
+        (total, rows, page, has_more)
+    }
+
+    /// Prev/Next for the variant list, stepping from the
+    /// effective (clamped) page it was rendered with. Only
+    /// moves the rendered window — no document or selection
+    /// change — so, like the Swap pager, it needs no
+    /// inline-edit gate.
+    pub(crate) fn step_variant_page(
+        &mut self,
+        owner: u64,
+        component: u64,
+        forward: bool,
+        effective_page: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.variant_page_key = Some((owner, component));
+        self.variant_page_idx = if forward {
+            effective_page.saturating_add(1)
+        } else {
+            effective_page.saturating_sub(1)
+        };
+        cx.notify();
+    }
+
+    /// Variant section of the instance actions (§7.5/§13,
+    /// PR33): one selector per axis (every value a segmented
+    /// button, current value active; a value whose exact
+    /// combination does not exist is a status-only no-op when
+    /// clicked), the direct list of existing variants (paged,
+    /// current active, default marked — every variant stays
+    /// reachable in one click from its page, so sparse
+    /// combinations are never a trap), and the Add axis /
+    /// Add value / Duplicate variant / Remove variant
+    /// affordances. Labels are display-truncated; the full
+    /// combination is in the status line after a switch.
+    pub(crate) fn render_variant_section(
+        &self,
+        owner: u64,
+        component: u64,
+        variant: u64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        fn short(label: &str) -> String {
+            const MAX: usize = 48;
+            if label.chars().count() <= MAX {
+                label.to_string()
+            } else {
+                let mut out: String = label.chars().take(MAX - 1).collect();
+                out.push('…');
+                out
+            }
+        }
+        let mut section = div().flex().flex_col().gap_1();
+        let Some(def) = self.doc.components.iter().find(|c| c.id == component) else {
+            return section;
+        };
+        let variant_count = def.variants.len();
+        let has_axes = !def.axes.is_empty();
+        section = section.child(self.section_label(&format!(
+            "Variant: {}",
+            short(&self.variant_label(component, variant))
+        )));
+        // One selector per axis, values stacked full-width so
+        // long value names stay readable in the narrow panel.
+        // Rendering is bounded (AXIS_SELECTOR_LIMIT axes,
+        // VARIANT_PAGE_SIZE values per axis, current value
+        // always shown): beyond that a note points at the
+        // direct variant list, which reaches every variant.
+        if let Some(current) = def.variants.iter().find(|v| v.id == variant) {
+            for (axis_idx, axis) in def.axes.iter().take(AXIS_SELECTOR_LIMIT).enumerate() {
+                let current_value = current
+                    .props
+                    .iter()
+                    .find(|(name, _)| name == &axis.name)
+                    .map(|(_, value)| value.as_str());
+                section = section.child(self.section_label(&short(&axis.name)));
+                let mut value_indices: Vec<usize> =
+                    (0..axis.values.len().min(VARIANT_PAGE_SIZE)).collect();
+                if let Some(current_idx) = axis
+                    .values
+                    .iter()
+                    .position(|value| Some(value.as_str()) == current_value)
+                {
+                    if !value_indices.contains(&current_idx) {
+                        value_indices.push(current_idx);
+                    }
+                }
+                let shown_values = value_indices.len();
+                for value_idx in value_indices {
+                    let value = &axis.values[value_idx];
+                    let active = current_value == Some(value.as_str());
+                    let btn = self.segmented(
+                        format!("variant-axis-{axis_idx}-{value_idx}"),
+                        &short(value),
+                        active,
+                        true,
+                    );
+                    let axis_name = axis.name.clone();
+                    let axis_value = value.clone();
+                    section = section.child(btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.switch_selection_axis(axis_name.clone(), axis_value.clone(), cx);
+                    })));
+                }
+                let axis_name = axis.name.clone();
+                section = section.child(
+                    self.segmented(
+                        format!("variant-add-value-{axis_idx}"),
+                        &format!("+ Add value to {}", short(&axis.name)),
+                        false,
+                        true,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.add_axis_value_selection(axis_name.clone(), cx);
+                    })),
+                );
+                if axis.values.len() > VARIANT_PAGE_SIZE {
+                    section =
+                        section.child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
+                            "+{} more values — switch via the variant list below",
+                            axis.values.len() - shown_values
+                        )));
+                }
+            }
+            if def.axes.len() > AXIS_SELECTOR_LIMIT {
+                section =
+                    section.child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
+                        "+{} more axes — switch via the variant list below",
+                        def.axes.len() - AXIS_SELECTOR_LIMIT
+                    )));
+            }
+        }
+        // Direct list of existing variants (paged window).
+        let (total, rows, page, has_more) = self.variant_list_window(owner, component, variant);
+        section = section.child(self.section_label(&format!("Variants ({total})")));
+        for (row_variant, label, is_current, is_default) in rows {
+            let text = if is_default && label != "Default" {
+                format!("{label} · default")
+            } else {
+                label
+            };
+            section = section.child(
+                self.segmented(
+                    format!("variant-{row_variant}"),
+                    &short(&text),
+                    is_current,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.switch_selection_variant(row_variant, cx);
+                })),
+            );
+        }
+        if page > 0 || has_more {
+            let start = page * VARIANT_PAGE_SIZE;
+            let shown = total.min(start + VARIANT_PAGE_SIZE) - start;
+            let prev = self.segmented("variant-prev".to_string(), "← Prev", false, page > 0);
+            let next = self.segmented("variant-next".to_string(), "Next →", false, has_more);
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(if page > 0 {
+                        prev.on_click(cx.listener(move |this, _, _, cx| {
+                            this.step_variant_page(owner, component, false, page, cx);
+                        }))
+                    } else {
+                        prev
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(format!(
+                                "Variants {}–{} of {total}",
+                                start + 1,
+                                start + shown
+                            )),
+                    )
+                    .child(if has_more {
+                        next.on_click(cx.listener(move |this, _, _, cx| {
+                            this.step_variant_page(owner, component, true, page, cx);
+                        }))
+                    } else {
+                        next
+                    }),
+            );
+        }
+        // Authoring affordances: Add axis always; Duplicate
+        // needs an axis to vary; Remove needs a remaining
+        // variant to reassign to (§9.2 last-variant rejection
+        // is also enforced in the doc op).
+        let duplicate_btn = self.segmented(
+            "duplicate-variant".to_string(),
+            "Duplicate variant",
+            false,
+            has_axes,
+        );
+        section = section.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_1()
+                .child(
+                    self.segmented("add-axis".to_string(), "Add axis", false, true)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.add_axis_selection(cx);
+                        })),
+                )
+                .child(if has_axes {
+                    duplicate_btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.duplicate_selection_variant(cx);
+                    }))
+                } else {
+                    duplicate_btn
+                }),
+        );
+        let remove_btn = self.segmented(
+            "remove-variant".to_string(),
+            "Remove this variant",
+            false,
+            variant_count > 1,
+        );
+        section = section.child(if variant_count > 1 {
+            remove_btn.on_click(cx.listener(|this, _, _, cx| {
+                this.remove_selection_variant(cx);
+            }))
+        } else {
+            remove_btn
+        });
+        section
+    }
+
     /// Instance actions (§13): Edit master / Detach / Reset
-    /// overrides / Swap to another component.
+    /// overrides / variant selectors + list (PR33) / Swap to
+    /// another component.
     pub(crate) fn render_instance_actions(
         &self,
+        owner: u64,
         component: u64,
         variant: u64,
         override_count: usize,
@@ -1033,6 +1359,9 @@ impl CraftApp {
         } else {
             reset_btn
         });
+        // Variants (§7.5/§13, PR33): axis selectors + direct
+        // variant list + authoring affordances.
+        section = section.child(self.render_variant_section(owner, component, variant, cx));
         // Bounded Swap chooser (Sol PR32): closed, this is the
         // ONE toggle control and no family name is cloned;
         // open, one page window of targets plus a pager. The
@@ -1416,6 +1745,7 @@ impl CraftApp {
                             "◈ Instance of {comp_name} · {override_count} override(s)"
                         )))
                         .child(self.render_instance_actions(
+                            sel,
                             component,
                             variant,
                             override_count,

@@ -4218,3 +4218,373 @@ fn override_targets_last_page_reuses_retained_index_across_renders(cx: &mut Test
         }
     });
 }
+
+#[gpui::test]
+fn variant_axis_duplicate_switch_remove_ui(cx: &mut TestAppContext) {
+    // PR33 §7.5/§9.2 Properties flow: Add axis -> Duplicate
+    // variant (switches onto the copy, one undo) -> axis
+    // selectors -> Add value -> missing-combination no-op ->
+    // duplicate into the new value -> Remove variant
+    // (reassigns, one undo) -> last variant rejected.
+    let (doc, frame, _label) = component_doc();
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, _window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let comp = app.doc.components[0].id;
+        let first_variant = app.doc.components[0].default_variant;
+
+        // Text override on the instance: it must survive every
+        // switch between duplicated variants (keys preserved).
+        let label_cache = app.doc.find(frame).unwrap().children[0].id;
+        app.select_cache_node(label_cache, cx);
+        assert!(app.apply_cache_override(OverrideValue::Text("Save".into()), "Text"));
+        app.selection = vec![frame];
+        let mut depth = app.history.undo_depth();
+
+        // Add axis: existing variant reads Value 1.
+        app.add_axis_selection(cx);
+        assert_eq!(
+            app.history.undo_depth(),
+            depth + 1,
+            "one undo: {}",
+            app.status
+        );
+        depth += 1;
+        assert_eq!(app.doc.components[0].axes.len(), 1);
+        assert_eq!(app.doc.components[0].axes[0].name, "Axis 1");
+        assert_eq!(
+            app.doc.components[0].variants[0].props,
+            vec![("Axis 1".to_string(), "Value 1".to_string())]
+        );
+        assert!(app.status.contains("Axis 'Axis 1' added"), "{}", app.status);
+
+        // Duplicate variant: copy created AND selected, still
+        // one undo step for both halves, override kept.
+        app.duplicate_selection_variant(cx);
+        assert_eq!(
+            app.history.undo_depth(),
+            depth + 1,
+            "one undo: {}",
+            app.status
+        );
+        depth += 1;
+        assert_eq!(app.doc.components[0].variants.len(), 2);
+        let second_variant = app
+            .doc
+            .find(frame)
+            .unwrap()
+            .instance
+            .as_ref()
+            .unwrap()
+            .variant;
+        assert_ne!(second_variant, first_variant, "switched onto the copy");
+        assert_eq!(app.variant_label(comp, second_variant), "Axis 1: Value 2");
+        assert_eq!(app.doc.find(frame).unwrap().children[0].text, "Save");
+        assert!(
+            app.status.contains("duplicated and selected"),
+            "{}",
+            app.status
+        );
+        assert_eq!(app.selection, vec![frame]);
+
+        // Axis selector back to Value 1, then Value 2 again;
+        // re-clicking the current value is a no-op.
+        app.switch_selection_axis("Axis 1".to_string(), "Value 1".to_string(), cx);
+        assert_eq!(app.history.undo_depth(), depth + 1);
+        depth += 1;
+        assert_eq!(
+            app.doc
+                .find(frame)
+                .unwrap()
+                .instance
+                .as_ref()
+                .unwrap()
+                .variant,
+            first_variant
+        );
+        assert_eq!(app.doc.find(frame).unwrap().children[0].text, "Save");
+        app.switch_selection_axis("Axis 1".to_string(), "Value 2".to_string(), cx);
+        assert_eq!(app.history.undo_depth(), depth + 1);
+        depth += 1;
+        app.switch_selection_axis("Axis 1".to_string(), "Value 2".to_string(), cx);
+        assert_eq!(app.history.undo_depth(), depth, "same value: no history");
+        assert!(
+            app.status.contains("Already on that variant"),
+            "{}",
+            app.status
+        );
+
+        // Add value creates no variant; switching to it is the
+        // §7.5 missing-combination no-op (status, no history).
+        app.add_axis_value_selection("Axis 1".to_string(), cx);
+        assert_eq!(app.history.undo_depth(), depth + 1);
+        depth += 1;
+        assert_eq!(
+            app.doc.components[0].variants.len(),
+            2,
+            "no variant created"
+        );
+        assert_eq!(app.doc.components[0].axes[0].values.len(), 3);
+        let before = app.doc.clone();
+        app.switch_selection_axis("Axis 1".to_string(), "Value 3".to_string(), cx);
+        assert_eq!(app.history.undo_depth(), depth, "missing combo: no history");
+        assert_eq!(app.doc, before, "missing combo mutates nothing");
+        assert!(
+            app.status.contains("No variant with Axis 1: Value 3"),
+            "{}",
+            app.status
+        );
+
+        // Duplicate now materializes Value 3 and selects it.
+        app.duplicate_selection_variant(cx);
+        assert_eq!(app.history.undo_depth(), depth + 1);
+        depth += 1;
+        assert_eq!(app.doc.components[0].variants.len(), 3);
+        let third_variant = app
+            .doc
+            .find(frame)
+            .unwrap()
+            .instance
+            .as_ref()
+            .unwrap()
+            .variant;
+        assert_eq!(app.variant_label(comp, third_variant), "Axis 1: Value 3");
+
+        // Remove this variant: instance reassigns to the
+        // earliest remaining (Value 1), one undo; undo/redo
+        // restore/remove it exactly.
+        app.remove_selection_variant(cx);
+        assert_eq!(
+            app.history.undo_depth(),
+            depth + 1,
+            "one undo: {}",
+            app.status
+        );
+        depth += 1;
+        assert_eq!(app.doc.components[0].variants.len(), 2);
+        assert_eq!(
+            app.doc
+                .find(frame)
+                .unwrap()
+                .instance
+                .as_ref()
+                .unwrap()
+                .variant,
+            first_variant,
+            "reassigned to earliest remaining"
+        );
+        assert!(app.status.contains("removed"), "{}", app.status);
+        assert!(
+            app.status.contains("1 instance(s) reassigned"),
+            "{}",
+            app.status
+        );
+        app.undo(cx);
+        assert_eq!(
+            app.doc.components[0].variants.len(),
+            3,
+            "undo restores variant"
+        );
+        assert_eq!(
+            app.doc
+                .find(frame)
+                .unwrap()
+                .instance
+                .as_ref()
+                .unwrap()
+                .variant,
+            third_variant
+        );
+        app.redo(cx);
+        assert_eq!(
+            app.doc.components[0].variants.len(),
+            2,
+            "redo removes again"
+        );
+        assert_eq!(app.history.undo_depth(), depth);
+
+        // Remove down to one variant, then the last is refused.
+        app.selection = vec![frame];
+        app.remove_selection_variant(cx);
+        assert_eq!(app.doc.components[0].variants.len(), 1);
+        assert_eq!(
+            app.doc
+                .find(frame)
+                .unwrap()
+                .instance
+                .as_ref()
+                .unwrap()
+                .variant,
+            second_variant
+        );
+        assert_eq!(
+            app.doc.components[0].default_variant, second_variant,
+            "earliest remaining became default"
+        );
+        let depth = app.history.undo_depth();
+        let before = app.doc.clone();
+        app.remove_selection_variant(cx);
+        assert_eq!(app.history.undo_depth(), depth, "last variant: no history");
+        assert_eq!(app.doc, before);
+        assert!(
+            app.status.contains("Cannot remove the only variant"),
+            "{}",
+            app.status
+        );
+    });
+}
+
+#[gpui::test]
+fn variant_switch_dropped_override_status_ui(cx: &mut TestAppContext) {
+    // §7.5 at the app boundary: switching to a variant whose
+    // tree no longer carries the override target drops the
+    // override and surfaces the count in the status line.
+    let (doc, frame, _label) = component_doc();
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, _window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let comp = app.doc.components[0].id;
+        let first_variant = app.doc.components[0].default_variant;
+        app.add_axis_selection(cx);
+        app.duplicate_selection_variant(cx);
+        let second_variant = app
+            .doc
+            .find(frame)
+            .unwrap()
+            .instance
+            .as_ref()
+            .unwrap()
+            .variant;
+        assert_ne!(second_variant, first_variant);
+
+        // Back on Value 1 with a text override; delete the
+        // label from the Value 2 master tree directly (the
+        // master-edit op), so the override cannot resolve
+        // there.
+        app.switch_selection_variant(first_variant, cx);
+        let label_cache = app.doc.find(frame).unwrap().children[0].id;
+        app.select_cache_node(label_cache, cx);
+        assert!(app.apply_cache_override(OverrideValue::Text("Save".into()), "Text"));
+        app.selection = vec![frame];
+        let second_label = app.doc.components[0]
+            .variants
+            .iter()
+            .find(|v| v.id == second_variant)
+            .unwrap()
+            .root
+            .children[0]
+            .id;
+        assert_eq!(
+            app.doc
+                .master_delete_nodes(comp, second_variant, &[second_label]),
+            MasterEditOutcome::Changed { pruned: 0 },
+            "instance is on Value 1: its override is not pruned yet"
+        );
+
+        let depth = app.history.undo_depth();
+        app.switch_selection_variant(second_variant, cx);
+        assert_eq!(app.history.undo_depth(), depth + 1, "one undo");
+        assert!(
+            app.status.contains("1 override(s) dropped"),
+            "{}",
+            app.status
+        );
+        let inst = app.doc.find(frame).unwrap().instance.as_ref().unwrap();
+        assert_eq!(inst.variant, second_variant);
+        assert!(inst.overrides.is_empty(), "override dropped on switch");
+        assert!(
+            app.doc.find(frame).unwrap().children.is_empty(),
+            "Value 2 cache has no label"
+        );
+        app.undo(cx);
+        assert_eq!(
+            app.doc
+                .find(frame)
+                .unwrap()
+                .instance
+                .as_ref()
+                .unwrap()
+                .variant,
+            first_variant,
+            "undo restores the pre-switch variant"
+        );
+        assert_eq!(app.doc.find(frame).unwrap().children[0].text, "Save");
+    });
+}
+
+#[gpui::test]
+fn variant_list_window_bounded_paged_and_reset_on_selection(cx: &mut TestAppContext) {
+    // PR33 bounded rendering: the direct variant list builds
+    // one page window however many variants exist, Prev/Next
+    // move that window, and leaving the instance resets the
+    // page so it never resurrects for another selection.
+    use crate::panels::properties::VARIANT_PAGE_SIZE;
+    let (doc, frame, _label) = component_doc();
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, _window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let comp = app.doc.components[0].id;
+        let first_variant = app.doc.components[0].default_variant;
+        app.add_axis_selection(cx);
+        app.duplicate_selection_variant(cx);
+        // Grow to 27 variants through the doc ops directly.
+        for n in 3..=27 {
+            assert_eq!(
+                app.doc
+                    .add_axis_value(comp, "Axis 1", &format!("Value {n}")),
+                AddAxisValueOutcome::Added
+            );
+            assert!(matches!(
+                app.doc.duplicate_variant(
+                    comp,
+                    first_variant,
+                    &[("Axis 1".to_string(), format!("Value {n}"))],
+                ),
+                DuplicateVariantOutcome::Duplicated { .. }
+            ));
+        }
+        assert_eq!(app.doc.components[0].variants.len(), 27);
+        app.selection = vec![frame];
+        let current = app
+            .doc
+            .find(frame)
+            .unwrap()
+            .instance
+            .as_ref()
+            .unwrap()
+            .variant;
+
+        let (total, rows, page, has_more) = app.variant_list_window(frame, comp, current);
+        assert_eq!(
+            (total, rows.len(), page, has_more),
+            (27, VARIANT_PAGE_SIZE, 0, true)
+        );
+        assert!(rows.iter().any(|(_, _, is_current, _)| *is_current));
+        assert!(rows.iter().any(|(_, _, _, is_default)| *is_default));
+
+        app.step_variant_page(frame, comp, true, page, cx);
+        let (total, rows, page, has_more) = app.variant_list_window(frame, comp, current);
+        assert_eq!((total, rows.len(), page, has_more), (27, 7, 1, false));
+
+        // Rendering Properties with the deep page keeps it
+        // (same owner/component), switching variant keeps it
+        // too, but deselecting resets it.
+        let _ = app.render_properties(cx);
+        assert_eq!(app.variant_list_window(frame, comp, current).2, 1);
+        app.selection = Vec::new();
+        let _ = app.render_properties(cx);
+        app.selection = vec![frame];
+        let _ = app.render_properties(cx);
+        assert_eq!(
+            app.variant_list_window(frame, comp, current).2,
+            0,
+            "page reset after leaving the instance"
+        );
+    });
+}

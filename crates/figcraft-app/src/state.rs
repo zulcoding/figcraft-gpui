@@ -396,6 +396,19 @@ pub(crate) struct CraftApp {
     pub(crate) swap_picker_open: bool,
     /// Swap-target page index while `swap_picker_open`.
     pub(crate) swap_page_idx: usize,
+    /// Properties variant-list pagination (PR33): the
+    /// `(owner, component)` the page index below belongs to.
+    /// Keyed without the variant — switching variant under the
+    /// same owner keeps the list page (the user is browsing
+    /// this component's variants), while selecting another
+    /// instance/component or entering master-edit resets it in
+    /// `sync_override_pagination`, so a deep page never
+    /// resurrects for a different instance.
+    pub(crate) variant_page_key: Option<(u64, u64)>,
+    /// Variant-list page index for `variant_page_key`
+    /// (0 = first page). Prev/Next move the ONE rendered
+    /// window; earlier pages are never retained.
+    pub(crate) variant_page_idx: usize,
 }
 
 /// GPUI-backed text measurer (RFC §7): shaped line width with the
@@ -539,6 +552,8 @@ impl CraftApp {
             override_target_index: OverrideTargetIndex::new(),
             swap_picker_open: false,
             swap_page_idx: 0,
+            variant_page_key: None,
+            variant_page_idx: 0,
         }
     }
 

@@ -847,6 +847,457 @@ impl CraftApp {
         cx.notify();
     }
 
+    // -- Variants (RFC 0002 §7.5/§9.2, PR33) --------------------------
+    // Properties instance actions: one selector per axis, the
+    // direct list of existing variants, Add axis / Add value /
+    // Duplicate variant / Remove variant. Every action finishes
+    // any inline edit first, flushes the active field, commits
+    // through the doc transaction (its ONE snapshot becomes the
+    // history entry after the measured relayout, swap pattern),
+    // and records no history for a no-op/refusal — a missing
+    // axis combination is a status-only no-op (§7.5).
+
+    /// Shared gate for variant actions: the selected canvas
+    /// instance owner plus its `(component, variant)`, or a
+    /// status-only refusal. Definition edits from Properties
+    /// happen on the canvas; inside master-edit the variant
+    /// being edited is the target, not the canvas selection.
+    fn variant_action_target(&mut self, cx: &mut Context<Self>) -> Option<(u64, u64, u64)> {
+        if !self.finish_inline_edit(cx) {
+            return None;
+        }
+        self.flush_active_field();
+        if self.in_master() {
+            self.status = "Exit master edit to change variants".to_string();
+            cx.notify();
+            return None;
+        }
+        let Some(owner) = self.selected_instance_owner() else {
+            self.status = "Select an instance to change its variant".to_string();
+            cx.notify();
+            return None;
+        };
+        let Some((component, variant)) = self
+            .doc
+            .find(owner)
+            .and_then(|n| n.instance.as_ref())
+            .map(|inst| (inst.component, inst.variant))
+        else {
+            self.status = "Select an instance to change its variant".to_string();
+            cx.notify();
+            return None;
+        };
+        Some((owner, component, variant))
+    }
+
+    /// Commit a variant edit whose doc transaction already
+    /// succeeded: measured relayout first, then the ONE
+    /// transaction snapshot becomes the single history entry;
+    /// a refused relayout restores the snapshot exactly and
+    /// records nothing (swap pattern).
+    fn commit_variant_edit(
+        &mut self,
+        owner: u64,
+        snapshot: Document,
+        status: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.relayout(cx) {
+            self.history.push_snapshot(snapshot);
+            self.selection = vec![owner];
+            self.status = status;
+            true
+        } else {
+            self.doc = snapshot;
+            self.status = "Variant edit refused: resolve failed".to_string();
+            false
+        }
+    }
+
+    /// Direct variant-list switch (§7.5): overrides that still
+    /// resolve in the target variant are kept, the dropped
+    /// count is surfaced.
+    pub(crate) fn switch_selection_variant(&mut self, variant: u64, cx: &mut Context<Self>) {
+        let Some((owner, component, _)) = self.variant_action_target(cx) else {
+            return;
+        };
+        let result = self.doc.switch_variant_with_snapshot(owner, variant);
+        self.apply_variant_switch(owner, component, result, cx);
+        cx.notify();
+    }
+
+    /// Axis-selector switch (§7.5): an exact combination that
+    /// does not exist is a status-only no-op; the direct
+    /// variant list below the selectors always reaches every
+    /// existing variant, so sparse combinations are no trap.
+    pub(crate) fn switch_selection_axis(
+        &mut self,
+        axis: String,
+        value: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((owner, component, _)) = self.variant_action_target(cx) else {
+            return;
+        };
+        let result = self
+            .doc
+            .switch_variant_axis_with_snapshot(owner, &axis, &value);
+        if result.0 == SwitchVariantOutcome::MissingCombo {
+            self.status = format!(
+                "No variant with {axis}: {value} in this combination — \
+                 choose an existing variant below"
+            );
+            cx.notify();
+            return;
+        }
+        self.apply_variant_switch(owner, component, result, cx);
+        cx.notify();
+    }
+
+    fn apply_variant_switch(
+        &mut self,
+        owner: u64,
+        component: u64,
+        result: (SwitchVariantOutcome, Option<Document>),
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            (SwitchVariantOutcome::Switched { dropped }, Some(snapshot)) => {
+                let variant = self
+                    .doc
+                    .find(owner)
+                    .and_then(|n| n.instance.as_ref())
+                    .map(|inst| inst.variant)
+                    .unwrap_or(0);
+                let status = format!(
+                    "Variant: {}{}",
+                    self.variant_label(component, variant),
+                    if dropped > 0 {
+                        format!(" — {dropped} override(s) dropped")
+                    } else {
+                        String::new()
+                    }
+                );
+                self.commit_variant_edit(owner, snapshot, status, cx);
+            }
+            (SwitchVariantOutcome::Unchanged, _) => {
+                self.status = "Already on that variant".to_string();
+            }
+            (SwitchVariantOutcome::MissingCombo, _) => {
+                self.status =
+                    "That variant combination does not exist — choose an existing variant below"
+                        .to_string();
+            }
+            // `Switched` without its snapshot cannot happen
+            // (the doc transaction always returns it); treat it
+            // as a refusal rather than record no history for a
+            // committed switch.
+            (SwitchVariantOutcome::Switched { .. }, None) | (SwitchVariantOutcome::Refused, _) => {
+                self.status =
+                    "Variant switch refused: component caps or unknown variant".to_string();
+            }
+        }
+    }
+
+    /// Add axis (Properties affordance): the axis is named
+    /// `Axis N` (first unused N) with values `Value 1` /
+    /// `Value 2`, so the flow is immediately usable — existing
+    /// variants read `Value 1`, Duplicate variant creates the
+    /// `Value 2` combination and selects it, Edit master
+    /// restyles it. Renaming axes/values is not in v1 scope.
+    pub(crate) fn add_axis_selection(&mut self, cx: &mut Context<Self>) {
+        let Some((owner, component, _)) = self.variant_action_target(cx) else {
+            return;
+        };
+        let Some(name) = self
+            .doc
+            .components
+            .iter()
+            .find(|c| c.id == component)
+            .map(|def| {
+                let mut n = def.axes.len() + 1;
+                loop {
+                    let candidate = format!("Axis {n}");
+                    if def.axes.iter().all(|axis| axis.name != candidate) {
+                        break candidate;
+                    }
+                    n += 1;
+                }
+            })
+        else {
+            self.status = "Component no longer exists".to_string();
+            cx.notify();
+            return;
+        };
+        let values = vec!["Value 1".to_string(), "Value 2".to_string()];
+        match self.doc.add_axis_with_snapshot(component, &name, &values) {
+            (AddAxisOutcome::Added, Some(snapshot)) => {
+                let status = format!(
+                    "Axis '{name}' added — existing variants are 'Value 1'; \
+                     Duplicate variant creates 'Value 2'"
+                );
+                self.commit_variant_edit(owner, snapshot, status, cx);
+            }
+            (AddAxisOutcome::Collision, _) => {
+                self.status = format!("Axis '{name}' already exists");
+            }
+            (AddAxisOutcome::Added, None)
+            | (AddAxisOutcome::Invalid, _)
+            | (AddAxisOutcome::NotFound, _)
+            | (AddAxisOutcome::Refused, _) => {
+                self.status = "Add axis refused: component caps or unknown component".to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Add value to one axis (Properties affordance): appends
+    /// `Value N` (first unused N on that axis). Creates no
+    /// variant by itself (§9.2); Duplicate variant then
+    /// materializes a combination using it.
+    pub(crate) fn add_axis_value_selection(&mut self, axis: String, cx: &mut Context<Self>) {
+        let Some((owner, component, _)) = self.variant_action_target(cx) else {
+            return;
+        };
+        let Some(value) = self
+            .doc
+            .components
+            .iter()
+            .find(|c| c.id == component)
+            .and_then(|def| def.axes.iter().find(|a| a.name == axis))
+            .map(|axis_def| {
+                let mut n = axis_def.values.len() + 1;
+                loop {
+                    let candidate = format!("Value {n}");
+                    if axis_def.values.iter().all(|v| v != &candidate) {
+                        break candidate;
+                    }
+                    n += 1;
+                }
+            })
+        else {
+            self.status = "Axis no longer exists".to_string();
+            cx.notify();
+            return;
+        };
+        match self
+            .doc
+            .add_axis_value_with_snapshot(component, &axis, &value)
+        {
+            (AddAxisValueOutcome::Added, Some(snapshot)) => {
+                let status = format!(
+                    "Value '{value}' added to {axis} — Duplicate variant \
+                     creates a variant using it"
+                );
+                self.commit_variant_edit(owner, snapshot, status, cx);
+            }
+            (AddAxisValueOutcome::Duplicate, _) => {
+                self.status = format!("{axis} already has value '{value}'");
+            }
+            (AddAxisValueOutcome::Added, None)
+            | (AddAxisValueOutcome::Invalid, _)
+            | (AddAxisValueOutcome::NotFound, _)
+            | (AddAxisValueOutcome::Refused, _) => {
+                self.status = "Add value refused: component caps or unknown axis".to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Duplicate the selected instance's variant under the next
+    /// unused combination reachable by changing one axis value,
+    /// and switch the instance to the copy — one undo step for
+    /// both halves (the duplicate's snapshot is the history
+    /// entry; the intermediate switch snapshot is dropped, and
+    /// any failure restores the pre-duplicate document). Keys
+    /// are preserved, so the switch drops no overrides; Edit
+    /// master then restyles the new variant. With no axes, or
+    /// every one-axis combination taken, this is a status-only
+    /// no-op pointing at Add axis / Add value.
+    pub(crate) fn duplicate_selection_variant(&mut self, cx: &mut Context<Self>) {
+        let Some((owner, component, variant)) = self.variant_action_target(cx) else {
+            return;
+        };
+        let Some(candidate) = self.next_unused_variant_combo(component, variant) else {
+            self.status = if self
+                .doc
+                .components
+                .iter()
+                .find(|c| c.id == component)
+                .map(|def| def.axes.is_empty())
+                .unwrap_or(true)
+            {
+                "Add an axis first — a variant needs a new combination to duplicate into"
+                    .to_string()
+            } else {
+                "Every one-axis combination already exists — add a value or an axis first"
+                    .to_string()
+            };
+            cx.notify();
+            return;
+        };
+        let (outcome, snapshot) = self
+            .doc
+            .duplicate_variant_with_snapshot(component, variant, &candidate);
+        let (
+            DuplicateVariantOutcome::Duplicated {
+                variant: new_variant,
+            },
+            Some(snapshot),
+        ) = (outcome, snapshot)
+        else {
+            self.status = match outcome {
+                DuplicateVariantOutcome::DuplicateCombo => {
+                    "That variant combination already exists".to_string()
+                }
+                _ => "Duplicate variant refused: component caps or allocator".to_string(),
+            };
+            cx.notify();
+            return;
+        };
+        // Switch onto the copy inside the same undo step. The
+        // copy shares the source tree's keys, so this drops no
+        // overrides; if it somehow refuses, the whole action
+        // rolls back to the pre-duplicate snapshot.
+        match self.doc.switch_variant_with_snapshot(owner, new_variant) {
+            (SwitchVariantOutcome::Switched { dropped }, Some(_intermediate)) => {
+                let total = self
+                    .doc
+                    .components
+                    .iter()
+                    .find(|c| c.id == component)
+                    .map(|def| def.variants.len())
+                    .unwrap_or(1);
+                let status = format!(
+                    "Variant duplicated and selected: {}{} — Edit master to restyle it",
+                    self.variant_label(component, new_variant),
+                    if dropped > 0 {
+                        format!(" — {dropped} override(s) dropped")
+                    } else {
+                        String::new()
+                    }
+                );
+                if self.commit_variant_edit(owner, snapshot, status, cx) {
+                    // Show the new variant: it was appended, so
+                    // page the direct list to its window.
+                    self.variant_page_key = Some((owner, component));
+                    self.variant_page_idx =
+                        (total - 1) / crate::panels::properties::VARIANT_PAGE_SIZE;
+                }
+            }
+            _ => {
+                self.doc = snapshot;
+                self.status = "Duplicate variant refused: switch to the copy failed".to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Next unused prop combination reachable from `variant` by
+    /// changing exactly one axis value, in axis-declaration /
+    /// value order. Bounded by axes × values candidate checks
+    /// against one hash set of existing canonical combinations;
+    /// computed on click only, never per render. `None` when
+    /// there are no axes or every one-axis neighbour exists
+    /// (multi-axis combinations remain reachable by duplicating
+    /// from a nearer variant, or after Add value / Add axis).
+    fn next_unused_variant_combo(
+        &self,
+        component: u64,
+        variant: u64,
+    ) -> Option<Vec<(String, String)>> {
+        let def = self.doc.components.iter().find(|c| c.id == component)?;
+        if def.axes.is_empty() {
+            return None;
+        }
+        let current = def.variants.iter().find(|v| v.id == variant)?;
+        let canonical = |props: &[(String, String)]| -> Option<Vec<(String, String)>> {
+            let mut out = Vec::with_capacity(def.axes.len());
+            for axis in &def.axes {
+                let value = props
+                    .iter()
+                    .find(|(name, _)| name == &axis.name)
+                    .map(|(_, value)| value.clone())?;
+                out.push((axis.name.clone(), value));
+            }
+            Some(out)
+        };
+        let current = canonical(&current.props)?;
+        let existing: HashSet<Vec<(String, String)>> = def
+            .variants
+            .iter()
+            .filter_map(|v| canonical(&v.props))
+            .collect();
+        for (axis_idx, axis) in def.axes.iter().enumerate() {
+            for value in &axis.values {
+                if *value == current[axis_idx].1 {
+                    continue;
+                }
+                let mut candidate = current.clone();
+                candidate[axis_idx].1 = value.clone();
+                if !existing.contains(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    /// Remove the selected instance's variant (§9.2): instances
+    /// referencing it (this one included) reassign to the
+    /// earliest remaining variant in the same undo step,
+    /// dropped overrides surfaced. The last variant cannot be
+    /// removed.
+    pub(crate) fn remove_selection_variant(&mut self, cx: &mut Context<Self>) {
+        let Some((owner, component, variant)) = self.variant_action_target(cx) else {
+            return;
+        };
+        let removed_label = self.variant_label(component, variant);
+        match self.doc.remove_variant_with_snapshot(component, variant) {
+            (
+                RemoveVariantOutcome::Removed {
+                    reassigned,
+                    dropped,
+                    ..
+                },
+                Some(snapshot),
+            ) => {
+                let target = self
+                    .doc
+                    .find(owner)
+                    .and_then(|n| n.instance.as_ref())
+                    .map(|inst| inst.variant)
+                    .unwrap_or(0);
+                let status = format!(
+                    "Variant {removed_label} removed — {reassigned} instance(s) \
+                     reassigned to {}{}",
+                    self.variant_label(component, target),
+                    if dropped > 0 {
+                        format!(", {dropped} override(s) dropped")
+                    } else {
+                        String::new()
+                    }
+                );
+                if self.commit_variant_edit(owner, snapshot, status, cx) {
+                    // A master-edit stack level may have targeted
+                    // the removed variant (§9.1 reconciliation).
+                    self.reconcile_editor_state();
+                }
+            }
+            (RemoveVariantOutcome::LastVariant, _) => {
+                self.status =
+                    "Cannot remove the only variant — delete the component instead".to_string();
+            }
+            (RemoveVariantOutcome::Removed { .. }, None)
+            | (RemoveVariantOutcome::NotFound, _)
+            | (RemoveVariantOutcome::Refused, _) => {
+                self.status =
+                    "Remove variant refused: component caps or unknown variant".to_string();
+            }
+        }
+        cx.notify();
+    }
+
     /// The authored canvas instance the current single selection
     /// belongs to: itself when an instance is selected, its
     /// outermost owner when a cache node is selected.

@@ -17,7 +17,7 @@ use crate::edit::reorder_siblings;
 use crate::{
     Align, ApproxTextMeasurer, AutoLayout, AxisSizing, Color, ComponentDef, Distribute, Document,
     LayoutSizing, Node, NodeKind, Override, OverrideKind, OverrideSegment, OverrideValue, Point,
-    Rect, RectAxis, SizeMode, TextMeasurer, ZOrder,
+    Rect, RectAxis, SizeMode, TextMeasurer, Variant, VariantAxis, ZOrder,
 };
 
 /// Outcome of [`Document::rename_component`].
@@ -3505,12 +3505,656 @@ impl Document {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Variants: axes, duplicate, switch, remove (RFC 0002 §7.5, §9.2, PR33).
+//
+// Same transactional shape as overrides/swap: preflight without
+// cloning, mutate against ONE backup snapshot, validate the whole
+// document against the §6.2 caps and resolve; refusal restores the
+// exact prior document (allocators included) and retains no
+// snapshot, commit hands the snapshot to the caller as its history
+// entry. Combination identity is order-independent: `props` are
+// canonicalized sorted by axis declaration order before comparison
+// or storage (§9.2).
+// ---------------------------------------------------------------------------
+
+/// Outcome of [`Document::add_axis`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AddAxisOutcome {
+    /// Axis appended; every existing variant carries its first
+    /// value (§9.2).
+    Added,
+    /// An axis with this name already exists on the component.
+    Collision,
+    /// Empty/over-long/control-character name or value, no values,
+    /// or duplicate values.
+    Invalid,
+    NotFound,
+    /// Caps/validation refused the tentative document.
+    Refused,
+}
+
+/// Outcome of [`Document::add_axis_value`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AddAxisValueOutcome {
+    /// Value appended to the axis; no variants are created by
+    /// itself (§9.2) — the new combination exists only once a
+    /// variant is duplicated under it.
+    Added,
+    /// The axis already carries this value; nothing mutated.
+    Duplicate,
+    /// Empty/over-long/control-character value.
+    Invalid,
+    /// Unknown component or axis.
+    NotFound,
+    Refused,
+}
+
+/// Outcome of [`Document::duplicate_variant`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DuplicateVariantOutcome {
+    /// New variant appended with this id: tree copied, template
+    /// keys preserved, fresh node ids (§6.1/§9.2). The default
+    /// variant is unchanged.
+    Duplicated {
+        variant: u64,
+    },
+    /// A variant already carries this prop combination
+    /// (order-independent, §9.2); nothing mutated.
+    DuplicateCombo,
+    /// Props do not name exactly one known value per axis.
+    Invalid,
+    /// Unknown component or source variant.
+    NotFound,
+    Refused,
+}
+
+/// Outcome of [`Document::switch_variant`] /
+/// [`Document::switch_variant_axis`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SwitchVariantOutcome {
+    /// Instance now references the target variant; `dropped`
+    /// overrides whose path no longer resolves, or whose value
+    /// kind is invalid for the target there, were discarded
+    /// (§7.5). Instance placement, name, and sizing intent are
+    /// preserved — a Fixed instance stays its size, a Hug
+    /// instance re-hugs to the new variant.
+    Switched { dropped: usize },
+    /// Already on that variant / axis value; nothing mutated.
+    Unchanged,
+    /// Axis change resolves to a prop combination with no
+    /// existing variant: a no-op (§7.5 — v1 never synthesizes a
+    /// missing variant or nearest-matches). Nothing mutated;
+    /// every existing variant stays reachable via the direct
+    /// variant list.
+    MissingCombo,
+    /// Not a canvas instance, unknown variant/axis/value, a
+    /// variant of another component, or caps refused.
+    Refused,
+}
+
+/// Outcome of [`Document::remove_variant`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RemoveVariantOutcome {
+    /// Variant removed in one transaction: `reassigned`
+    /// authored instances (canvas plus inside other masters)
+    /// that referenced it now reference the earliest remaining
+    /// variant, with override filtering per §7.5 (`dropped`
+    /// overrides pruned by the §7.4 closure, transitive outer
+    /// overrides included). If the removed variant was the
+    /// default, that earliest remaining variant became the
+    /// default before reassignment (§9.2), so reassigned
+    /// instances land on the new default; `default_variant` is
+    /// the component's default after removal.
+    Removed {
+        reassigned: usize,
+        dropped: usize,
+        default_variant: u64,
+    },
+    /// The component's only variant: rejected (§9.2 — delete the
+    /// component instead). Nothing mutated.
+    LastVariant,
+    NotFound,
+    Refused,
+}
+
+/// Axis name/value domain, shared with component rename: trimmed,
+/// non-empty, at most 200 chars, no control characters.
+fn valid_variant_label(label: &str) -> Option<String> {
+    let label = label.trim();
+    if label.is_empty() || label.chars().count() > 200 || label.chars().any(|c| c.is_control()) {
+        None
+    } else {
+        Some(label.to_string())
+    }
+}
+
+/// Canonical form of a prop combination (§9.2): exactly one entry
+/// per axis, every value known on its axis, sorted by axis
+/// declaration order. `None` for a missing/duplicated/unknown
+/// axis or an unknown value. Two combinations are the same
+/// combination iff their canonical forms are equal, however the
+/// caller ordered the input.
+fn canonical_props(
+    axes: &[VariantAxis],
+    props: &[(String, String)],
+) -> Option<Vec<(String, String)>> {
+    if props.len() != axes.len() {
+        return None;
+    }
+    let mut canonical = Vec::with_capacity(axes.len());
+    for axis in axes {
+        let mut entries = props.iter().filter(|(name, _)| name == &axis.name);
+        let (_, value) = entries.next()?;
+        if entries.next().is_some() || !axis.values.contains(value) {
+            return None;
+        }
+        canonical.push((axis.name.clone(), value.clone()));
+    }
+    Some(canonical)
+}
+
+/// Fresh node ids for a duplicated variant tree, preorder,
+/// template keys and instance refs preserved (§6.1). Every node
+/// in the cloned tree is renumbered, nested instance nodes
+/// included; their stored children are empty by invariant, so
+/// this never renumbers expansion cache as authored intent.
+/// `false` at allocator exhaustion (caller rolls back).
+fn fresh_tree_ids(node: &mut Node, next_id: &mut u64) -> bool {
+    let Some(id) = alloc_id(next_id) else {
+        return false;
+    };
+    node.id = id;
+    node.children
+        .iter_mut()
+        .all(|child| fresh_tree_ids(child, next_id))
+}
+
+/// Reassign authored canvas instances of `(component, from)` to
+/// variant `to`, returning how many moved. Cache descendants are
+/// expansion, never authored references, so traversal stops at
+/// instance boundaries.
+fn reassign_canvas_variant(nodes: &mut [Node], component: u64, from: u64, to: u64) -> usize {
+    let mut moved = 0;
+    for node in nodes {
+        match &mut node.instance {
+            Some(inst) => {
+                if inst.component == component && inst.variant == from {
+                    inst.variant = to;
+                    moved += 1;
+                }
+            }
+            None => moved += reassign_canvas_variant(&mut node.children, component, from, to),
+        }
+    }
+    moved
+}
+
+/// [`reassign_canvas_variant`] for one authored master tree.
+fn reassign_authored_variant(root: &mut Node, component: u64, from: u64, to: u64) -> usize {
+    match &mut root.instance {
+        Some(inst) => {
+            if inst.component == component && inst.variant == from {
+                inst.variant = to;
+                1
+            } else {
+                0
+            }
+        }
+        None => root
+            .children
+            .iter_mut()
+            .map(|child| reassign_authored_variant(child, component, from, to))
+            .sum(),
+    }
+}
+
+impl Document {
+    /// Finish a variant transaction: validate + resolve the
+    /// mutated document, handing the ONE backup snapshot to the
+    /// caller on commit (its history entry, and the restore
+    /// point if the caller's measured relayout then refuses —
+    /// the swap pattern), or restore it exactly on refusal.
+    /// The authored revision is invalidated on commit: variant
+    /// identity/labels changed under any retained override
+    /// window, even when the edited variant is not selected.
+    fn finish_variant_transaction<T>(
+        &mut self,
+        backup: Document,
+        committed: T,
+        refused: T,
+    ) -> (T, Option<Document>) {
+        if validate_component_document(self).is_ok() && self.resolve() {
+            self.invalidate_authored_revision();
+            (committed, Some(backup))
+        } else {
+            *self = backup;
+            (refused, None)
+        }
+    }
+
+    /// Add a variant axis (§9.2): every existing variant gains
+    /// the axis's first value, props re-canonicalized in axis
+    /// order. Names/values are trimmed and validated like a
+    /// component rename; a duplicate axis name is a collision,
+    /// never suffixed.
+    pub fn add_axis(&mut self, component: u64, name: &str, values: &[String]) -> AddAxisOutcome {
+        self.add_axis_with_snapshot(component, name, values).0
+    }
+
+    /// [`Document::add_axis`] returning the ONE transaction
+    /// snapshot on `Added` (see
+    /// [`Document::swap_component_with_snapshot`]).
+    pub fn add_axis_with_snapshot(
+        &mut self,
+        component: u64,
+        name: &str,
+        values: &[String],
+    ) -> (AddAxisOutcome, Option<Document>) {
+        let Some(name) = valid_variant_label(name) else {
+            return (AddAxisOutcome::Invalid, None);
+        };
+        let mut clean_values: Vec<String> = Vec::with_capacity(values.len());
+        for value in values {
+            let Some(value) = valid_variant_label(value) else {
+                return (AddAxisOutcome::Invalid, None);
+            };
+            if clean_values.contains(&value) {
+                return (AddAxisOutcome::Invalid, None);
+            }
+            clean_values.push(value);
+        }
+        if clean_values.is_empty() {
+            return (AddAxisOutcome::Invalid, None);
+        }
+        let Some(def) = find_component(&self.components, component) else {
+            return (AddAxisOutcome::NotFound, None);
+        };
+        if def.axes.iter().any(|axis| axis.name == name) {
+            return (AddAxisOutcome::Collision, None);
+        }
+        let first = clean_values[0].clone();
+        let backup = self.clone();
+        if let Some(def) = self.components.iter_mut().find(|c| c.id == component) {
+            def.axes.push(VariantAxis {
+                name: name.clone(),
+                values: clean_values,
+            });
+            let axes = def.axes.clone();
+            for variant in &mut def.variants {
+                variant.props.push((name.clone(), first.clone()));
+                // Re-canonicalize in axis order; a variant whose
+                // props were already invalid stays as-is and the
+                // transaction validation refuses below.
+                if let Some(canonical) = canonical_props(&axes, &variant.props) {
+                    variant.props = canonical;
+                }
+            }
+        }
+        self.finish_variant_transaction(backup, AddAxisOutcome::Added, AddAxisOutcome::Refused)
+    }
+
+    /// Add one value to an existing axis (§9.2): creates no
+    /// variants by itself, so existing combinations — and every
+    /// instance — are untouched until a variant is duplicated
+    /// under a combination using the new value.
+    pub fn add_axis_value(
+        &mut self,
+        component: u64,
+        axis: &str,
+        value: &str,
+    ) -> AddAxisValueOutcome {
+        self.add_axis_value_with_snapshot(component, axis, value).0
+    }
+
+    /// [`Document::add_axis_value`] returning the ONE
+    /// transaction snapshot on `Added`.
+    pub fn add_axis_value_with_snapshot(
+        &mut self,
+        component: u64,
+        axis: &str,
+        value: &str,
+    ) -> (AddAxisValueOutcome, Option<Document>) {
+        let Some(value) = valid_variant_label(value) else {
+            return (AddAxisValueOutcome::Invalid, None);
+        };
+        let Some(def) = find_component(&self.components, component) else {
+            return (AddAxisValueOutcome::NotFound, None);
+        };
+        let axis = axis.trim();
+        let Some(existing) = def.axes.iter().find(|a| a.name == axis) else {
+            return (AddAxisValueOutcome::NotFound, None);
+        };
+        if existing.values.contains(&value) {
+            return (AddAxisValueOutcome::Duplicate, None);
+        }
+        let backup = self.clone();
+        if let Some(def) = self.components.iter_mut().find(|c| c.id == component) {
+            if let Some(existing) = def.axes.iter_mut().find(|a| a.name == axis) {
+                existing.values.push(value);
+            }
+        }
+        self.finish_variant_transaction(
+            backup,
+            AddAxisValueOutcome::Added,
+            AddAxisValueOutcome::Refused,
+        )
+    }
+
+    /// Duplicate a variant under a new prop combination (§9.2):
+    /// the tree is copied with template keys preserved and fresh
+    /// node ids, so overrides authored against the source keep
+    /// their meaning on the copy (§6.1) and a later switch
+    /// between the two drops nothing. `props` may be spelled in
+    /// any order; it is canonicalized by axis declaration order
+    /// and a combination another variant already carries is
+    /// rejected. The new variant is appended; the default is
+    /// unchanged and no instance moves.
+    pub fn duplicate_variant(
+        &mut self,
+        component: u64,
+        source_variant: u64,
+        props: &[(String, String)],
+    ) -> DuplicateVariantOutcome {
+        self.duplicate_variant_with_snapshot(component, source_variant, props)
+            .0
+    }
+
+    /// [`Document::duplicate_variant`] returning the ONE
+    /// transaction snapshot on `Duplicated`.
+    pub fn duplicate_variant_with_snapshot(
+        &mut self,
+        component: u64,
+        source_variant: u64,
+        props: &[(String, String)],
+    ) -> (DuplicateVariantOutcome, Option<Document>) {
+        let Some(def) = find_component(&self.components, component) else {
+            return (DuplicateVariantOutcome::NotFound, None);
+        };
+        if find_variant(def, source_variant).is_none() {
+            return (DuplicateVariantOutcome::NotFound, None);
+        }
+        let Some(canonical) = canonical_props(&def.axes, props) else {
+            return (DuplicateVariantOutcome::Invalid, None);
+        };
+        if def
+            .variants
+            .iter()
+            .any(|v| canonical_props(&def.axes, &v.props).as_ref() == Some(&canonical))
+        {
+            return (DuplicateVariantOutcome::DuplicateCombo, None);
+        }
+        let backup = self.clone();
+        let Some(variant_id) = alloc_id(&mut self.next_id) else {
+            *self = backup;
+            return (DuplicateVariantOutcome::Refused, None);
+        };
+        let mut root = match self
+            .components
+            .iter()
+            .find(|c| c.id == component)
+            .and_then(|def| find_variant(def, source_variant))
+        {
+            Some(source) => source.root.clone(),
+            None => {
+                *self = backup;
+                return (DuplicateVariantOutcome::Refused, None);
+            }
+        };
+        if !fresh_tree_ids(&mut root, &mut self.next_id) {
+            *self = backup;
+            return (DuplicateVariantOutcome::Refused, None);
+        }
+        if let Some(def) = self.components.iter_mut().find(|c| c.id == component) {
+            def.variants.push(Variant {
+                id: variant_id,
+                props: canonical,
+                root,
+            });
+        }
+        self.finish_variant_transaction(
+            backup,
+            DuplicateVariantOutcome::Duplicated {
+                variant: variant_id,
+            },
+            DuplicateVariantOutcome::Refused,
+        )
+    }
+
+    /// Switch a canvas instance to another variant of the same
+    /// component (§7.5), with the approximate measurer; the app
+    /// relayouts measured afterwards and restores the snapshot
+    /// if that refuses, exactly like swap.
+    pub fn switch_variant(&mut self, instance_id: u64, variant: u64) -> SwitchVariantOutcome {
+        self.switch_variant_with_snapshot(instance_id, variant).0
+    }
+
+    /// [`Document::switch_variant`] returning the ONE
+    /// transaction snapshot on `Switched`, like
+    /// [`Document::swap_component_with_snapshot`]:
+    /// `Unchanged`/`MissingCombo`/`Refused` retain no snapshot
+    /// and mutate nothing.
+    pub fn switch_variant_with_snapshot(
+        &mut self,
+        instance_id: u64,
+        variant: u64,
+    ) -> (SwitchVariantOutcome, Option<Document>) {
+        self.switch_variant_to(instance_id, variant)
+    }
+
+    /// Switch a canvas instance by changing one axis value
+    /// (§7.5): the exact resulting combination is resolved
+    /// against the existing variants; if none carries it the
+    /// change is a `MissingCombo` no-op — never a synthesized
+    /// variant, never a nearest match.
+    pub fn switch_variant_axis(
+        &mut self,
+        instance_id: u64,
+        axis: &str,
+        value: &str,
+    ) -> SwitchVariantOutcome {
+        self.switch_variant_axis_with_snapshot(instance_id, axis, value)
+            .0
+    }
+
+    /// [`Document::switch_variant_axis`] returning the ONE
+    /// transaction snapshot on `Switched`.
+    pub fn switch_variant_axis_with_snapshot(
+        &mut self,
+        instance_id: u64,
+        axis: &str,
+        value: &str,
+    ) -> (SwitchVariantOutcome, Option<Document>) {
+        if self.is_cache_descendant(instance_id) {
+            return (SwitchVariantOutcome::Refused, None);
+        }
+        let Some((component, current)) = self
+            .find(instance_id)
+            .and_then(|n| n.instance.as_ref())
+            .map(|inst| (inst.component, inst.variant))
+        else {
+            return (SwitchVariantOutcome::Refused, None);
+        };
+        let Some(def) = find_component(&self.components, component) else {
+            return (SwitchVariantOutcome::Refused, None);
+        };
+        let axis = axis.trim();
+        let Some(axis_def) = def.axes.iter().find(|a| a.name == axis) else {
+            return (SwitchVariantOutcome::Refused, None);
+        };
+        if !axis_def.values.iter().any(|v| v == value) {
+            return (SwitchVariantOutcome::Refused, None);
+        }
+        let Some(current_variant) = find_variant(def, current) else {
+            return (SwitchVariantOutcome::Refused, None);
+        };
+        let Some(mut candidate) = canonical_props(&def.axes, &current_variant.props) else {
+            return (SwitchVariantOutcome::Refused, None);
+        };
+        for (name, entry) in &mut candidate {
+            if name == axis {
+                if entry == value {
+                    return (SwitchVariantOutcome::Unchanged, None);
+                }
+                *entry = value.to_string();
+            }
+        }
+        let Some(target) = def
+            .variants
+            .iter()
+            .find(|v| canonical_props(&def.axes, &v.props).as_ref() == Some(&candidate))
+            .map(|v| v.id)
+        else {
+            return (SwitchVariantOutcome::MissingCombo, None);
+        };
+        self.switch_variant_to(instance_id, target)
+    }
+
+    /// Shared switch transaction. Override keep/drop is decided
+    /// against the target variant before any mutation (§7.5):
+    /// a path that resolves there with a value kind valid for
+    /// its target is kept untouched, the rest are dropped and
+    /// counted. Only this instance's overrides can be affected
+    /// — no other owner's path crosses a canvas instance — so
+    /// no whole-document revalidation is needed here (contrast
+    /// [`Document::remove_variant`], where authored nested
+    /// references move under outer overrides). The cache is
+    /// NOT cleared before resolve (contrast swap): same-family
+    /// keys are correspondence, so cache ids survive by key
+    /// identity (§6.3) for nodes both variants share.
+    fn switch_variant_to(
+        &mut self,
+        instance_id: u64,
+        variant: u64,
+    ) -> (SwitchVariantOutcome, Option<Document>) {
+        if self.is_cache_descendant(instance_id) {
+            return (SwitchVariantOutcome::Refused, None);
+        }
+        let Some((component, current)) = self
+            .find(instance_id)
+            .and_then(|n| n.instance.as_ref())
+            .map(|inst| (inst.component, inst.variant))
+        else {
+            return (SwitchVariantOutcome::Refused, None);
+        };
+        if current == variant {
+            return (SwitchVariantOutcome::Unchanged, None);
+        }
+        let Some(def) = find_component(&self.components, component) else {
+            return (SwitchVariantOutcome::Refused, None);
+        };
+        if find_variant(def, variant).is_none() {
+            return (SwitchVariantOutcome::Refused, None);
+        }
+        // Borrowed keep flags only: cloning the InstanceRef
+        // would copy every stored override payload.
+        let keep: Vec<bool> = match self.find(instance_id).and_then(|n| n.instance.as_ref()) {
+            Some(inst) => inst
+                .overrides
+                .iter()
+                .map(|ov| {
+                    resolve_override(&self.components, component, variant, &ov.path)
+                        .map(|(target, _, _)| override_eligible(target, &ov.value))
+                        .unwrap_or(false)
+                })
+                .collect(),
+            None => return (SwitchVariantOutcome::Refused, None),
+        };
+        let dropped = keep.iter().filter(|kept| !**kept).count();
+        let backup = self.clone();
+        if let Some(node) = self.find_mut(instance_id) {
+            if let Some(inst) = &mut node.instance {
+                inst.variant = variant;
+                let mut index = 0;
+                inst.overrides.retain(|_| {
+                    let kept = keep[index];
+                    index += 1;
+                    kept
+                });
+            }
+        }
+        self.finish_variant_transaction(
+            backup,
+            SwitchVariantOutcome::Switched { dropped },
+            SwitchVariantOutcome::Refused,
+        )
+    }
+
+    /// Remove a variant (§9.2): authored instances referencing
+    /// it — canvas and inside other masters — are reassigned
+    /// to the earliest remaining variant in the same
+    /// transaction, overrides filtered per §7.5 through the
+    /// §7.4 closure (outer overrides crossing a reassigned
+    /// nested instance are revalidated against its new variant
+    /// too). Removing the last variant is rejected.
+    pub fn remove_variant(&mut self, component: u64, variant: u64) -> RemoveVariantOutcome {
+        self.remove_variant_with_snapshot(component, variant).0
+    }
+
+    /// [`Document::remove_variant`] returning the ONE
+    /// transaction snapshot on `Removed`.
+    pub fn remove_variant_with_snapshot(
+        &mut self,
+        component: u64,
+        variant: u64,
+    ) -> (RemoveVariantOutcome, Option<Document>) {
+        let Some(def) = find_component(&self.components, component) else {
+            return (RemoveVariantOutcome::NotFound, None);
+        };
+        if find_variant(def, variant).is_none() {
+            return (RemoveVariantOutcome::NotFound, None);
+        }
+        if def.variants.len() <= 1 {
+            return (RemoveVariantOutcome::LastVariant, None);
+        }
+        let Some(target) = def.variants.iter().find(|v| v.id != variant).map(|v| v.id) else {
+            return (RemoveVariantOutcome::LastVariant, None);
+        };
+        let was_default = def.default_variant == variant;
+        let backup = self.clone();
+        // Reassign before removal, skipping the removed tree
+        // itself (its nested references die with it, uncounted).
+        let mut reassigned = reassign_canvas_variant(&mut self.nodes, component, variant, target);
+        for def in &mut self.components {
+            for authored in &mut def.variants {
+                if def.id == component && authored.id == variant {
+                    continue;
+                }
+                reassigned +=
+                    reassign_authored_variant(&mut authored.root, component, variant, target);
+            }
+        }
+        let mut default_variant = target;
+        if let Some(def) = self.components.iter_mut().find(|c| c.id == component) {
+            def.variants.retain(|v| v.id != variant);
+            if was_default {
+                def.default_variant = target;
+            }
+            default_variant = def.default_variant;
+        }
+        // §7.4 closure: reassigned owners and every outer
+        // override crossing them revalidate against the new
+        // variant in this same transaction; the pruned count
+        // is the surfaced dropped count.
+        let dropped = self.revalidate_overrides();
+        self.finish_variant_transaction(
+            backup,
+            RemoveVariantOutcome::Removed {
+                reassigned,
+                dropped,
+                default_variant,
+            },
+            RemoveVariantOutcome::Refused,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         AxisSizing, ComponentDef, History, InstanceRef, LayoutSizing, Override, OverrideValue,
-        Variant,
+        Variant, VariantAxis,
     };
 
     pub(super) fn authored(
@@ -6198,6 +6842,647 @@ mod master_tests {
             doc.find(1).unwrap().instance.as_ref().unwrap().component,
             100,
             "target still instances Small"
+        );
+    }
+
+    /// PR33 fixture: Button with sparse variants Primary/S +
+    /// Secondary/M (axes Style, Size). Primary root > Icon rect
+    /// (key 2), Label text (key 3); Secondary root > Label
+    /// *rectangle* (key 3, no icon) — so a Text override on key 3
+    /// and any override on key 2 drop on switch, a Fill override
+    /// on key 3 survives. Outer > nested Button (Primary/S).
+    /// Canvas: 1 = Button Primary/S with three overrides,
+    /// 2 = Button Secondary/M, 3 = Outer with a deep text
+    /// override through the nested Button.
+    fn variant_doc() -> Document {
+        let mut primary_root = authored(110, NodeKind::Frame, "Button", 160.0, 48.0, 1, None);
+        let icon = authored(
+            111,
+            NodeKind::Rectangle,
+            "Icon",
+            16.0,
+            16.0,
+            2,
+            Some(Point { x: 8.0, y: 8.0 }),
+        );
+        let mut label = authored(
+            112,
+            NodeKind::Text,
+            "Label",
+            60.0,
+            20.0,
+            3,
+            Some(Point { x: 32.0, y: 8.0 }),
+        );
+        label.text = "Button".into();
+        label.sizing = LayoutSizing {
+            width: AxisSizing::hug(),
+            height: AxisSizing::hug(),
+        };
+        primary_root.children = vec![icon, label];
+
+        let mut secondary_root = authored(120, NodeKind::Frame, "Button", 180.0, 56.0, 1, None);
+        secondary_root.fill = Color::rgb(82, 82, 91);
+        secondary_root.children = vec![authored(
+            121,
+            NodeKind::Rectangle,
+            "Label",
+            60.0,
+            20.0,
+            3,
+            Some(Point { x: 32.0, y: 8.0 }),
+        )];
+
+        let button = ComponentDef {
+            id: 100,
+            name: "Button".into(),
+            axes: vec![
+                VariantAxis {
+                    name: "Style".into(),
+                    values: vec!["Primary".into(), "Secondary".into()],
+                },
+                VariantAxis {
+                    name: "Size".into(),
+                    values: vec!["S".into(), "M".into()],
+                },
+            ],
+            variants: vec![
+                Variant {
+                    id: 101,
+                    props: vec![
+                        ("Style".into(), "Primary".into()),
+                        ("Size".into(), "S".into()),
+                    ],
+                    root: primary_root,
+                },
+                Variant {
+                    id: 102,
+                    props: vec![
+                        ("Style".into(), "Secondary".into()),
+                        ("Size".into(), "M".into()),
+                    ],
+                    root: secondary_root,
+                },
+            ],
+            default_variant: 101,
+            next_key: 4,
+        };
+        let mut outer_root = authored(310, NodeKind::Frame, "Outer", 220.0, 90.0, 1, None);
+        outer_root.children = vec![nested_instance(
+            311,
+            "Button instance",
+            2,
+            Point { x: 12.0, y: 12.0 },
+            100,
+            101,
+        )];
+
+        let canvas_instance = |id: u64, name: &str, x: f32, comp: u64, var: u64| {
+            let mut n = Node::new(id, NodeKind::Frame, name.into(), x, 0.0, 160.0, 48.0);
+            n.instance = Some(InstanceRef {
+                component: comp,
+                variant: var,
+                overrides: Vec::new(),
+            });
+            n
+        };
+        let mut first = canvas_instance(1, "Button instance", 0.0, 100, 101);
+        first.sizing = LayoutSizing {
+            width: AxisSizing::hug(),
+            height: AxisSizing::hug(),
+        };
+        first.instance.as_mut().unwrap().overrides = vec![
+            Override {
+                path: vec![seg(100, 3)],
+                value: OverrideValue::Text("Save".into()),
+            },
+            Override {
+                path: vec![seg(100, 3)],
+                value: OverrideValue::Fill(Color::rgb(255, 0, 0)),
+            },
+            Override {
+                path: vec![seg(100, 2)],
+                value: OverrideValue::Fill(Color::rgb(0, 0, 255)),
+            },
+        ];
+        let mut outer = canvas_instance(3, "Outer instance", 600.0, 300, 301);
+        outer.instance.as_mut().unwrap().overrides = vec![Override {
+            path: vec![seg(300, 2), seg(100, 3)],
+            value: OverrideValue::Text("Outer save".into()),
+        }];
+        let mut doc = Document::new();
+        doc.schema_version = 2;
+        doc.components = vec![button, def(300, "Outer", 301, outer_root, 3)];
+        doc.nodes = vec![
+            first,
+            canvas_instance(2, "Button instance", 300.0, 100, 102),
+            outer,
+        ];
+        doc.next_id = 1000;
+        assert!(doc.resolve(), "variant fixture resolves");
+        doc
+    }
+
+    #[test]
+    fn add_axis_gives_existing_variants_first_value() {
+        // §9.2: adding an axis gives every existing variant the
+        // first value; adding a value creates no variants.
+        let mut doc = override_doc();
+        let before = doc.clone();
+        let (outcome, snapshot) = doc.add_axis_with_snapshot(
+            100,
+            " Style ",
+            &["Primary".to_string(), "Secondary".to_string()],
+        );
+        assert_eq!(outcome, AddAxisOutcome::Added);
+        assert_eq!(snapshot.as_ref(), Some(&before), "one transaction snapshot");
+        let button = &doc.components[0];
+        assert_eq!(button.axes.len(), 1);
+        assert_eq!(button.axes[0].name, "Style", "name trimmed");
+        assert_eq!(
+            button.variants[0].props,
+            vec![("Style".to_string(), "Primary".to_string())],
+            "existing variant gets the first value"
+        );
+        assert_eq!(
+            doc.find(1).unwrap().instance.as_ref().unwrap().variant,
+            101,
+            "instances do not move"
+        );
+
+        // A second axis appends in declaration order.
+        assert_eq!(
+            doc.add_axis(100, "Size", &["S".to_string(), "M".to_string()]),
+            AddAxisOutcome::Added
+        );
+        assert_eq!(
+            doc.components[0].variants[0].props,
+            vec![
+                ("Style".to_string(), "Primary".to_string()),
+                ("Size".to_string(), "S".to_string()),
+            ]
+        );
+
+        // Adding a value creates no variant by itself.
+        let variants_before = doc.components[0].variants.len();
+        assert_eq!(
+            doc.add_axis_value(100, "Style", "Tertiary"),
+            AddAxisValueOutcome::Added
+        );
+        assert_eq!(doc.components[0].variants.len(), variants_before);
+        assert_eq!(
+            doc.components[0].axes[0].values,
+            vec!["Primary", "Secondary", "Tertiary"]
+        );
+
+        // Refusals mutate nothing, snapshot included.
+        let before = doc.clone();
+        for (outcome, snapshot) in [
+            doc.add_axis_with_snapshot(100, "Style", &["X".to_string()]),
+            doc.add_axis_with_snapshot(999, "Tone", &["X".to_string()]),
+        ] {
+            assert!(matches!(
+                outcome,
+                AddAxisOutcome::Collision | AddAxisOutcome::NotFound
+            ));
+            assert!(snapshot.is_none());
+        }
+        assert_eq!(
+            doc.add_axis(100, "  ", &["X".to_string()]),
+            AddAxisOutcome::Invalid
+        );
+        assert_eq!(doc.add_axis(100, "Tone", &[]), AddAxisOutcome::Invalid);
+        assert_eq!(
+            doc.add_axis(100, "Tone", &["X".to_string(), " X ".to_string()]),
+            AddAxisOutcome::Invalid,
+            "duplicate values after trim"
+        );
+        assert_eq!(
+            doc.add_axis_value(100, "Style", "Primary"),
+            AddAxisValueOutcome::Duplicate
+        );
+        assert_eq!(
+            doc.add_axis_value(100, "Nope", "X"),
+            AddAxisValueOutcome::NotFound
+        );
+        assert_eq!(
+            doc.add_axis_value(999, "Style", "X"),
+            AddAxisValueOutcome::NotFound
+        );
+        assert_eq!(
+            doc.add_axis_value(100, "Style", " "),
+            AddAxisValueOutcome::Invalid
+        );
+        assert_eq!(doc, before, "every refusal mutates nothing");
+
+        // Save/load round-trips the axis payload (§10).
+        let json = doc.to_json().unwrap();
+        assert_eq!(Document::from_json(&json).unwrap().to_json().unwrap(), json);
+    }
+
+    #[test]
+    fn add_axis_canonicalizes_existing_props() {
+        // Props spelled out of axis order (valid on load,
+        // §10.2 order-independent) are canonicalized when an
+        // axis is added, so stored combinations always read in
+        // declaration order.
+        let mut doc = variant_doc();
+        doc.components[0].variants[0].props.reverse();
+        assert_eq!(
+            doc.add_axis(100, "Tone", &["Light".to_string(), "Dark".to_string()]),
+            AddAxisOutcome::Added
+        );
+        assert_eq!(
+            doc.components[0].variants[0].props,
+            vec![
+                ("Style".to_string(), "Primary".to_string()),
+                ("Size".to_string(), "S".to_string()),
+                ("Tone".to_string(), "Light".to_string()),
+            ]
+        );
+        assert_eq!(
+            doc.components[0].variants[1].props[2],
+            ("Tone".to_string(), "Light".to_string()),
+            "every existing variant gets the first value"
+        );
+    }
+
+    #[test]
+    fn duplicate_variant_preserves_keys_fresh_ids_rejects_combo() {
+        let mut doc = variant_doc();
+        let before = doc.clone();
+        let next_id = doc.next_id;
+        // Props spelled in reverse axis order: combination
+        // identity is order-independent (§9.2), storage is
+        // canonical.
+        let (outcome, snapshot) = doc.duplicate_variant_with_snapshot(
+            100,
+            101,
+            &[
+                ("Size".to_string(), "M".to_string()),
+                ("Style".to_string(), "Primary".to_string()),
+            ],
+        );
+        let DuplicateVariantOutcome::Duplicated { variant: new_id } = outcome else {
+            panic!("duplicate must commit, got {outcome:?}");
+        };
+        assert_eq!(snapshot.as_ref(), Some(&before), "one transaction snapshot");
+        let button = &doc.components[0];
+        assert_eq!(button.variants.len(), 3);
+        assert_eq!(button.default_variant, 101, "default unchanged");
+        let copy = button.variants.iter().find(|v| v.id == new_id).unwrap();
+        assert_eq!(
+            copy.props,
+            vec![
+                ("Style".to_string(), "Primary".to_string()),
+                ("Size".to_string(), "M".to_string()),
+            ],
+            "props canonicalized by axis order"
+        );
+        // Keys preserved (same template, §6.1), node ids fresh.
+        fn keys_ids(node: &Node, out: &mut Vec<(u64, u64)>) {
+            out.push((node.key, node.id));
+            for child in &node.children {
+                keys_ids(child, out);
+            }
+        }
+        let mut source = Vec::new();
+        keys_ids(&button.variants[0].root, &mut source);
+        let mut copied = Vec::new();
+        keys_ids(&copy.root, &mut copied);
+        assert_eq!(
+            copied.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            source.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            "template keys preserved"
+        );
+        let source_ids: Vec<u64> = source.iter().map(|(_, id)| *id).collect();
+        for (_, id) in &copied {
+            assert!(!source_ids.contains(id), "fresh node id {id}");
+        }
+        assert_eq!(
+            doc.next_id,
+            next_id + 1 + copied.len() as u64,
+            "one variant id + one id per copied node"
+        );
+        assert_eq!(
+            doc.find(1).unwrap().instance.as_ref().unwrap().variant,
+            101,
+            "no instance moves on duplicate"
+        );
+
+        // Same combination, either spelling, is rejected.
+        let before = doc.clone();
+        for props in [
+            vec![
+                ("Style".to_string(), "Primary".to_string()),
+                ("Size".to_string(), "M".to_string()),
+            ],
+            vec![
+                ("Size".to_string(), "M".to_string()),
+                ("Style".to_string(), "Primary".to_string()),
+            ],
+            vec![
+                ("Style".to_string(), "Secondary".to_string()),
+                ("Size".to_string(), "M".to_string()),
+            ],
+        ] {
+            let (outcome, snapshot) = doc.duplicate_variant_with_snapshot(100, 101, &props);
+            assert_eq!(outcome, DuplicateVariantOutcome::DuplicateCombo);
+            assert!(snapshot.is_none());
+        }
+        // Unknown value / missing axis / unknown axis: invalid.
+        for props in [
+            vec![
+                ("Style".to_string(), "Nope".to_string()),
+                ("Size".to_string(), "M".to_string()),
+            ],
+            vec![("Style".to_string(), "Primary".to_string())],
+            vec![
+                ("Style".to_string(), "Primary".to_string()),
+                ("Tone".to_string(), "M".to_string()),
+            ],
+        ] {
+            assert_eq!(
+                doc.duplicate_variant(100, 101, &props),
+                DuplicateVariantOutcome::Invalid
+            );
+        }
+        assert_eq!(
+            doc.duplicate_variant(999, 101, &[]),
+            DuplicateVariantOutcome::NotFound
+        );
+        assert_eq!(
+            doc.duplicate_variant(100, 999, &[]),
+            DuplicateVariantOutcome::NotFound
+        );
+        assert_eq!(doc, before, "every refusal mutates nothing");
+
+        // Allocator exhaustion refuses atomically.
+        let mut doc = variant_doc();
+        doc.next_id = u64::MAX - 1;
+        let before = doc.clone();
+        assert_eq!(
+            doc.duplicate_variant(
+                100,
+                101,
+                &[
+                    ("Style".to_string(), "Primary".to_string()),
+                    ("Size".to_string(), "M".to_string()),
+                ],
+            ),
+            DuplicateVariantOutcome::Refused
+        );
+        assert_eq!(
+            doc, before,
+            "exhaustion mutates nothing, allocator included"
+        );
+    }
+
+    #[test]
+    fn switch_variant_keeps_resolving_overrides_drops_rest() {
+        // §7.5: overrides whose path resolves in the new variant
+        // with a valid value kind are kept; the rest drop and
+        // the count is surfaced. One transaction snapshot.
+        let mut doc = variant_doc();
+        let label_cache_id = doc.find(1).unwrap().children[1].id;
+        let before = doc.clone();
+        let (outcome, snapshot) = doc.switch_variant_with_snapshot(1, 102);
+        assert_eq!(outcome, SwitchVariantOutcome::Switched { dropped: 2 });
+        assert_eq!(snapshot.as_ref(), Some(&before), "one transaction snapshot");
+        let node = doc.find(1).unwrap();
+        let inst = node.instance.as_ref().unwrap();
+        assert_eq!((inst.component, inst.variant), (100, 102));
+        assert_eq!(inst.overrides.len(), 1, "only the Fill on key 3 survives");
+        assert_eq!(
+            inst.overrides[0].value,
+            OverrideValue::Fill(Color::rgb(255, 0, 0))
+        );
+        assert_eq!(node.children.len(), 1, "Secondary cache: label rect only");
+        assert_eq!(node.children[0].kind, NodeKind::Rectangle);
+        assert_eq!(node.children[0].key, 3);
+        assert_eq!(
+            node.children[0].fill,
+            Color::rgb(255, 0, 0),
+            "kept override applies"
+        );
+        assert_ne!(
+            node.children[0].id, label_cache_id,
+            "kind changed under the key: fresh cache identity (§6.3)"
+        );
+        assert_eq!(
+            node.sizing.width.mode,
+            SizeMode::Hug,
+            "instance sizing intent preserved across switch"
+        );
+        assert_eq!(node.name, "Button instance", "instance name is intent");
+
+        // Switching back does not resurrect dropped overrides.
+        assert_eq!(
+            doc.switch_variant(1, 101),
+            SwitchVariantOutcome::Switched { dropped: 0 }
+        );
+        let node = doc.find(1).unwrap();
+        assert_eq!(node.instance.as_ref().unwrap().overrides.len(), 1);
+        assert_eq!(
+            node.children[1].text, "Button",
+            "master text, override dropped"
+        );
+
+        // Unchanged / refused retain no snapshot, mutate nothing.
+        let before = doc.clone();
+        let (outcome, snapshot) = doc.switch_variant_with_snapshot(1, 101);
+        assert_eq!(outcome, SwitchVariantOutcome::Unchanged);
+        assert!(snapshot.is_none());
+        for (instance, variant) in [(1, 999), (1, 301), (999, 102)] {
+            let (outcome, snapshot) = doc.switch_variant_with_snapshot(instance, variant);
+            assert_eq!(
+                outcome,
+                SwitchVariantOutcome::Refused,
+                "instance {instance} variant {variant}"
+            );
+            assert!(snapshot.is_none());
+        }
+        let cache_label = doc.find(1).unwrap().children[1].id;
+        assert_eq!(
+            doc.switch_variant(cache_label, 102),
+            SwitchVariantOutcome::Refused,
+            "cache descendant is not a switchable instance"
+        );
+        assert_eq!(doc, before, "no-op/refusal mutates nothing");
+    }
+
+    #[test]
+    fn switch_variant_axis_missing_combo_is_noop_sparse_not_trap() {
+        // §7.5 sparse combinations: Primary/S + Secondary/M.
+        // Either single-axis change from Primary/S resolves to a
+        // combination that does not exist: no-op, status
+        // outcome, nothing synthesized. The direct variant
+        // switch still reaches Secondary/M in one action.
+        let mut doc = variant_doc();
+        let before = doc.clone();
+        for (axis, value) in [("Size", "M"), ("Style", "Secondary")] {
+            let (outcome, snapshot) = doc.switch_variant_axis_with_snapshot(1, axis, value);
+            assert_eq!(
+                outcome,
+                SwitchVariantOutcome::MissingCombo,
+                "{axis}={value} has no variant"
+            );
+            assert!(snapshot.is_none());
+        }
+        assert_eq!(doc, before, "missing combo mutates nothing");
+        assert_eq!(doc.components[0].variants.len(), 2, "nothing synthesized");
+
+        // Same value is unchanged; unknown axis/value refuses.
+        assert_eq!(
+            doc.switch_variant_axis(1, "Style", "Primary"),
+            SwitchVariantOutcome::Unchanged
+        );
+        assert_eq!(
+            doc.switch_variant_axis(1, "Tone", "Light"),
+            SwitchVariantOutcome::Refused
+        );
+        assert_eq!(
+            doc.switch_variant_axis(1, "Style", "Nope"),
+            SwitchVariantOutcome::Refused
+        );
+        assert_eq!(doc, before);
+
+        // Direct list switch reaches the sparse variant, then
+        // axis changes from there are likewise exact.
+        assert_eq!(
+            doc.switch_variant(1, 102),
+            SwitchVariantOutcome::Switched { dropped: 2 }
+        );
+        assert_eq!(
+            doc.switch_variant_axis(1, "Size", "S"),
+            SwitchVariantOutcome::MissingCombo,
+            "Secondary/S does not exist"
+        );
+        // Duplicate Primary/M into existence: the axis change
+        // from Primary/S now resolves exactly.
+        assert_eq!(
+            doc.switch_variant(1, 101),
+            SwitchVariantOutcome::Switched { dropped: 0 }
+        );
+        let DuplicateVariantOutcome::Duplicated { variant: primary_m } = doc.duplicate_variant(
+            100,
+            101,
+            &[
+                ("Style".to_string(), "Primary".to_string()),
+                ("Size".to_string(), "M".to_string()),
+            ],
+        ) else {
+            panic!("duplicate Primary/M must commit");
+        };
+        assert_eq!(
+            doc.switch_variant_axis(1, "Size", "M"),
+            SwitchVariantOutcome::Switched { dropped: 0 },
+            "exact combination now exists; same tree, nothing drops"
+        );
+        assert_eq!(
+            doc.find(1).unwrap().instance.as_ref().unwrap().variant,
+            primary_m
+        );
+    }
+
+    #[test]
+    fn remove_variant_reassigns_instances_and_filters_overrides() {
+        // §9.2: removing the default makes the earliest
+        // remaining variant default before reassignment;
+        // canvas + authored nested instances move in the same
+        // transaction, overrides filtered per §7.5 including
+        // transitive outer overrides (§7.4 closure).
+        let mut doc = variant_doc();
+        let before = doc.clone();
+        let (outcome, snapshot) = doc.remove_variant_with_snapshot(100, 101);
+        assert_eq!(
+            outcome,
+            RemoveVariantOutcome::Removed {
+                reassigned: 2,
+                dropped: 3,
+                default_variant: 102,
+            },
+            "canvas 1 + nested in Outer move; text+icon overrides \
+             on 1 and the deep text override on 3 drop"
+        );
+        assert_eq!(snapshot.as_ref(), Some(&before), "one transaction snapshot");
+        let button = &doc.components[0];
+        assert_eq!(button.variants.len(), 1);
+        assert_eq!(button.default_variant, 102, "earliest remaining is default");
+        let first = doc.find(1).unwrap().instance.as_ref().unwrap();
+        assert_eq!(first.variant, 102);
+        assert_eq!(first.overrides.len(), 1, "Fill on key 3 survives");
+        let nested = &doc.components[1].variants[0].root.children[0];
+        assert_eq!(
+            nested.instance.as_ref().unwrap().variant,
+            102,
+            "authored nested instance reassigned"
+        );
+        assert!(
+            doc.find(3)
+                .unwrap()
+                .instance
+                .as_ref()
+                .unwrap()
+                .overrides
+                .is_empty(),
+            "transitive outer override pruned against the new variant"
+        );
+        assert_eq!(
+            doc.find(2).unwrap().instance.as_ref().unwrap().variant,
+            102,
+            "instances already on a remaining variant do not move"
+        );
+
+        // Last variant is rejected; unknown ids are not found.
+        let before = doc.clone();
+        let (outcome, snapshot) = doc.remove_variant_with_snapshot(100, 102);
+        assert_eq!(outcome, RemoveVariantOutcome::LastVariant);
+        assert!(snapshot.is_none());
+        assert_eq!(doc.remove_variant(100, 999), RemoveVariantOutcome::NotFound);
+        assert_eq!(doc.remove_variant(999, 102), RemoveVariantOutcome::NotFound);
+        assert_eq!(doc, before, "refusals mutate nothing");
+
+        // The surviving document saves and reopens (§7.4).
+        let json = doc.to_json().unwrap();
+        assert_eq!(Document::from_json(&json).unwrap().to_json().unwrap(), json);
+    }
+
+    #[test]
+    fn remove_non_default_variant_reassigns_to_earliest_remaining() {
+        // Reassignment target is the earliest remaining variant
+        // in `variants` order, independent of which variant is
+        // default when a non-default variant is removed.
+        let mut doc = variant_doc();
+        let DuplicateVariantOutcome::Duplicated { variant: primary_m } = doc.duplicate_variant(
+            100,
+            101,
+            &[
+                ("Style".to_string(), "Primary".to_string()),
+                ("Size".to_string(), "M".to_string()),
+            ],
+        ) else {
+            panic!("duplicate Primary/M must commit");
+        };
+        doc.components[0].default_variant = 102;
+        assert_eq!(
+            doc.switch_variant(2, primary_m),
+            SwitchVariantOutcome::Switched { dropped: 0 }
+        );
+        let outcome = doc.remove_variant(100, primary_m);
+        assert_eq!(
+            outcome,
+            RemoveVariantOutcome::Removed {
+                reassigned: 1,
+                dropped: 0,
+                default_variant: 102,
+            },
+            "default untouched when a non-default variant is removed"
+        );
+        assert_eq!(
+            doc.find(2).unwrap().instance.as_ref().unwrap().variant,
+            101,
+            "reassigned to earliest remaining, not the default"
         );
     }
 }
