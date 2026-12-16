@@ -538,35 +538,44 @@ impl CraftApp {
     }
 
     /// Prev/Next: move one section's rendered window by one
-    /// page for this owner. The window replaces the previous
-    /// page; nothing accumulates. A stale page key (selection
-    /// moved since the indices were stored, without a render
-    /// sync in between) resets both sections first.
+    /// page for this owner, stepping from `effective_page` —
+    /// the page actually displayed, which the stored-override
+    /// window clamps when the list shrank under a deep raw
+    /// index (Sol PR32: decrementing the raw index made the
+    /// first Prev after a shrink redisplay the same clamped
+    /// page). The window replaces the previous page; nothing
+    /// accumulates. A stale page key (selection moved since
+    /// the indices were stored, without a render sync in
+    /// between) resets both sections first and steps from 0.
     pub(crate) fn step_override_page(
         &mut self,
         owner: u64,
         targets: bool,
         forward: bool,
+        effective_page: usize,
         cx: &mut Context<Self>,
     ) {
         let Some(key) = self.override_page_key(owner) else {
             return;
         };
-        if self.override_page_key != Some(key) {
+        let effective_page = if self.override_page_key != Some(key) {
             self.override_targets_page_idx = 0;
             self.override_list_page_idx = 0;
             self.override_page_key = Some(key);
-        }
+            0
+        } else {
+            effective_page
+        };
         let idx = if targets {
             &mut self.override_targets_page_idx
         } else {
             &mut self.override_list_page_idx
         };
-        if forward {
-            *idx = idx.saturating_add(1);
+        *idx = if forward {
+            effective_page.saturating_add(1)
         } else {
-            *idx = idx.saturating_sub(1);
-        }
+            effective_page.saturating_sub(1)
+        };
         cx.notify();
     }
 
@@ -594,7 +603,7 @@ impl CraftApp {
             .gap_1()
             .child(if page > 0 {
                 prev.on_click(cx.listener(move |this, _, _, cx| {
-                    this.step_override_page(owner, targets, false, cx);
+                    this.step_override_page(owner, targets, false, page, cx);
                 }))
             } else {
                 prev
@@ -608,7 +617,7 @@ impl CraftApp {
             )
             .child(if has_more {
                 next.on_click(cx.listener(move |this, _, _, cx| {
-                    this.step_override_page(owner, targets, true, cx);
+                    this.step_override_page(owner, targets, true, page, cx);
                 }))
             } else {
                 next
@@ -698,7 +707,7 @@ impl CraftApp {
                 div()
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("No overrides — instance follows master".to_string()),
+                    .child("No overrides on this instance".to_string()),
             );
         }
         for (ov, name) in overrides.iter().zip(names.iter()) {

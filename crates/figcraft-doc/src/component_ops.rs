@@ -2160,6 +2160,20 @@ impl Document {
         offset: usize,
         limit: usize,
     ) -> Vec<OverrideTarget> {
+        self.override_targets_range_counted(instance_id, offset, limit, &mut 0)
+    }
+
+    /// [`Document::override_targets_range`] plus the number of
+    /// authored master nodes the lookup visited, so tests can
+    /// bound the work a page render does against a near-cap
+    /// master (Sol PR32) instead of only checking returned rows.
+    fn override_targets_range_counted(
+        &self,
+        instance_id: u64,
+        offset: usize,
+        limit: usize,
+        authored_visits: &mut usize,
+    ) -> Vec<OverrideTarget> {
         let mut out = Vec::new();
         let Some(node) = self.find(instance_id) else {
             return out;
@@ -2171,59 +2185,75 @@ impl Document {
             return out;
         }
         let (owner_component, owner_variant) = (inst.component, inst.variant);
-        // Indexed master-key lookup (Sol PR32 P2): each variant
-        // family the cache actually reaches gets ONE authored
-        // key -> node index, built lazily and reused for every
-        // endpoint/boundary in it — never a fresh authored-tree
-        // scan (resolve_override) per cache endpoint. Semantics
-        // match resolve_override exactly: first preorder match per
-        // key (authored_by_key order), roots/instance nodes are
-        // never endpoints, boundary lineage comes from the
-        // authored nested ref, stale cache is skipped, and paths
-        // past MAX_REF_DEPTH never resolve.
-        struct MasterIndex<'a> {
+        // Bounded master-key lookup (Sol PR32): each variant
+        // family the cache actually reaches gets ONE incremental
+        // authored scan, shared by every endpoint/boundary in
+        // it — never a fresh authored-tree scan
+        // (resolve_override) per cache endpoint, and never a
+        // full key index rebuilt per render. The scan advances
+        // in preorder only until the requested key is found,
+        // memoizing every node it passes, so the first page of
+        // a near-cap flat master visits ~page-size authored
+        // nodes, not the whole master; a key that never
+        // resolves (stale cache) necessarily exhausts the scan
+        // once, after which every later lookup is memoized.
+        // Semantics match resolve_override exactly: first
+        // preorder match per key (authored_by_key order),
+        // roots/instance nodes are never endpoints, boundary
+        // lineage comes from the authored nested ref, stale
+        // cache is skipped, and paths past MAX_REF_DEPTH never
+        // resolve.
+        struct MasterLookup<'a> {
             root_key: u64,
             by_key: HashMap<u64, &'a Node>,
+            // Authored nodes not yet scanned, in preorder
+            // (children pushed reversed; instance boundaries
+            // are leaves, exactly like authored_by_key).
+            pending: Vec<&'a Node>,
+            visits: usize,
         }
-        type IndexCache<'a> = HashMap<(u64, u64), Option<MasterIndex<'a>>>;
-        fn master_index<'a, 'c>(
+        impl<'a> MasterLookup<'a> {
+            fn lookup(&mut self, key: u64) -> Option<&'a Node> {
+                loop {
+                    if let Some(node) = self.by_key.get(&key).copied() {
+                        return Some(node);
+                    }
+                    let node = self.pending.pop()?;
+                    self.visits += 1;
+                    // First preorder match wins.
+                    self.by_key.entry(node.key).or_insert(node);
+                    if node.instance.is_none() {
+                        self.pending.extend(node.children.iter().rev());
+                    }
+                }
+            }
+        }
+        type LookupCache<'a> = HashMap<(u64, u64), Option<MasterLookup<'a>>>;
+        fn master_lookup<'a, 'c>(
             components: &'a [ComponentDef],
-            cache: &'c mut IndexCache<'a>,
+            cache: &'c mut LookupCache<'a>,
             family: u64,
             variant: u64,
-        ) -> Option<&'c MasterIndex<'a>> {
+        ) -> Option<&'c mut MasterLookup<'a>> {
             if !cache.contains_key(&(family, variant)) {
-                let index = find_component(components, family)
+                let lookup = find_component(components, family)
                     .and_then(|def| find_variant(def, variant))
-                    .map(|variant| {
-                        let mut by_key = HashMap::new();
-                        fn collect<'a>(node: &'a Node, by_key: &mut HashMap<u64, &'a Node>) {
-                            // First preorder match wins, exactly
-                            // like authored_by_key; instance
-                            // boundaries are leaves.
-                            by_key.entry(node.key).or_insert(node);
-                            if node.instance.is_none() {
-                                for child in &node.children {
-                                    collect(child, by_key);
-                                }
-                            }
-                        }
-                        collect(&variant.root, &mut by_key);
-                        MasterIndex {
-                            root_key: variant.root.key,
-                            by_key,
-                        }
+                    .map(|variant| MasterLookup {
+                        root_key: variant.root.key,
+                        by_key: HashMap::new(),
+                        pending: vec![&variant.root],
+                        visits: 0,
                     });
-                cache.insert((family, variant), index);
+                cache.insert((family, variant), lookup);
             }
             cache
-                .get(&(family, variant))
-                .and_then(|index| index.as_ref())
+                .get_mut(&(family, variant))
+                .and_then(|lookup| lookup.as_mut())
         }
         #[allow(clippy::too_many_arguments)]
         fn walk<'a>(
             components: &'a [ComponentDef],
-            cache: &mut IndexCache<'a>,
+            cache: &mut LookupCache<'a>,
             nodes: &[Node],
             family: u64,
             variant: u64,
@@ -2250,8 +2280,8 @@ impl Document {
                         // another component family is stale — every
                         // path below it would fail resolve_override
                         // on segment lineage, so skip the subtree.
-                        let authored_ref = master_index(components, cache, family, variant)
-                            .and_then(|index| index.by_key.get(&node.key).copied())
+                        let authored_ref = master_lookup(components, cache, family, variant)
+                            .and_then(|lookup| lookup.lookup(node.key))
                             .and_then(|authored| authored.instance.as_ref())
                             .map(|inst| (inst.component, inst.variant));
                         let Some((next_family, next_variant)) = authored_ref else {
@@ -2293,12 +2323,12 @@ impl Document {
                         // the projection, so enumerating N nested
                         // instances of one component costs no
                         // per-target copy of the master text.
-                        let resolves = master_index(components, cache, family, variant)
-                            .and_then(|index| {
-                                if node.key == index.root_key {
+                        let resolves = master_lookup(components, cache, family, variant)
+                            .and_then(|lookup| {
+                                if node.key == lookup.root_key {
                                     None
                                 } else {
-                                    index.by_key.get(&node.key).copied()
+                                    lookup.lookup(node.key)
                                 }
                             })
                             .is_some_and(|authored| authored.instance.is_none());
@@ -2338,7 +2368,7 @@ impl Document {
                 }
             }
         }
-        let mut cache = IndexCache::new();
+        let mut cache = LookupCache::new();
         let mut seen = 0usize;
         walk(
             &self.components,
@@ -2352,6 +2382,11 @@ impl Document {
             &mut seen,
             limit,
         );
+        *authored_visits = cache
+            .values()
+            .filter_map(|lookup| lookup.as_ref())
+            .map(|lookup| lookup.visits)
+            .sum();
         out
     }
 
@@ -4044,10 +4079,10 @@ mod master_tests {
     }
 
     #[test]
-    fn override_targets_indexed_lookup_skips_stale_cache() {
+    fn override_targets_bounded_lookup_skips_stale_cache() {
         // Sol PR32 P2: enumeration resolves master values through
-        // a per-variant key index; stale-cache semantics must stay
-        // identical to per-path resolve_override.
+        // a per-variant bounded lookup; stale-cache semantics
+        // must stay identical to per-path resolve_override.
         // Unknown key on a plain cache frame: endpoint skipped,
         // its plain descendant (own single-segment path) remains.
         let mut doc = override_doc();
@@ -4078,7 +4113,7 @@ mod master_tests {
         assert!(doc.override_targets(3).is_empty());
         // Boundary key unknown in the outer master: also skipped,
         // while the sibling canvas instance still enumerates
-        // through the shared index.
+        // through the shared lookup.
         let mut doc = override_doc();
         doc.nodes[2].children[0].key = 999;
         assert!(doc.override_targets(3).is_empty());
@@ -4095,6 +4130,74 @@ mod master_tests {
             .unwrap()
             .layout
             .is_some());
+    }
+
+    #[test]
+    fn override_targets_first_page_work_bounded_near_cap() {
+        // Sol PR32: the 51-target fetch limit must bound the
+        // WORK, not just the output — rendering page one of an
+        // instance of the 60,001-node flat master (the cap
+        // test's Big) must not index all 60,001 authored nodes,
+        // on the first render or any later one. Work is counted
+        // in authored nodes visited by the lookup.
+        let rect = |id: u64, key: u64| {
+            authored(
+                id,
+                NodeKind::Rectangle,
+                "c",
+                1.0,
+                1.0,
+                key,
+                Some(Point { x: 0.0, y: 0.0 }),
+            )
+        };
+        let mut big_root = authored(310, NodeKind::Frame, "Big", 100.0, 100.0, 1, None);
+        big_root.children = (0..60_000u64).map(|i| rect(10_000 + i, i + 2)).collect();
+        let mut instance = Node::new(
+            1,
+            NodeKind::Frame,
+            "Big instance".into(),
+            0.0,
+            0.0,
+            100.0,
+            100.0,
+        );
+        instance.instance = Some(InstanceRef {
+            component: 300,
+            variant: 301,
+            overrides: Vec::new(),
+        });
+        // Expanded cache in authored order, as resolve leaves it.
+        instance.children = (0..60_000u64).map(|i| rect(100_000 + i, i + 2)).collect();
+        let mut doc = Document::new();
+        doc.schema_version = 2;
+        doc.components = vec![def(300, "Big", 301, big_root, 60_002)];
+        doc.nodes = vec![instance];
+        doc.next_id = 200_000;
+
+        for render in 0..2 {
+            let mut visits = 0;
+            let page = doc.override_targets_range_counted(1, 0, 51, &mut visits);
+            assert_eq!(page.len(), 51, "page + has-more probe");
+            assert_eq!(page[0].path, vec![seg(300, 2)]);
+            assert_eq!(page[50].path, vec![seg(300, 52)]);
+            assert!(
+                visits <= 100,
+                "render {render}: first page visited {visits} authored nodes, \
+                 must stay page-bounded, not rebuild a 60,001-node index"
+            );
+        }
+        // A later page's work scales with offset + page (the
+        // targets counted past), still never the whole master
+        // for an early page.
+        let mut visits = 0;
+        let page = doc.override_targets_range_counted(1, 50, 51, &mut visits);
+        assert_eq!(page.len(), 51);
+        assert_eq!(page[0].path, vec![seg(300, 52)]);
+        assert!(
+            visits <= 200,
+            "second page visited {visits} authored nodes, must stay offset+page bounded"
+        );
     }
 
     #[test]

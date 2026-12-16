@@ -2781,6 +2781,80 @@ fn nested_instance_edit_master_opens_nested_component(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn reset_revealing_nested_override_status_is_neutral(cx: &mut TestAppContext) {
+    // Sol PR32: the fixture's authored nested Button instance
+    // carries its own text override ("Nested save"). Overriding
+    // the same label from the outer canvas instance and then
+    // resetting reveals the nested override, NOT the master —
+    // so neither per-field reset nor Reset All may claim the
+    // field/instance "follows master again"; they report only
+    // that this instance's override was removed.
+    let json = include_str!("../../../examples/components.craft.json");
+    let doc = Document::from_json(json).expect("components fixture loads");
+    let outer = doc.nodes[1].id;
+    let nested_label = doc.nodes[1].children[1].children[1].id;
+    assert_eq!(doc.find(nested_label).unwrap().text, "Nested save");
+    let (owner, path) = doc.cache_override_path(nested_label).unwrap();
+    assert_eq!(owner, outer);
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, _window, cx| {
+        reset_viewport(app);
+        let label_text = |app: &CraftApp| {
+            app.doc.find(outer).unwrap().children[1].children[1]
+                .text
+                .clone()
+        };
+        // Outer override masks the nested one.
+        assert_eq!(
+            app.doc
+                .set_override(owner, &path, OverrideValue::Text("Outer save".into())),
+            figcraft_doc::SetOverrideOutcome::Set
+        );
+        assert_eq!(label_text(app), "Outer save");
+
+        // Per-field reset reveals the nested override.
+        app.selection = vec![outer];
+        app.reset_override_at(owner, path.clone(), OverrideKind::Text, cx);
+        assert_eq!(
+            label_text(app),
+            "Nested save",
+            "reset reveals the authored nested override, not the master"
+        );
+        assert!(
+            app.status.contains("override removed from this instance"),
+            "status: {}",
+            app.status
+        );
+        assert!(
+            !app.status.contains("follows master"),
+            "status must not promise master tracking: {}",
+            app.status
+        );
+
+        // Reset All makes the same honest claim.
+        assert_eq!(
+            app.doc
+                .set_override(owner, &path, OverrideValue::Text("Outer save".into())),
+            figcraft_doc::SetOverrideOutcome::Set
+        );
+        assert_eq!(label_text(app), "Outer save");
+        app.selection = vec![outer];
+        app.reset_all_overrides_selection(cx);
+        assert_eq!(label_text(app), "Nested save");
+        assert!(
+            app.status.contains("from this instance"),
+            "status: {}",
+            app.status
+        );
+        assert!(
+            !app.status.contains("follows master"),
+            "status must not promise master tracking: {}",
+            app.status
+        );
+    });
+}
+
+#[gpui::test]
 fn measured_override_commits_and_resets_keep_measured_bounds(cx: &mut TestAppContext) {
     // Sol PR32: Properties override commits and resets resolve
     // with the app's paint measurer inside the transaction, so
@@ -3101,7 +3175,7 @@ fn override_sections_paginate_bounded_and_reset_on_selection_change(cx: &mut Tes
 
         // Next REPLACES the window: still one page of rows,
         // the second slice — earlier rows are not retained.
-        app.step_override_page(frame, true, true, cx);
+        app.step_override_page(frame, true, true, 0, cx);
         let (page, has_more, page_idx) = app.override_targets_page(frame);
         assert_eq!(page.len(), OVERRIDE_PAGE_SIZE, "window stays bounded");
         assert_eq!(
@@ -3110,7 +3184,7 @@ fn override_sections_paginate_bounded_and_reset_on_selection_change(cx: &mut Tes
         );
         assert!(has_more);
         assert_eq!(page_idx, 1);
-        app.step_override_page(frame, true, true, cx);
+        app.step_override_page(frame, true, true, 1, cx);
         let (page, has_more, page_idx) = app.override_targets_page(frame);
         assert_eq!(page.len(), 20);
         assert_eq!(
@@ -3121,7 +3195,7 @@ fn override_sections_paginate_bounded_and_reset_on_selection_change(cx: &mut Tes
         assert_eq!(page_idx, 2);
 
         // Prev returns to the previous window, same bound.
-        app.step_override_page(frame, true, false, cx);
+        app.step_override_page(frame, true, false, 2, cx);
         let (page, has_more, page_idx) = app.override_targets_page(frame);
         assert_eq!(page.len(), OVERRIDE_PAGE_SIZE);
         assert_eq!(
@@ -3133,27 +3207,45 @@ fn override_sections_paginate_bounded_and_reset_on_selection_change(cx: &mut Tes
 
         // Stored-override window pages the same bounded way
         // and clamps to the last page.
-        app.step_override_page(frame, false, true, cx);
+        app.step_override_page(frame, false, true, 0, cx);
         assert_eq!(
             app.override_list_window(frame, total),
             (OVERRIDE_PAGE_SIZE, OVERRIDE_PAGE_SIZE * 2, 1)
         );
-        app.step_override_page(frame, false, true, cx);
+        app.step_override_page(frame, false, true, 1, cx);
         assert_eq!(
             app.override_list_window(frame, total),
             (OVERRIDE_PAGE_SIZE * 2, total, 2)
         );
-        app.step_override_page(frame, false, true, cx);
+        app.step_override_page(frame, false, true, 2, cx);
         assert_eq!(
             app.override_list_window(frame, total),
             (OVERRIDE_PAGE_SIZE * 2, total, 2),
             "past-the-end page clamps to the last window"
         );
-        app.step_override_page(frame, false, false, cx);
-        app.step_override_page(frame, false, false, cx);
+        // Shrink under the deep raw index (Sol PR32): undoing
+        // half the overrides leaves 60, so the panel displays
+        // the clamped page 1 — and the FIRST Prev click must
+        // leave it for page 0, not redisplay page 1 by
+        // decrementing the raw index (3 → 2, still clamped).
+        app.doc
+            .find_mut(frame)
+            .unwrap()
+            .instance
+            .as_mut()
+            .unwrap()
+            .overrides
+            .truncate(60);
         assert_eq!(
-            app.override_list_window(frame, total),
-            (OVERRIDE_PAGE_SIZE, OVERRIDE_PAGE_SIZE * 2, 1)
+            app.override_list_window(frame, 60),
+            (OVERRIDE_PAGE_SIZE, 60, 1),
+            "shrunk list displays the clamped page"
+        );
+        app.step_override_page(frame, false, false, 1, cx);
+        assert_eq!(
+            app.override_list_window(frame, 60),
+            (0, OVERRIDE_PAGE_SIZE, 0),
+            "first Prev after shrink steps from the effective page"
         );
 
         // A → B: selecting the other instance and rendering

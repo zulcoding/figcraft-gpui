@@ -648,7 +648,10 @@ impl CraftApp {
         if self.doc.reset_override_with(owner, path, kind, &measurer) {
             self.history.push_snapshot(snapshot);
             self.prune_selection();
-            self.status = format!("Override reset: {kind:?} follows master again");
+            // Neutral wording (Sol PR32): removing the owner's
+            // override may reveal an authored nested instance's
+            // own override, so do not promise master tracking.
+            self.status = format!("Override reset: {kind:?} override removed from this instance");
         } else {
             self.status = "Override reset refused: resolve failed (component caps or id allocator)"
                 .to_string();
@@ -698,7 +701,8 @@ impl CraftApp {
         if dropped > 0 {
             self.history.push_snapshot(snapshot);
             self.prune_selection();
-            self.status = format!("Reset {dropped} override(s) — instance follows master");
+            // As above: nested authored overrides may remain.
+            self.status = format!("Reset {dropped} override(s) from this instance");
         } else if present > 0 {
             self.status =
                 "Reset overrides refused: resolve failed (component caps or id allocator)"
