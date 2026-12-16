@@ -4154,7 +4154,7 @@ mod tests {
     use super::*;
     use crate::{
         AxisSizing, ComponentDef, History, InstanceRef, LayoutSizing, Override, OverrideValue,
-        Variant, VariantAxis,
+        Variant,
     };
 
     pub(super) fn authored(
