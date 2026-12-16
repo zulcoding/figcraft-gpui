@@ -3058,7 +3058,6 @@ mod tests {
         assert!(doc
             .create_child(cache_label, NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0)
             .is_none());
-        assert!(doc.duplicate(&[1]).is_empty(), "instance duplicate guarded");
         assert!(doc.duplicate(&[cache_label]).is_empty());
         assert!(
             doc.copy(&[1]).is_empty(),
@@ -3074,6 +3073,12 @@ mod tests {
         doc.set_text(cache_label, "nope");
         assert!(!doc.set_name(cache_label, "nope"));
         assert_eq!(doc, before, "guards leave the document untouched");
+        // Duplicate instance is allowed (RFC 0002 §9 matrix, PR31):
+        // the copy stays linked to the same component.
+        let dup = doc.duplicate(&[1]);
+        assert_eq!(dup.len(), 1, "instance duplicate allowed");
+        assert!(doc.is_instance(dup[0]));
+        assert!(doc.remove(dup[0]).is_some());
         // Instance itself still moves/renames/deletes like a frame.
         assert!(doc.move_node(1, 10.0, 0.0));
         assert!(doc.set_name(1, "Renamed instance"));

@@ -2117,9 +2117,9 @@ mod tests {
         assert!(detached.instance.is_none());
         assert_eq!(detached.sizing.width.mode, SizeMode::Fixed);
         assert_eq!(detached.sizing.height.mode, SizeMode::Fixed);
-        // Expanded children extent: C instance 8+120 wide, B label
-        // 32+20 tall.
-        assert_eq!((detached.w, detached.h), (128.0, 52.0));
+        // Expanded children extent: C instance hugs its label
+        // (8+80 wide), B label 32+20 tall.
+        assert_eq!((detached.w, detached.h), (88.0, 52.0));
         // Stable across resolve (no snap to stale 120x40).
         assert!(doc.resolve());
         let a_root = &doc
@@ -2129,7 +2129,7 @@ mod tests {
             .unwrap()
             .variants[0]
             .root;
-        assert_eq!((a_root.children[0].w, a_root.children[0].h), (128.0, 52.0));
+        assert_eq!((a_root.children[0].w, a_root.children[0].h), (88.0, 52.0));
     }
 
     #[test]
