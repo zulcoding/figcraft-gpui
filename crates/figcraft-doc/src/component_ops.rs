@@ -2708,11 +2708,33 @@ mod master_tests {
         // Dot PR31 P2s: batch moves capture rects once (sibling
         // removal cannot reflow later siblings), solved with the
         // caller's measurer (paint geometry, not Approx).
-        let (mut doc, comp, variant, _inst, root, icon, label) = card_doc();
-        // Label hugs its text so the measurer drives its width.
-        assert!(doc
-            .master_set_sizing(comp, variant, label, true, SizeMode::Hug)
-            .is_changed());
+        // Fixture: freeform root, auto-layout stack (icon + Hug
+        // label), fixed freeform destination frame.
+        let mut doc = Document::new();
+        let frame = doc.create(NodeKind::Frame, 0.0, 0.0, 400.0, 200.0);
+        let stack = doc
+            .create_child(frame, NodeKind::Frame, 0.0, 0.0, 300.0, 40.0)
+            .unwrap();
+        let icon_c = doc
+            .create_child(stack, NodeKind::Rectangle, 12.0, 12.0, 16.0, 16.0)
+            .unwrap();
+        let label_c = doc
+            .create_child(stack, NodeKind::Text, 36.0, 12.0, 80.0, 20.0)
+            .unwrap();
+        doc.set_text(label_c, "Hello");
+        doc.find_mut(label_c).unwrap().sizing.width.mode = SizeMode::Hug;
+        let _dest_c = doc
+            .create_child(frame, NodeKind::Frame, 0.0, 100.0, 200.0, 40.0)
+            .unwrap();
+        let comp = doc.create_component_from_frame(frame).unwrap();
+        let variant = doc.components[0].default_variant;
+        let root = doc.components[0].variants[0].root.clone();
+        let stack_id = root.children[0].id;
+        let icon = root.children[0].children[0].id;
+        let label = root.children[0].children[1].id;
+        let dest = root.children[1].id;
+        let _ = (icon_c, label_c);
+
         let layout = AutoLayout {
             axis: Axis::Horizontal,
             gap: 8.0,
@@ -2720,11 +2742,8 @@ mod master_tests {
             ..Default::default()
         };
         assert!(doc
-            .master_set_layout(comp, variant, root, Some(layout))
+            .master_set_layout(comp, variant, stack_id, Some(layout))
             .is_changed());
-        let (_, dest) =
-            doc.master_add_child(comp, variant, root, NodeKind::Frame, 0.0, 0.0, 200.0, 40.0);
-        let dest = dest.unwrap();
 
         let wide = |text: &str, fs: f32| (text.chars().count() as f32 * 20.0, fs * 2.0);
         let rect_of = |doc: &Document, id: u64| {
@@ -2739,8 +2758,10 @@ mod master_tests {
         };
         let icon_before = rect_of(&doc, icon);
         let label_before = rect_of(&doc, label);
-        // Wide measurer: label is 100 wide, dest sits after it.
+        // Wide measurer: label is 100 wide (Approx would differ).
         assert_eq!(label_before.2, 100.0);
+        assert_eq!(icon_before, (12.0, 12.0, 16.0, 16.0));
+        assert_eq!(label_before.0, 36.0);
 
         let mut history = History::new();
         history.commit(&doc);
@@ -2760,9 +2781,11 @@ mod master_tests {
         assert!(history.undo(&mut doc));
         assert_eq!(rect_of(&doc, icon), icon_before);
         assert_eq!(
-            doc.components[0].variants[0].root.children.len(),
-            3,
-            "icon+label+dest back under root"
+            doc.components[0].variants[0].root.children[0]
+                .children
+                .len(),
+            2,
+            "icon+label back in stack"
         );
     }
 }
