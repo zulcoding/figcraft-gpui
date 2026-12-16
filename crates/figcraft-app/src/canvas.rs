@@ -167,8 +167,11 @@ impl CraftApp {
                                 .map(|node| (node.kind, node.instance.is_some()));
                             if let Some((kind, is_instance)) = hit {
                                 if kind == NodeKind::Text && !is_instance {
-                                    let snapshot = self.doc.clone();
-                                    self.begin_text_edit(raw_hit, false, snapshot, cx);
+                                    // No document snapshot clone
+                                    // (Sol PR32): the override
+                                    // session captures only the
+                                    // override identity and text.
+                                    self.begin_cache_text_edit(raw_hit, cx);
                                     let (ox, oy, _, _) = self.canvas_rect.get();
                                     self.text_click_at(window, sx - ox, sy - oy, false, cx);
                                     self.drag = Drag::TextSelect;

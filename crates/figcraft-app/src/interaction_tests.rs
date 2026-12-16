@@ -2301,6 +2301,13 @@ fn inline_text_override_double_click_ui(cx: &mut TestAppContext) {
         app.canvas_mouse_down(&dbl, window, cx);
         assert!(!app.in_master(), "cache double-click is not master edit");
         assert!(app.text_edit.is_some(), "inline override session opens");
+        // Sol PR32: an override session retains no opening
+        // document snapshot (the commit transaction snapshots
+        // itself); only the override identity and text.
+        let session = app.text_edit.as_ref().unwrap();
+        assert!(session.is_override);
+        assert!(session.snapshot.is_none(), "cache session clones no doc");
+        assert!(session.override_target.is_some());
         assert_eq!(app.selection, vec![label_cache]);
         app.on_key_down(&ctrl_key("a"), window, cx);
         type_text(app, window, cx, "World");

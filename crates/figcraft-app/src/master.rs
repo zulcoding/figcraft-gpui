@@ -531,7 +531,9 @@ impl CraftApp {
         let Some((owner, path)) = resolved else {
             return false;
         };
-        self.doc.override_value(*owner, path, kind).is_some()
+        // Borrowed predicate (Sol PR32): never clone the
+        // stored payload (up to 1 MiB of Text) for a marker.
+        self.doc.has_override(*owner, path, kind)
     }
 
     /// Apply one override value to the selected cache node through
@@ -653,7 +655,7 @@ impl CraftApp {
         path: &[OverrideSegment],
         kind: OverrideKind,
     ) {
-        if self.doc.override_value(owner, path, kind).is_none() {
+        if !self.doc.has_override(owner, path, kind) {
             self.status = "No such override to reset".to_string();
             return;
         }

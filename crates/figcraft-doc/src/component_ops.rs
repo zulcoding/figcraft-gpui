@@ -2072,37 +2072,52 @@ impl Document {
     /// node itself yields a path ending at that instance node,
     /// which override operations reject as an endpoint (§6.2).
     pub fn cache_override_path(&self, id: u64) -> Option<(u64, Vec<OverrideSegment>)> {
-        self.cache_override_path_counted(id, &mut 0)
+        self.cache_override_path_counted(id, &mut 0, &mut 0)
     }
 
-    /// [`Document::cache_override_path`] plus the prefix work it
-    /// did — boundary segments pushed onto the shared prefix
-    /// plus segments copied into the returned path — so tests
-    /// can bound allocation/copy work when the selected node
-    /// sits after a large earlier subtree (Sol PR32). The walk
-    /// necessarily EXAMINES every earlier node (there is no id
-    /// index), but it must not clone the prefix per visited
-    /// node: one prefix vec is reused push/pop across the whole
-    /// traversal, plain nodes change neither it nor the
-    /// `(owner, family)` context, and leaves are never recursed
-    /// into. Prefix work is therefore O(boundaries entered +
-    /// path length), independent of how many flat cache
-    /// children precede the selected node.
+    /// [`Document::cache_override_path`] plus the work it did,
+    /// so tests can bound it when the selected node sits around
+    /// a large subtree (Sol PR32):
+    ///
+    /// - `prefix_work`: boundary segments pushed onto the shared
+    ///   prefix plus segments copied into the returned path.
+    ///   The walk must not clone the prefix per visited node:
+    ///   one prefix vec is reused push/pop across the whole
+    ///   traversal, plain nodes change neither it nor the
+    ///   `(owner, family)` context, and leaves are never
+    ///   recursed into. Prefix work is therefore O(boundaries
+    ///   entered + path length), independent of how many flat
+    ///   cache children precede the selected node.
+    /// - `visited`: nodes examined. Finding the target must stop
+    ///   the walk wherever it is — in particular a found
+    ///   AUTHORED node (no cache owner) is a definitive answer,
+    ///   not "keep searching": conflating the two made selecting
+    ///   a plain node placed before a huge instance cache scan
+    ///   that whole cache on every Properties render, which the
+    ///   prefix counter alone could not detect.
     fn cache_override_path_counted(
         &self,
         id: u64,
         prefix_work: &mut usize,
+        visited: &mut usize,
     ) -> Option<(u64, Vec<OverrideSegment>)> {
+        // Outer `Some` = target found (inner `None` = found
+        // authored, no owner path); outer `None` = not in this
+        // subtree, keep searching.
         fn walk(
             nodes: &[Node],
             ctx: &mut Option<(u64, u64)>,
             prefix: &mut Vec<OverrideSegment>,
             id: u64,
             prefix_work: &mut usize,
-        ) -> Option<(u64, Vec<OverrideSegment>)> {
+            visited: &mut usize,
+        ) -> Option<Option<(u64, Vec<OverrideSegment>)>> {
             for node in nodes {
+                *visited += 1;
                 if node.id == id {
-                    let (owner, family) = (*ctx)?;
+                    let Some((owner, family)) = *ctx else {
+                        return Some(None);
+                    };
                     // The one copy: the returned path itself.
                     *prefix_work += prefix.len() + 1;
                     let mut path = prefix.clone();
@@ -2110,7 +2125,7 @@ impl Document {
                         key: node.key,
                         component: family,
                     });
-                    return Some((owner, path));
+                    return Some(Some((owner, path)));
                 }
                 if node.children.is_empty() {
                     continue;
@@ -2136,7 +2151,7 @@ impl Document {
                     },
                     None => false,
                 };
-                let found = walk(&node.children, ctx, prefix, id, prefix_work);
+                let found = walk(&node.children, ctx, prefix, id, prefix_work, visited);
                 if pushed {
                     prefix.pop();
                 }
@@ -2147,7 +2162,48 @@ impl Document {
             }
             None
         }
-        walk(&self.nodes, &mut None, &mut Vec::new(), id, prefix_work)
+        walk(
+            &self.nodes,
+            &mut None,
+            &mut Vec::new(),
+            id,
+            prefix_work,
+            visited,
+        )
+        .flatten()
+    }
+
+    /// Borrowed stored override for `(path, kind)` on a canvas
+    /// instance, if any — the one lookup behind
+    /// [`Document::override_value`] and
+    /// [`Document::has_override`], so presence checks never
+    /// clone the payload (Sol PR32).
+    fn override_ref(
+        &self,
+        instance_id: u64,
+        path: &[OverrideSegment],
+        kind: OverrideKind,
+    ) -> Option<&OverrideValue> {
+        let inst = self.find(instance_id)?.instance.as_ref()?;
+        inst.overrides
+            .iter()
+            .find(|ov| ov.path == path && ov.value.kind() == kind)
+            .map(|ov| &ov.value)
+    }
+
+    /// Whether `(path, kind)` carries a stored override on a
+    /// canvas instance (Sol PR32): borrowed predicate for
+    /// presence-only checks (Properties reset markers, reset
+    /// existence), which previously cloned the whole value —
+    /// up to the 1 MiB Text cap — on every render just to call
+    /// `.is_some()`.
+    pub fn has_override(
+        &self,
+        instance_id: u64,
+        path: &[OverrideSegment],
+        kind: OverrideKind,
+    ) -> bool {
+        self.override_ref(instance_id, path, kind).is_some()
     }
 
     /// Stored override value for `(path, kind)` on a canvas
@@ -2158,11 +2214,7 @@ impl Document {
         path: &[OverrideSegment],
         kind: OverrideKind,
     ) -> Option<OverrideValue> {
-        let inst = self.find(instance_id)?.instance.as_ref()?;
-        inst.overrides
-            .iter()
-            .find(|ov| ov.path == path && ov.value.kind() == kind)
-            .map(|ov| ov.value.clone())
+        self.override_ref(instance_id, path, kind).cloned()
     }
 
     /// Every overridable descendant of a canvas instance (§7.1),
@@ -4047,6 +4099,12 @@ mod master_tests {
         );
         assert!(cache_texts(&doc, 3).contains(&"Nested!".to_string()));
         assert_eq!(label_cache(&doc, 1).text, "Button", "sibling unaffected");
+        // Borrowed presence predicate (Sol PR32): exact
+        // (owner, path, kind) only.
+        assert!(doc.has_override(owner, &path, OverrideKind::Text));
+        assert!(!doc.has_override(owner, &path, OverrideKind::Fill));
+        assert!(!doc.has_override(1, &path, OverrideKind::Text));
+        assert!(!doc.has_override(999, &path, OverrideKind::Text));
         // Stored on the outer canvas instance only; the authored
         // nested instance inside Outer's master is never mutated.
         let authored_nested = &doc.components[2].variants[0].root.children[0];
@@ -4058,6 +4116,7 @@ mod master_tests {
             .is_empty());
         assert!(doc.reset_override(owner, &path, OverrideKind::Text));
         assert!(cache_texts(&doc, 3).contains(&"Button".to_string()));
+        assert!(!doc.has_override(owner, &path, OverrideKind::Text));
     }
 
     #[test]
@@ -4118,8 +4177,9 @@ mod master_tests {
         // owner/path are the SECOND instance's, unpolluted by
         // the first subtree's boundary segment.
         let mut work = 0;
+        let mut visited = 0;
         assert_eq!(
-            doc.cache_override_path_counted(4, &mut work),
+            doc.cache_override_path_counted(4, &mut work, &mut visited),
             Some((3, vec![seg(100, 3)]))
         );
         assert!(
@@ -4131,8 +4191,9 @@ mod master_tests {
         // Selected as the LAST of the 60,000 flat children:
         // same bound, with the nested boundary segment kept.
         let mut work = 0;
+        let mut visited = 0;
         assert_eq!(
-            doc.cache_override_path_counted(69_999, &mut work),
+            doc.cache_override_path_counted(69_999, &mut work, &mut visited),
             Some((1, vec![seg(300, 2), seg(100, 60_001)]))
         );
         assert!(
@@ -4140,6 +4201,75 @@ mod master_tests {
             "prefix work {work} must stay O(depth) inside the \
              large flat cache too"
         );
+    }
+
+    #[test]
+    fn cache_override_path_found_authored_stops_before_large_cache() {
+        // Sol PR32: a plain node placed BEFORE an instance with
+        // 60,000 cache children — at top level, inside the first
+        // plain frame, and the instance root itself — is a
+        // definitive "found authored, no owner" answer. The walk
+        // must stop there instead of treating it as "not found"
+        // and scanning the unrelated cache on every Properties
+        // render. The visited counter is what detects that scan;
+        // prefix work stayed 0 either way.
+        let rect = |id: u64, key: u64| {
+            authored(
+                id,
+                NodeKind::Rectangle,
+                "c",
+                1.0,
+                1.0,
+                key,
+                Some(Point { x: 0.0, y: 0.0 }),
+            )
+        };
+        let mut frame = authored(2, NodeKind::Frame, "plain", 100.0, 100.0, 0, None);
+        frame.children = vec![rect(3, 0)];
+        let mut instance = authored(4, NodeKind::Frame, "instance", 100.0, 100.0, 0, None);
+        instance.instance = Some(InstanceRef {
+            component: 100,
+            variant: 101,
+            overrides: Vec::new(),
+        });
+        instance.children = (0..60_000u64).map(|i| rect(10_000 + i, i + 2)).collect();
+        let mut doc = Document::new();
+        doc.schema_version = 2;
+        doc.nodes = vec![rect(1, 0), frame, instance];
+        doc.next_id = 100_000;
+        let total = 4 + 60_000;
+
+        for (id, want_visited) in [(1, 1), (3, 3), (4, 4)] {
+            let (mut work, mut visited) = (0, 0);
+            assert_eq!(
+                doc.cache_override_path_counted(id, &mut work, &mut visited),
+                None,
+                "authored node {id} has no owner path"
+            );
+            assert_eq!(
+                visited, want_visited,
+                "found authored {id} must stop the walk, not scan the 60,000-child cache after it"
+            );
+            assert_eq!(work, 0);
+        }
+
+        // Not found is the only case that examines everything —
+        // and the counter proves it would catch the scan above.
+        let (mut work, mut visited) = (0, 0);
+        assert_eq!(
+            doc.cache_override_path_counted(999_999, &mut work, &mut visited),
+            None
+        );
+        assert_eq!(visited, total);
+
+        // A cache node after the authored siblings still resolves
+        // to its owner/path (found-cache is unaffected).
+        let (mut work, mut visited) = (0, 0);
+        assert_eq!(
+            doc.cache_override_path_counted(69_999, &mut work, &mut visited),
+            Some((4, vec![seg(100, 60_001)]))
+        );
+        assert_eq!(visited, total);
     }
 
     #[test]

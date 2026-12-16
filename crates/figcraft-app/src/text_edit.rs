@@ -41,8 +41,15 @@ pub(crate) struct TextEditSession {
     /// selection points at when the session ends. `Some` iff
     /// `is_override`.
     pub(crate) override_target: Option<(u64, Vec<OverrideSegment>)>,
-    /// Document before the session (before creation when `is_new`).
-    pub(crate) snapshot: Document,
+    /// Document before the session (before creation when
+    /// `is_new`). `None` for cache/override sessions (Sol PR32):
+    /// their commit goes through `apply_cache_override_at`, which
+    /// takes its own pre-commit snapshot, so retaining an opening
+    /// deep clone of the whole document for the session's lifetime
+    /// would double the expanded-text footprint for nothing.
+    /// `Some` exactly for authored sessions, whose commit pushes
+    /// this as the one undo entry.
+    pub(crate) snapshot: Option<Document>,
 }
 
 impl Deref for TextEditSession {
@@ -58,11 +65,35 @@ impl DerefMut for TextEditSession {
 }
 
 impl CraftApp {
+    /// Authored text session: `snapshot` is the pre-session (or
+    /// pre-creation) document the commit records as its undo
+    /// entry. Cache text must use
+    /// [`CraftApp::begin_cache_text_edit`] instead, which takes
+    /// no snapshot at all (Sol PR32).
     pub(crate) fn begin_text_edit(
         &mut self,
         id: u64,
         is_new: bool,
         snapshot: Document,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_text_edit_inner(id, is_new, Some(snapshot), cx);
+    }
+
+    /// Cache text session inside an instance (Sol PR32): captures
+    /// only the override identity `(owner, path)` and the text.
+    /// No document snapshot is cloned or retained — the override
+    /// commit transaction snapshots at commit time, and only if
+    /// the buffer actually changed.
+    pub(crate) fn begin_cache_text_edit(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.begin_text_edit_inner(id, false, None, cx);
+    }
+
+    fn begin_text_edit_inner(
+        &mut self,
+        id: u64,
+        is_new: bool,
+        snapshot: Option<Document>,
         cx: &mut Context<Self>,
     ) {
         if self.in_master() {
@@ -80,6 +111,12 @@ impl CraftApp {
         // instance (§9); plain text edits the node itself.
         let override_target = self.doc.cache_override_path(id);
         let is_override = override_target.is_some();
+        if snapshot.is_none() && !is_override {
+            // Cache entry point on an authored node: there is no
+            // opening snapshot to record at commit, so refuse to
+            // open a session that could not undo correctly.
+            return;
+        }
         let original = node.text.clone();
         self.selection = vec![id];
         self.text_edit = Some(TextEditSession {
@@ -89,7 +126,10 @@ impl CraftApp {
             is_new: is_new && !is_override,
             is_override,
             override_target,
-            snapshot,
+            // Even if an authored entry point was handed a cache
+            // node, never retain the clone for an override
+            // session (Sol PR32).
+            snapshot: if is_override { None } else { snapshot },
         });
         self.status = if is_override {
             "Editing instance text override — Enter/click outside to commit, Esc to cancel"
@@ -201,7 +241,12 @@ impl CraftApp {
                 return false;
             }
             let session = self.text_edit.take().unwrap();
-            self.history.push_snapshot(session.snapshot);
+            // Authored sessions carry their opening snapshot;
+            // `pre_commit` is the same pre-edit state for an
+            // existing node and only stands in if that invariant
+            // was somehow broken, so history is never lost.
+            self.history
+                .push_snapshot(session.snapshot.unwrap_or(pre_commit));
             self.status = "Text committed".to_string();
             cx.notify();
             return true;
