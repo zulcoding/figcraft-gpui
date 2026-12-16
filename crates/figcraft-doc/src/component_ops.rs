@@ -82,7 +82,7 @@ pub struct MasterPreview {
 // stored children are cache/empty, never authored intent).
 // ---------------------------------------------------------------------------
 
-fn find_tree<'a>(node: &'a Node, id: u64) -> Option<&'a Node> {
+fn find_tree(node: &Node, id: u64) -> Option<&Node> {
     if node.id == id {
         return Some(node);
     }
@@ -92,7 +92,7 @@ fn find_tree<'a>(node: &'a Node, id: u64) -> Option<&'a Node> {
     node.children.iter().find_map(|c| find_tree(c, id))
 }
 
-fn find_tree_mut<'a>(node: &'a mut Node, id: u64) -> Option<&'a mut Node> {
+fn find_tree_mut(node: &mut Node, id: u64) -> Option<&mut Node> {
     if node.id == id {
         return Some(node);
     }
@@ -102,7 +102,7 @@ fn find_tree_mut<'a>(node: &'a mut Node, id: u64) -> Option<&'a mut Node> {
     node.children.iter_mut().find_map(|c| find_tree_mut(c, id))
 }
 
-fn parent_tree<'a>(node: &'a Node, id: u64) -> Option<&'a Node> {
+fn parent_tree(node: &Node, id: u64) -> Option<&Node> {
     if node.instance.is_some() {
         return None;
     }
@@ -136,7 +136,7 @@ fn shift_subtree(node: &mut Node, dx: f32, dy: f32) {
 }
 
 fn alloc_id(next_id: &mut u64) -> Option<u64> {
-    if *next_id == 0 || *next_id >= u64::MAX {
+    if *next_id == 0 || *next_id == u64::MAX {
         return None;
     }
     let id = *next_id;
@@ -612,6 +612,7 @@ impl Document {
     /// original sizing, freeform position follows the dragged origin,
     /// managed/root position is not intent. Rects are in
     /// master-preview coordinates.
+    #[allow(clippy::too_many_arguments)] // mirrors canvas resize_node intent args
     pub fn master_resize_node(
         &mut self,
         component: u64,
@@ -848,6 +849,7 @@ impl Document {
     /// master-preview coordinates; freeform parents store offset
     /// intent, auto-layout parents append to the flow. Fresh id and
     /// fresh template key from the family allocator (§6.1).
+    #[allow(clippy::too_many_arguments)] // placement + kind, mirrors create_child
     pub fn master_add_child(
         &mut self,
         component: u64,
@@ -1543,6 +1545,7 @@ impl Document {
         // containing variant is matched exactly: the same key in a
         // sibling variant is a different boundary.
         let registry = self.components.clone();
+        #[allow(clippy::too_many_arguments)] // boundary context threaded through owners
         fn rewrite(
             registry: &[crate::ComponentDef],
             owner_component: u64,
