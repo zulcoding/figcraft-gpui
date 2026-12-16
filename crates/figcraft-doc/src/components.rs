@@ -122,21 +122,18 @@ impl OverrideValue {
 // Lookup helpers
 // ---------------------------------------------------------------------------
 
-pub(crate) fn find_component<'a>(
-    components: &'a [ComponentDef],
-    id: u64,
-) -> Option<&'a ComponentDef> {
+pub(crate) fn find_component(components: &[ComponentDef], id: u64) -> Option<&ComponentDef> {
     components.iter().find(|c| c.id == id)
 }
 
-pub(crate) fn find_variant<'a>(def: &'a ComponentDef, id: u64) -> Option<&'a Variant> {
+pub(crate) fn find_variant(def: &ComponentDef, id: u64) -> Option<&Variant> {
     def.variants.iter().find(|v| v.id == id)
 }
 
 /// Authored node with `key` in a variant tree. Authored traversal
 /// stops at instance nodes (their stored children are always empty).
-pub(crate) fn authored_by_key<'a>(variant: &'a Variant, key: u64) -> Option<&'a Node> {
-    fn walk<'a>(node: &'a Node, key: u64) -> Option<&'a Node> {
+pub(crate) fn authored_by_key(variant: &Variant, key: u64) -> Option<&Node> {
+    fn walk(node: &Node, key: u64) -> Option<&Node> {
         if node.key == key {
             return Some(node);
         }
@@ -489,8 +486,8 @@ impl<'a> Accountant<'a> {
     fn authored_contribution(
         &mut self,
         node: &Node,
-        owner_component: u64,
-        owner_variant: u64,
+        _owner_component: u64,
+        _owner_variant: u64,
         ref_depth: u32,
         rel_depth: u32,
     ) -> Result<Summary, String> {
@@ -533,8 +530,8 @@ impl<'a> Accountant<'a> {
         for child in &node.children {
             let part = self.authored_contribution(
                 child,
-                owner_component,
-                owner_variant,
+                _owner_component,
+                _owner_variant,
                 ref_depth,
                 rel_depth + 1,
             )?;
