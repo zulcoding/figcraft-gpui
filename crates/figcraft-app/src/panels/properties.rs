@@ -493,12 +493,16 @@ impl CraftApp {
             self.override_page_key = key;
             self.override_targets_page_idx = 0;
             self.override_list_page_idx = 0;
-            // The retained authored index belongs to the same
+            // The retained family lookups belong to the same
             // page context (Sol PR32): leaving the instance
-            // (or entering master-edit) frees it instead of
+            // (or entering master-edit) frees them instead of
             // retaining a near-cap master index indefinitely;
-            // renders within the context reuse it.
-            self.override_target_index.clear();
+            // renders within the context reuse them. The
+            // registry position index is keyed by authored
+            // revision, not owner, so it survives the switch
+            // (one small entry per variant) and the next owner
+            // does not rescan the registry per family.
+            self.override_target_index.clear_families();
             // The Swap chooser belongs to the same page context
             // (Sol PR32): a selection/component change closes
             // it and resets its page, so it never resurrects
@@ -699,10 +703,10 @@ impl CraftApp {
     /// doc lookup — never one authored-tree scan per row.
     pub(crate) fn append_override_sections(
         &mut self,
-        panel: Div,
+        panel: Stateful<Div>,
         owner: u64,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let (targets, targets_has_more, targets_page) = self.override_targets_page(owner);
         let overrides: &[Override] = self
             .doc
@@ -1260,6 +1264,21 @@ impl CraftApp {
                     None if node.instance.is_some() => Some(sel),
                     None => None,
                 };
+                // Owned scalars for everything read after the
+                // Component section (Sol PR32): appending the
+                // override sections takes `&mut self` (the
+                // retained target index), so the `node` borrow
+                // must end before that call — kind/fill are
+                // `Copy` and the instance identity is three
+                // words, never a subtree clone. The sizing /
+                // layout rows above the Component section are
+                // the borrow's last uses.
+                let node_kind = node.kind;
+                let node_fill = node.fill;
+                let node_instance = node
+                    .instance
+                    .as_ref()
+                    .map(|inst| (inst.component, inst.variant, inst.overrides.len()));
                 panel = panel
                     .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
                         "{} · id {}{}",
@@ -1319,9 +1338,9 @@ impl CraftApp {
                 }
                 // Components: instance identity + actions, cache
                 // override context, or create-from-frame.
-                if node.instance.is_some()
+                if node_instance.is_some()
                     || is_cache
-                    || node.kind == NodeKind::Frame
+                    || node_kind == NodeKind::Frame
                     || !self.doc.components.is_empty()
                 {
                     panel = panel.child(self.section_label("Component"));
@@ -1361,13 +1380,13 @@ impl CraftApp {
                             );
                         panel = self.append_override_sections(panel, owner, cx);
                     }
-                    if let Some(inst) = &node.instance {
+                    if let Some((nested_component, _, _)) = node_instance {
                         // Nested instance (Sol PR32 P3): the canvas
                         // status advertises Edit master from
                         // Properties — render that action for the
                         // NESTED component/variant here, not only
                         // the outer instance's.
-                        let nested_name = self.component_name(inst.component);
+                        let nested_name = self.component_name(nested_component);
                         panel = panel
                             .child(self.section_label(
                                 "Nested instance: override its children, not the instance itself",
@@ -1386,21 +1405,20 @@ impl CraftApp {
                                 )),
                             );
                     }
-                } else if let Some(inst) = &node.instance {
-                    let comp_name = self.component_name(inst.component);
+                } else if let Some((component, variant, override_count)) = node_instance {
+                    let comp_name = self.component_name(component);
                     panel = panel
                         .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
-                            "◈ Instance of {comp_name} · {} override(s)",
-                            inst.overrides.len()
+                            "◈ Instance of {comp_name} · {override_count} override(s)"
                         )))
                         .child(self.render_instance_actions(
-                            inst.component,
-                            inst.variant,
-                            inst.overrides.len(),
+                            component,
+                            variant,
+                            override_count,
                             cx,
                         ));
                     panel = self.append_override_sections(panel, sel, cx);
-                } else if node.kind == NodeKind::Frame {
+                } else if node_kind == NodeKind::Frame {
                     panel = panel.child(self.action_button(
                         "Create component",
                         ActionKind::CreateComponent,
@@ -1436,7 +1454,7 @@ impl CraftApp {
                             })),
                         );
                 }
-                if node.kind == NodeKind::Text && node.instance.is_none() {
+                if node_kind == NodeKind::Text && node_instance.is_none() {
                     panel = panel.child(self.labeled_field("Text", FieldId::Text, cx));
                     if is_cache
                         && self.cache_field_overridden_at(
@@ -1481,7 +1499,7 @@ impl CraftApp {
                 // Fill swatches + hex field.
                 let mut swatches = div().flex().flex_row().gap_2();
                 for color in SWATCHES {
-                    let current = node.fill == color;
+                    let current = node_fill == color;
                     swatches = swatches.child(
                         div()
                             .id(format!("swatch-{}", color.to_hex()))

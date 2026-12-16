@@ -3224,6 +3224,91 @@ fn cache_double_click_in_resize_handle_zone_two_clicks(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn shift_double_click_cache_in_resize_handle_zone_toggles_twice(cx: &mut TestAppContext) {
+    // Sol PR32: Shift precedence over resize capture, actual
+    // two-mouse-down sequence. The instance is already
+    // selected and its 4x4 cache child sits entirely inside
+    // the top-left resize-handle zone at (102, 82): both
+    // Shift presses must toggle the owner off and back on —
+    // neither may capture the resize handle.
+    let mut doc = Document::new();
+    let frame = doc.create(NodeKind::Frame, 100.0, 80.0, 160.0, 48.0);
+    doc.find_mut(frame).unwrap().name = "Card".into();
+    doc.create_child(frame, NodeKind::Rectangle, 102.0, 82.0, 4.0, 4.0)
+        .unwrap();
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let rect_cache = app.doc.find(frame).unwrap().children[0].id;
+        assert_eq!(app.doc.hit_test(102.0, 82.0), Some(rect_cache));
+        assert_eq!(
+            app.doc.outermost_instance_ancestor(rect_cache),
+            Some(frame),
+            "point is the selected instance's cache child"
+        );
+        let before = app.doc.clone();
+        let depth = app.history.undo_depth();
+
+        // Mouse-down 1 (Shift): toggles the owner off instead
+        // of capturing its resize handle.
+        app.selection = vec![frame];
+        app.canvas_mouse_down(&down_shift(102.0, 82.0), window, cx);
+        assert!(
+            app.selection.is_empty(),
+            "first Shift press toggles owner off, selection: {:?}",
+            app.selection
+        );
+        assert!(
+            !matches!(app.drag, Drag::Resize { .. }),
+            "first Shift press does not capture resize"
+        );
+        app.canvas_mouse_up(&up(102.0, 82.0), window, cx);
+
+        // Mouse-down 2 (Shift, click_count 2): toggles the
+        // owner back on — no resize, no cache entry.
+        let mut shift_dbl = down_shift(102.0, 82.0);
+        shift_dbl.click_count = 2;
+        app.canvas_mouse_down(&shift_dbl, window, cx);
+        assert_eq!(
+            app.selection,
+            vec![frame],
+            "second Shift press toggles owner back on"
+        );
+        assert!(
+            !matches!(app.drag, Drag::Resize { .. }),
+            "second Shift press does not capture resize"
+        );
+        assert!(!app.in_master(), "no master-edit entry");
+        app.canvas_mouse_up(&up(102.0, 82.0), window, cx);
+        assert_eq!(app.doc, before, "shift toggles mutate nothing");
+        assert_eq!(app.history.undo_depth(), depth);
+
+        // Positive controls: a plain single click in the
+        // handle zone still resizes, and so does a Shift-click
+        // in the handle tolerance that hits no node (96, 82 is
+        // outside the frame, inside its 6px tolerance).
+        app.selection = vec![frame];
+        app.canvas_mouse_down(&down(102.0, 82.0), window, cx);
+        assert!(
+            matches!(app.drag, Drag::Resize { id, .. } if id == frame),
+            "plain single click in handle zone still resizes"
+        );
+        app.drag = Drag::None;
+        assert_eq!(app.doc.hit_test(96.0, 82.0), None);
+        app.canvas_mouse_down(&down_shift(96.0, 82.0), window, cx);
+        assert!(
+            matches!(app.drag, Drag::Resize { id, .. } if id == frame),
+            "Shift-click hitting no node still captures resize"
+        );
+        app.drag = Drag::None;
+        assert_eq!(app.doc, before);
+        assert_eq!(app.history.undo_depth(), depth);
+    });
+}
+
+#[gpui::test]
 fn override_sections_paginate_bounded_and_reset_on_selection_change(cx: &mut TestAppContext) {
     // Sol PR32: a large instance must not build a Properties
     // control per override target on every render. Each

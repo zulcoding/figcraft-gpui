@@ -375,11 +375,13 @@ pub(crate) struct CraftApp {
     /// (Sol PR32): reused across Properties renders of the
     /// same authored revision, so a repeated deep/last page
     /// does not rebuild a near-full master index per render.
-    /// Dropped when the pagination context changes (selection
-    /// / component / variant / master-edit) in
-    /// `sync_override_pagination`; a changed authored revision
-    /// (master edit, undo/redo, load) resets it inside the
-    /// doc fetch.
+    /// Family lookups are dropped when the pagination context
+    /// changes (selection / component / variant / master-edit)
+    /// in `sync_override_pagination`; the registry position
+    /// index is keyed by authored revision and survives owner
+    /// switches, and a changed authored revision (master edit,
+    /// undo/redo, load) resets the whole index inside the doc
+    /// fetch.
     pub(crate) override_target_index: OverrideTargetIndex,
     /// Properties Swap chooser (Sol PR32): closed by default so
     /// rendering an instance builds ONE toggle control, never a

@@ -123,10 +123,21 @@ impl CraftApp {
                         self.doc.outermost_instance_ancestor(hit) == Some(self.selection[0])
                             || (hit == self.selection[0] && self.doc.is_instance(hit))
                     });
+                // Shift-click on a node also takes precedence
+                // over resize capture (Sol PR32): with the
+                // instance already selected, both presses of a
+                // Shift-double-click on its cache child inside
+                // the handle zone must toggle the owner off and
+                // back on, not capture the handle twice. A
+                // Shift-click that hits no node (handle
+                // tolerance outside every node) still resizes,
+                // as does any plain single click.
+                let shift_toggle = ev.modifiers.shift && raw_hit.is_some();
                 // Resize handle next (single selection only).
                 // Cache nodes have no resize handles (§9: geometry is
                 // master intent).
                 let handle_hit = if !cache_double_click
+                    && !shift_toggle
                     && self.selection.len() == 1
                     && !self.doc.is_cache_descendant(self.selection[0])
                 {
@@ -378,8 +389,13 @@ impl CraftApp {
         };
         match self.tool {
             Tool::Select => {
-                // Resize handle first (single selection only).
-                if self.master_selection.len() == 1 {
+                let hit = self.master_hit(&preview.root, wx, wy);
+                // Resize handle first (single selection only),
+                // except Shift-click on a node toggles it
+                // (Sol PR32, same precedence as the canvas):
+                // both presses of a Shift-double-click inside
+                // the handle zone toggle, never capture resize.
+                if self.master_selection.len() == 1 && !(ev.modifiers.shift && hit.is_some()) {
                     let sel = self.master_selection[0];
                     fn find(node: &Node, id: u64) -> Option<Rect> {
                         if node.id == id {
@@ -414,7 +430,6 @@ impl CraftApp {
                         }
                     }
                 }
-                let hit = self.master_hit(&preview.root, wx, wy);
                 if let Some(hit) = hit {
                     // Shift-double-click is two toggles (Sol
                     // PR32), never nested-master entry or text

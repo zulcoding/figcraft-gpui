@@ -7,7 +7,7 @@
 //! mutate the definition and re-expand instances through the normal
 //! resolve pass, so canvas instances update immediately.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::components::{
     authored_by_key, find_component, find_variant, override_eligible, override_value_domain,
@@ -2168,18 +2168,31 @@ impl FamilyLookup {
 /// 50 rows. Any registry mutation through the document API
 /// takes a fresh revision stamp and the next fetch rebuilds;
 /// canvas, cache, and override edits leave the revision (and
-/// the index) untouched. Semantics match `resolve_override`
-/// exactly: first preorder match per key, roots/instance
+/// the index) untouched. Registry positions are indexed the
+/// same way (Sol PR32): one `(family, variant) -> (def,
+/// variant)` position map built in a single registry pass per
+/// authored revision, so an owner nesting thousands of
+/// distinct tiny families resolves each family in O(1)
+/// instead of rescanning the registry with `.position()` per
+/// family (quadratic in the family count). The position map
+/// is keyed by revision, not owner: dropping the family
+/// lookups on an owner switch keeps it. Semantics match
+/// `resolve_override` exactly: first preorder match per key,
+/// first registry match per family/variant id, roots/instance
 /// nodes are never endpoints, boundary lineage comes from the
 /// authored nested ref, stale cache is skipped, and paths
 /// past `MAX_REF_DEPTH` never resolve.
 pub struct OverrideTargetIndex {
     revision: u64,
     families: HashMap<(u64, u64), Option<FamilyLookup>>,
-    /// Cumulative authored schedule+visit work spent building
-    /// this index since the last reset, so callers/tests can
-    /// prove a repeated fetch reused it (delta zero) instead
-    /// of rebuilding.
+    /// Registry positions for `revision`; `None` until the
+    /// first lookup of that revision builds them in one pass.
+    positions: Option<HashMap<(u64, u64), (usize, usize)>>,
+    /// Cumulative work spent building this index since the
+    /// last reset — authored schedule+visit plus registry
+    /// position building/probing — so callers/tests can prove
+    /// a repeated fetch reused it (delta zero) instead of
+    /// rebuilding, and a wide-family fetch stays linear.
     work: usize,
 }
 
@@ -2194,23 +2207,71 @@ impl OverrideTargetIndex {
         Self {
             revision: 0,
             families: HashMap::new(),
+            positions: None,
             work: 0,
         }
     }
 
-    /// Drop every retained family lookup; the next fetch
-    /// rebuilds from the current authored revision.
+    /// Drop the whole index, registry positions included; the
+    /// next fetch rebuilds from the current authored revision.
+    /// Used when the revision changed, so no position from the
+    /// previous registry state can alias the new one.
     pub fn clear(&mut self) {
         self.revision = 0;
         self.families.clear();
+        self.positions = None;
         self.work = 0;
     }
 
-    /// Cumulative authored traversal work spent building this
-    /// index since creation/`clear` (Sol PR32): unchanged
+    /// Drop only the retained family lookups (Sol PR32): the
+    /// panel calls this when the selected owner changes, so a
+    /// near-cap master index is not retained indefinitely,
+    /// while the registry position map — keyed by authored
+    /// revision, one small entry per variant — survives and
+    /// the next owner's fetch does not rescan the registry.
+    /// A revision change still resets everything via
+    /// [`Self::clear`] inside the fetch.
+    pub fn clear_families(&mut self) {
+        self.families.clear();
+    }
+
+    /// Cumulative work spent building this index since
+    /// creation/`clear` (Sol PR32) — authored schedule+visit
+    /// plus registry position building/probing: unchanged
     /// across a repeated fetch at the same authored revision.
     pub fn authored_work(&self) -> usize {
         self.work
+    }
+
+    /// Build the registry position map for the current
+    /// revision in ONE pass, if not built yet (Sol PR32).
+    /// `work` counts every definition and variant examined,
+    /// so a test can prove the pass is linear in the registry
+    /// and happens once per revision, not once per family.
+    /// First match wins per family/variant id, exactly like
+    /// the `.position()` scans this replaces: a duplicate
+    /// family definition's variants are unreachable and are
+    /// not indexed (its definition is still counted as
+    /// examined).
+    fn ensure_positions(&mut self, components: &[ComponentDef], work: &mut usize) {
+        if self.positions.is_some() {
+            return;
+        }
+        let mut positions: HashMap<(u64, u64), (usize, usize)> = HashMap::new();
+        let mut seen_families: HashSet<u64> = HashSet::new();
+        for (def_idx, def) in components.iter().enumerate() {
+            *work += 1; // examining this definition
+            if !seen_families.insert(def.id) {
+                continue;
+            }
+            for (var_idx, variant) in def.variants.iter().enumerate() {
+                *work += 1; // examining this variant
+                positions
+                    .entry((def.id, variant.id))
+                    .or_insert((def_idx, var_idx));
+            }
+        }
+        self.positions = Some(positions);
     }
 
     /// Authored ref for `key` in `(family, variant)`, advancing
@@ -2218,7 +2279,9 @@ impl OverrideTargetIndex {
     /// found (a key that never resolves exhausts the scan once,
     /// after which every later lookup is memoized). `work`
     /// counts authored nodes scheduled plus visited by THIS
-    /// call, so a fully memoized lookup adds zero.
+    /// call, plus registry work: building the position map
+    /// (once per revision) and one probe per newly reached
+    /// family. A fully memoized lookup adds zero.
     fn lookup(
         &mut self,
         components: &[ComponentDef],
@@ -2228,21 +2291,21 @@ impl OverrideTargetIndex {
         work: &mut usize,
     ) -> Option<AuthoredRef> {
         if !self.families.contains_key(&(family, variant)) {
-            let lookup = components
-                .iter()
-                .position(|def| def.id == family)
-                .and_then(|def_idx| {
-                    components[def_idx]
-                        .variants
-                        .iter()
-                        .position(|v| v.id == variant)
-                        .map(|var_idx| FamilyLookup {
-                            def_idx,
-                            var_idx,
-                            by_key: HashMap::new(),
-                            stack: Vec::new(),
-                            started: false,
-                        })
+            // O(1) registry resolution through the retained
+            // position map (Sol PR32), never a `.position()`
+            // scan per distinct family.
+            self.ensure_positions(components, work);
+            *work += 1; // probing the position map
+            let lookup = self
+                .positions
+                .as_ref()
+                .and_then(|positions| positions.get(&(family, variant)).copied())
+                .map(|(def_idx, var_idx)| FamilyLookup {
+                    def_idx,
+                    var_idx,
+                    by_key: HashMap::new(),
+                    stack: Vec::new(),
+                    started: false,
                 });
             self.families.insert((family, variant), lookup);
         }
@@ -2260,7 +2323,7 @@ impl OverrideTargetIndex {
             }
             let (node_key, authored, path, descend) = lookup.advance(root, work)?;
             *work += 1; // visiting
-            // First preorder match wins.
+                        // First preorder match wins.
             lookup.by_key.entry(node_key).or_insert(authored);
             if descend {
                 lookup.stack.push((path, 0));
@@ -2508,13 +2571,16 @@ impl Document {
         (out, total)
     }
 
-    /// [`Document::override_targets_range`] plus the authored
-    /// traversal work the lookup did — nodes scheduled (one
-    /// child at a time) plus nodes visited — so tests can
-    /// bound the work a page render does against a near-cap
-    /// master (Sol PR32) instead of only checking returned
+    /// [`Document::override_targets_range`] plus the work the
+    /// lookup did — authored nodes scheduled (one child at a
+    /// time) plus visited, and registry position
+    /// building/probing — so tests can bound the work a page
+    /// render does against a near-cap master or a wide
+    /// registry (Sol PR32) instead of only checking returned
     /// rows. Counting scheduling is what catches a cursor
-    /// that queues every sibling up front. The second return
+    /// that queues every sibling up front, and counting
+    /// registry work catches a per-family registry rescan.
+    /// The second return
     /// is the targets counted past or returned (`seen`): the
     /// exact total iff the window came back short of `limit`.
     /// One-shot form: a fresh index is built and discarded.
@@ -2535,10 +2601,11 @@ impl Document {
     }
 
     /// [`Document::override_targets_range_counted`] through a
-    /// retained index: authored work is only the cursor
-    /// advance this fetch actually needed, so repeating the
-    /// same page at the same authored revision costs zero
-    /// authored schedule+visit work however deep the page is.
+    /// retained index: work is only the cursor advance (and
+    /// any not-yet-built registry positions) this fetch
+    /// actually needed, so repeating the same page at the
+    /// same authored revision costs zero work however deep
+    /// the page is.
     fn override_targets_range_counted_indexed(
         &self,
         index: &mut OverrideTargetIndex,
@@ -4816,6 +4883,221 @@ mod master_tests {
             doc.override_targets_range_counted_indexed(&mut index, 1, 59_950, 51, &mut work);
         assert_eq!((page.len(), seen), (50, 60_000));
         assert!(work > 100_000, "revision change rebuilds the index: {work}");
+    }
+
+    #[test]
+    fn override_targets_wide_family_registry_work_linear() {
+        // Sol PR32: a deep-page fetch on one owner nesting
+        // N=2,000 instances of DISTINCT tiny families must not
+        // rescan the registry per family. The old
+        // `.position()`-per-family lookup did ~N^2/2 = 2,000,000
+        // family-id comparisons here (uncounted); the retained
+        // position map builds in one pass per authored
+        // revision and each family resolves with one probe.
+        // Work counts registry building/probing too, so the
+        // exact linear total below fails if either the scan
+        // returns or its work stops being counted:
+        //   positions build: (N+1) defs + (N+1) variants
+        //   position probes: N tiny families + the owner
+        //   authored advance: owner root + N nested children,
+        //     each scheduled+visited, plus N tiny roots and
+        //     N tiny leaves, each scheduled+visited
+        //   total = (2N+2) + (N+1) + (2N+2) + 4N = 9N+5.
+        const N: u64 = 2_000;
+        const OWNER: u64 = 900_000;
+        const OWNER_VARIANT: u64 = 900_001;
+        let tiny_family = |i: u64| 10_000 + i;
+        let tiny_variant = |i: u64| 20_000 + i;
+
+        let mut components: Vec<ComponentDef> = Vec::new();
+        for i in 0..N {
+            let mut root = authored(
+                300_000 + 2 * i,
+                NodeKind::Frame,
+                "Tiny",
+                40.0,
+                20.0,
+                1,
+                None,
+            );
+            root.children = vec![authored(
+                300_001 + 2 * i,
+                NodeKind::Rectangle,
+                "leaf",
+                8.0,
+                8.0,
+                2,
+                Some(Point { x: 2.0, y: 2.0 }),
+            )];
+            components.push(def(
+                tiny_family(i),
+                &format!("Tiny{i}"),
+                tiny_variant(i),
+                root,
+                3,
+            ));
+        }
+        // Owner last in the registry: its own position is the
+        // farthest scan the old lookup would have paid.
+        let mut owner_root = authored(400_000, NodeKind::Frame, "Wide", 400.0, 400.0, 1, None);
+        owner_root.children = (0..N)
+            .map(|i| {
+                nested_instance(
+                    500_000 + i,
+                    "Tiny instance",
+                    i + 2,
+                    Point { x: 0.0, y: 0.0 },
+                    tiny_family(i),
+                    tiny_variant(i),
+                )
+            })
+            .collect();
+        components.push(def(OWNER, "Wide", OWNER_VARIANT, owner_root, N + 2));
+
+        // Expanded cache in authored order, as resolve leaves
+        // it: one nested instance per tiny family, each with
+        // its single plain leaf as the only target.
+        let mut instance = Node::new(
+            1,
+            NodeKind::Frame,
+            "Wide instance".into(),
+            0.0,
+            0.0,
+            400.0,
+            400.0,
+        );
+        instance.instance = Some(InstanceRef {
+            component: OWNER,
+            variant: OWNER_VARIANT,
+            overrides: Vec::new(),
+        });
+        instance.children = (0..N)
+            .map(|i| {
+                let mut nested = nested_instance(
+                    600_000 + i,
+                    "Tiny instance",
+                    i + 2,
+                    Point { x: 0.0, y: 0.0 },
+                    tiny_family(i),
+                    tiny_variant(i),
+                );
+                let mut leaf = Node::new(
+                    700_000 + i,
+                    NodeKind::Rectangle,
+                    "leaf".into(),
+                    2.0,
+                    2.0,
+                    8.0,
+                    8.0,
+                );
+                leaf.key = 2;
+                nested.children = vec![leaf];
+                nested
+            })
+            .collect();
+        let mut doc = Document::new();
+        doc.schema_version = 2;
+        doc.components = components;
+        doc.nodes = vec![instance];
+        doc.next_id = 1_000_000;
+
+        let offset = (N - 50) as usize;
+        let mut index = OverrideTargetIndex::new();
+        let mut work = 0;
+        let (page, seen) =
+            doc.override_targets_range_counted_indexed(&mut index, 1, offset, 51, &mut work);
+        assert_eq!(seen, N as usize, "deep page exhausts the targets");
+        assert_eq!(page.len(), 50, "final page rows");
+        assert_eq!(
+            page[0].path,
+            vec![seg(OWNER, N - 48), seg(tiny_family(N - 50), 2)]
+        );
+        assert_eq!(
+            page[49].path,
+            vec![seg(OWNER, N + 1), seg(tiny_family(N - 1), 2)]
+        );
+        assert_eq!(
+            work,
+            9 * N as usize + 5,
+            "wide-family deep page work is linear (registry \
+             positions built once + one probe per family), not \
+             a per-family registry rescan"
+        );
+        assert_eq!(index.authored_work(), work);
+
+        // Repeated fetch at the same revision: fully memoized.
+        let mut work = 0;
+        let (again, seen) =
+            doc.override_targets_range_counted_indexed(&mut index, 1, offset, 51, &mut work);
+        assert_eq!((again.len(), seen), (50, N as usize));
+        assert_eq!(work, 0, "repeated deep page reuses the index");
+
+        // Owner switch drops the family lookups but keeps the
+        // revision-keyed position map: refetching pays the
+        // authored advance and probes again, never the
+        // registry pass.
+        index.clear_families();
+        let mut work = 0;
+        let (again, seen) =
+            doc.override_targets_range_counted_indexed(&mut index, 1, offset, 51, &mut work);
+        assert_eq!((again.len(), seen), (50, N as usize));
+        assert_eq!(
+            work,
+            7 * N as usize + 3,
+            "position map survives clear_families: no registry \
+             rebuild after an owner switch"
+        );
+
+        // A registry mutation takes a fresh revision (the
+        // near-cap test covers rename doing so) and the
+        // position map rebuilds with everything else.
+        doc.invalidate_authored_revision();
+        let mut work = 0;
+        let (again, seen) =
+            doc.override_targets_range_counted_indexed(&mut index, 1, offset, 51, &mut work);
+        assert_eq!((again.len(), seen), (50, N as usize));
+        assert_eq!(
+            work,
+            9 * N as usize + 5,
+            "revision change rebuilds registry positions too"
+        );
+
+        // Duplicate family id: first registry match wins, as
+        // `.position()` did — the duplicate definition's
+        // variant stays unreachable through the position map.
+        let mut dup_root = authored(950_000, NodeKind::Frame, "Dup", 40.0, 20.0, 1, None);
+        dup_root.children = vec![authored(
+            950_001,
+            NodeKind::Rectangle,
+            "dup leaf",
+            8.0,
+            8.0,
+            2,
+            Some(Point { x: 2.0, y: 2.0 }),
+        )];
+        doc.components
+            .push(def(tiny_family(0), "Dup", 999_999, dup_root, 3));
+        doc.invalidate_authored_revision();
+        let mut fresh = OverrideTargetIndex::new();
+        let mut work = 0;
+        assert!(
+            fresh
+                .lookup(
+                    &doc.components,
+                    tiny_family(0),
+                    tiny_variant(0),
+                    2,
+                    &mut work
+                )
+                .is_some(),
+            "first definition of a duplicated family resolves"
+        );
+        assert!(
+            fresh
+                .lookup(&doc.components, tiny_family(0), 999_999, 2, &mut work)
+                .is_none(),
+            "duplicate definition's variant is unreachable"
+        );
     }
 
     #[test]
