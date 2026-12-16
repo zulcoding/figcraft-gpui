@@ -437,7 +437,12 @@ impl CraftApp {
                     .child("Properties".to_string()),
             );
 
-        if !self.selection.is_empty() {
+        let selection_len = if self.in_master() {
+            self.master_selection.len()
+        } else {
+            self.selection.len()
+        };
+        if selection_len > 0 {
             panel = panel
                 .child(
                     div()
@@ -463,7 +468,7 @@ impl CraftApp {
                         .child(self.align_button("Middle", Align::CenterY, cx))
                         .child(self.align_button("Bottom", Align::Bottom, cx)),
                 );
-            if self.selection.len() >= 3 {
+            if selection_len >= 3 {
                 panel = panel.child(
                     div()
                         .flex()
@@ -479,6 +484,9 @@ impl CraftApp {
             )));
         }
 
+        if self.in_master() {
+            return self.render_properties_master(panel, cx);
+        }
         match self.single_selection() {
             Some(sel) => {
                 let Some(node) = self.doc.find(sel).cloned() else {
@@ -534,11 +542,18 @@ impl CraftApp {
                         .find(|c| c.id == inst.component)
                         .map(|c| c.name.clone())
                         .unwrap_or_else(|| "?".to_string());
-                    panel =
-                        panel.child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
+                    let (inst_component, inst_variant) = (inst.component, inst.variant);
+                    panel = panel
+                        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
                             "◈ Instance of {comp_name} · {} override(s)",
                             inst.overrides.len()
-                        )));
+                        )))
+                        .child(
+                            self.segmented("edit-master".to_string(), "Edit master", false, true)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.enter_master(inst_component, inst_variant, cx);
+                                })),
+                        );
                 } else if node.kind == NodeKind::Frame && !self.doc.is_cache_descendant(sel) {
                     panel = panel.child(self.action_button(
                         "Create component",
@@ -552,11 +567,20 @@ impl CraftApp {
                             "{} component(s) in document",
                             self.doc.components.len()
                         )))
-                        .child(self.action_button(
-                            "Insert instance",
-                            ActionKind::InsertInstance,
-                            cx,
-                        ));
+                        .child(
+                            self.segmented(
+                                "open-picker".to_string(),
+                                "Insert instance…",
+                                false,
+                                true,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.picker_open = true;
+                                this.status =
+                                    "Choose a component in the picker (below Layers)".to_string();
+                                cx.notify();
+                            })),
+                        );
                 }
                 if node.kind == NodeKind::Text {
                     panel = panel.child(self.labeled_field("Text", FieldId::Text, cx));
@@ -638,6 +662,160 @@ impl CraftApp {
                                 .text_color(rgb(TEXT_MUTED))
                                 .child(format!("{} nodes in document", self.doc.node_count())),
                         );
+                }
+            }
+        }
+        panel
+    }
+
+    /// Properties inside master-edit: authored intent fields for the
+    /// selected master node, nested-instance Edit master entry, and
+    /// the same sizing/layout/fill controls routed to master ops.
+    pub(crate) fn render_properties_master(
+        &self,
+        mut panel: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let Some((component, variant)) = self.master_target() else {
+            return panel;
+        };
+        panel = panel.child(div().text_xs().text_color(rgb(0xc084fc)).child(format!(
+            "◈ Master: {} / {}",
+            self.component_name(component),
+            self.variant_label(component, variant)
+        )));
+        match self.master_single_selection() {
+            Some(sel) => {
+                let Some(node) = self.doc.master_node(component, variant, sel) else {
+                    return panel;
+                };
+                panel = panel
+                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
+                        "{} · id {} · key {}",
+                        node.kind.label(),
+                        node.id,
+                        node.key
+                    )))
+                    .child(self.labeled_field("Name", FieldId::Name, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(self.labeled_field("X", FieldId::X, cx))
+                            .child(self.labeled_field("Y", FieldId::Y, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(self.labeled_field("W", FieldId::W, cx))
+                            .child(self.labeled_field("H", FieldId::H, cx)),
+                    );
+                if Some(sel) == self.master_root_id() {
+                    panel = panel.child(
+                        self.section_label("Master root: origin fixed, size is master intent"),
+                    );
+                }
+                panel = panel
+                    .child(self.section_label("Sizing"))
+                    .child(self.sizing_row(&node, true, cx))
+                    .child(self.sizing_row(&node, false, cx));
+                if node.kind == NodeKind::Frame && node.instance.is_none() {
+                    panel = panel.child(self.layout_section(&node, cx));
+                }
+                if let Some(inst) = &node.instance {
+                    let (nested_component, nested_variant) = (inst.component, inst.variant);
+                    panel = panel
+                        .child(self.section_label("Component"))
+                        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
+                            "◈ Instance of {} · {} override(s)",
+                            self.component_name(nested_component),
+                            inst.overrides.len()
+                        )))
+                        .child(
+                            self.segmented(
+                                "edit-nested-master".to_string(),
+                                "Edit nested master",
+                                false,
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.enter_master(nested_component, nested_variant, cx);
+                                },
+                            )),
+                        );
+                }
+                if node.kind == NodeKind::Text {
+                    panel = panel.child(self.labeled_field("Text", FieldId::Text, cx));
+                }
+                // Fill is master intent of the nested component;
+                // master_set_fill refuses instances, so do not offer
+                // swatches/hex for them.
+                if node.instance.is_none() {
+                    let mut swatches = div().flex().flex_row().gap_2();
+                    for color in SWATCHES {
+                        let current = node.fill == color;
+                        swatches = swatches.child(
+                            div()
+                                .id(format!("master-swatch-{}", color.to_hex()))
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded_md()
+                                .bg(to_gpui(color))
+                                .border_1()
+                                .border_color(if current { rgb(0xffffff) } else { rgb(BORDER) })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.flush_active_field();
+                                    if let Some((component, variant)) = this.master_target() {
+                                        if let Some(sel) = this.master_single_selection() {
+                                            let snapshot = this.doc.clone();
+                                            let outcome = this
+                                                .doc
+                                                .master_set_fill(component, variant, sel, color);
+                                            this.commit_master_outcome(
+                                                snapshot,
+                                                outcome,
+                                                &format!("Master fill {}", color.to_hex()),
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    panel = panel
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(TEXT_MUTED))
+                                .child("Fill".to_string()),
+                        )
+                        .child(swatches)
+                        .child(self.labeled_field("#", FieldId::Hex, cx));
+                }
+                panel = panel.child(self.action_button("Delete", ActionKind::Delete, cx));
+            }
+            None => {
+                if self.master_selection.len() > 1 {
+                    panel = panel
+                        .child(div().text_sm().text_color(rgb(TEXT)).child(format!(
+                            "{} master nodes selected",
+                            self.master_selection.len()
+                        )))
+                        .child(self.action_button("Delete", ActionKind::Delete, cx));
+                } else {
+                    panel = panel.child(
+                        div().text_sm().text_color(rgb(TEXT_MUTED)).child(
+                            "Select a master node. Drag to move, handles to resize, \
+                                 shape tools add children inside the root. Double-click \
+                                 text to edit it here; Esc exits master edit."
+                                .to_string(),
+                        ),
+                    );
                 }
             }
         }

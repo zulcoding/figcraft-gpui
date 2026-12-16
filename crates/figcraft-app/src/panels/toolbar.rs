@@ -15,7 +15,7 @@ pub(crate) enum ActionKind {
     ZoomReset,
     Delete,
     CreateComponent,
-    InsertInstance,
+    ToggleComponents,
 }
 
 impl CraftApp {
@@ -116,7 +116,15 @@ impl CraftApp {
             }
             ActionKind::Delete => self.delete_selection(cx),
             ActionKind::CreateComponent => self.create_component_selection(cx),
-            ActionKind::InsertInstance => self.insert_instance_action(cx),
+            ActionKind::ToggleComponents => {
+                self.picker_open = !self.picker_open;
+                self.status = if self.picker_open {
+                    "Component picker open (below Layers)".to_string()
+                } else {
+                    "Component picker closed".to_string()
+                };
+                cx.notify();
+            }
         }
     }
     pub(crate) fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
@@ -145,7 +153,7 @@ impl CraftApp {
             .child(self.tool_button(Tool::Text, cx))
             .child(div().w(px(8.0)))
             .child(self.action_button("Component", ActionKind::CreateComponent, cx))
-            .child(self.action_button("Instance", ActionKind::InsertInstance, cx))
+            .child(self.action_button("Components", ActionKind::ToggleComponents, cx))
             .child(div().flex_1())
             .child(self.action_button("Save", ActionKind::Save, cx))
             .child(self.action_button("Load", ActionKind::Load, cx))

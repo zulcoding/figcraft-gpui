@@ -55,12 +55,17 @@ impl CraftApp {
         snapshot: Document,
         cx: &mut Context<Self>,
     ) {
+        if self.in_master() {
+            self.status = "Master text is edited in Properties (double-click the text)".to_string();
+            cx.notify();
+            return;
+        }
         let Some(node) = self.doc.find(id) else {
             return;
         };
         if node.kind != NodeKind::Text || self.doc.is_cache_descendant(id) {
             if self.doc.is_cache_descendant(id) {
-                self.status = "Text inside a component is edited via overrides (PR32)".to_string();
+                self.status = "Text inside a component: double-click the instance to edit its master (overrides PR32)".to_string();
                 cx.notify();
             }
             return;

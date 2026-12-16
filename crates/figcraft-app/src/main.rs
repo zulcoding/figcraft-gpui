@@ -9,6 +9,7 @@ mod input;
 #[cfg(test)]
 mod interaction_tests;
 mod io;
+mod master;
 mod panels;
 mod state;
 mod text_edit;
@@ -20,9 +21,10 @@ use std::rc::Rc;
 
 use figcraft_doc::{
     clamp_point_to_rect, combine_clip, handle_position, hit_handle, normalize_rect, selection_bbox,
-    snap_move, Align, AutoLayout, Axis, Clipboard, Color, CrossAlign, Distribute, Document,
-    DropDestination, Handle, History, MainAlign, Node, NodeKind, Point as DocPoint, Rect, RectAxis,
-    RectEdit, SizeMode, SnapGuide, TextMeasurer, ZOrder,
+    snap_move, Align, AutoLayout, Axis, Clipboard, Color, CrossAlign, DeleteComponentOutcome,
+    Distribute, Document, DropDestination, Handle, History, MainAlign, MasterEditOutcome, Node,
+    NodeKind, Point as DocPoint, Rect, RectAxis, RectEdit, RenameComponentOutcome, SizeMode,
+    SnapGuide, TextMeasurer, ZOrder,
 };
 use gpui::{
     application, assets, div, fill, init, open_window, point, prelude::*, px, quad, rgb, size, App,
@@ -35,6 +37,7 @@ use gpui::{
 #[allow(unused_imports)]
 pub(crate) use canvas::{PaintData, PaintItem};
 pub(crate) use input::{byte_to_utf16, utf16_to_byte, TextInput};
+pub(crate) use master::MasterFrame;
 pub(crate) use panels::toolbar::ActionKind;
 #[allow(unused_imports)]
 pub(crate) use state::TextField;
@@ -99,7 +102,11 @@ impl Render for CraftApp {
         // Resolved geometry before paint (RFC §4.2): canvas, hit-test,
         // selection and snap all read the same materialized rects.
         self.relayout(cx);
-        let count = self.doc.node_count();
+        let count = if self.in_master() {
+            self.master_authored_nodes().len()
+        } else {
+            self.doc.node_count()
+        };
         div()
             .size_full()
             .flex()
@@ -114,6 +121,7 @@ impl Render for CraftApp {
                 this.on_key_up(ev, window, cx);
             }))
             .child(self.render_toolbar(cx))
+            .children(self.render_master_banner(cx))
             .child(
                 div()
                     .flex_1()
@@ -140,7 +148,12 @@ impl Render for CraftApp {
                     .text_color(rgb(TEXT_MUTED))
                     .child(self.status.clone())
                     .child(format!(
-                        "{count} nodes · {:.0}% · undo {} / redo {}",
+                        "{count} {} · {:.0}% · undo {} / redo {}",
+                        if self.in_master() {
+                            "master nodes"
+                        } else {
+                            "nodes"
+                        },
                         self.zoom * 100.0,
                         self.history.undo_depth(),
                         self.history.redo_depth()

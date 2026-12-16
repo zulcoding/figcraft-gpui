@@ -36,6 +36,16 @@ impl CraftApp {
         match Document::load(&path) {
             Ok(doc) => {
                 self.doc = doc;
+                // Editor state belongs to the old document.
+                self.master_stack.clear();
+                self.master_selection.clear();
+                self.pending_delete_component = None;
+                if let Some(id) = self.active_field.take() {
+                    self.fields[id.idx()].active = false;
+                    self.fields[id.idx()].target = None;
+                }
+                self.text_edit = None;
+                self.drag = Drag::None;
                 // First paint must show resolved geometry (RFC §8.4).
                 let resolved = self.relayout(cx);
                 self.selection.clear();
@@ -61,7 +71,7 @@ impl CraftApp {
             return;
         }
         let path = Self::svg_path();
-        let (svg, scope) = if self.selection.is_empty() {
+        let (svg, scope) = if self.selection.is_empty() || self.in_master() {
             (self.doc.to_svg(), "document")
         } else {
             match self.doc.to_svg_selection(&self.selection) {
@@ -90,7 +100,7 @@ impl CraftApp {
                 figcraft_export::Background::Transparent
             },
         );
-        let (result, scope) = if self.selection.is_empty() {
+        let (result, scope) = if self.selection.is_empty() || self.in_master() {
             (
                 figcraft_export::write_png(&self.doc, &path, options),
                 "document",

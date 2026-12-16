@@ -17,6 +17,8 @@ pub(crate) struct PaintItem {
     /// True when ancestor clips intersect to nothing: paint nothing
     /// (selection outline is still drawn so the node stays selectable).
     pub(crate) clipped_out: bool,
+    /// Instance frame: distinct outline tint (§13).
+    pub(crate) is_instance: bool,
 }
 
 #[derive(Clone)]
@@ -84,6 +86,11 @@ impl CraftApp {
             return;
         }
 
+        if self.in_master() {
+            self.master_canvas_mouse_down(ev, window, cx);
+            return;
+        }
+
         match self.tool {
             Tool::Select => {
                 // Resize handle first (single selection only).
@@ -118,10 +125,14 @@ impl CraftApp {
                         .doc
                         .outermost_instance_ancestor(raw_hit)
                         .unwrap_or(raw_hit);
-                    if hit != raw_hit && ev.click_count >= 2 {
-                        self.status =
-                            "Component internals are edited via overrides/master (PR31/PR32)"
-                                .to_string();
+                    if ev.click_count >= 2 && self.doc.is_instance(hit) {
+                        // §13: double-click an instance (or its cache)
+                        // enters master-edit for its variant.
+                        if let Some(inst) = self.doc.find(hit).and_then(|n| n.instance.clone()) {
+                            self.selection = vec![hit];
+                            self.enter_master(inst.component, inst.variant, cx);
+                            return;
+                        }
                     }
                     if ev.click_count >= 2
                         && hit == raw_hit
@@ -199,6 +210,189 @@ impl CraftApp {
         }
         cx.notify();
     }
+
+    /// Hit-test the master preview: deepest node at the point,
+    /// resolved to its authored ancestor (cache nodes inside nested
+    /// instances select the nested instance). Frame clipping is
+    /// respected like canvas hit-testing.
+    pub(crate) fn master_hit(&self, preview: &Node, wx: f32, wy: f32) -> Option<u64> {
+        fn walk(
+            node: &Node,
+            authored: Option<u64>,
+            clip: Option<Rect>,
+            wx: f32,
+            wy: f32,
+        ) -> Option<u64> {
+            if let Some((cx0, cy0, cw, ch)) = clip {
+                if wx < cx0 || wx > cx0 + cw || wy < cy0 || wy > cy0 + ch {
+                    return None;
+                }
+            }
+            let authored = if node.id != 0 {
+                Some(node.id)
+            } else {
+                authored
+            };
+            if node.kind == NodeKind::Frame {
+                let child_clip = combine_clip(clip, (node.x, node.y, node.w, node.h));
+                if child_clip.is_some() || clip.is_none() && node.children.is_empty() {
+                    for child in node.children.iter().rev() {
+                        if let Some(hit) = walk(child, authored, child_clip, wx, wy) {
+                            return Some(hit);
+                        }
+                    }
+                }
+            }
+            if node.contains(wx, wy) {
+                return authored;
+            }
+            None
+        }
+        walk(preview, None, None, wx, wy)
+    }
+
+    /// Master-edit canvas mouse-down: select authored nodes, drag
+    /// freeform nodes, resize via handles, create children with
+    /// shape tools, double-click nested instance to edit it or text
+    /// to edit its content in Properties.
+    pub(crate) fn master_canvas_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (sx, sy) = pt(ev.position);
+        let (wx, wy) = self.screen_to_world(sx, sy);
+        let Some((component, variant)) = self.master_target() else {
+            return;
+        };
+        let Some(preview) = self.master_preview(cx) else {
+            self.status = "Master preview unavailable (document invalid)".to_string();
+            cx.notify();
+            return;
+        };
+        match self.tool {
+            Tool::Select => {
+                // Resize handle first (single selection only).
+                if self.master_selection.len() == 1 {
+                    let sel = self.master_selection[0];
+                    fn find(node: &Node, id: u64) -> Option<Rect> {
+                        if node.id == id {
+                            return Some((node.x, node.y, node.w, node.h));
+                        }
+                        node.children.iter().find_map(|c| find(c, id))
+                    }
+                    if let Some(rect) = find(&preview.root, sel) {
+                        let probe = Node::new(
+                            sel,
+                            NodeKind::Frame,
+                            String::new(),
+                            rect.0,
+                            rect.1,
+                            rect.2,
+                            rect.3,
+                        );
+                        let tol = 6.0 / self.zoom;
+                        if let Some(handle) = hit_handle(&probe, wx, wy, tol) {
+                            let authored = self.doc.master_node(component, variant, sel);
+                            self.drag = Drag::MasterResize {
+                                handle,
+                                orig: rect,
+                                orig_offset: authored.as_ref().and_then(|n| n.offset),
+                                orig_sizing: authored.map(|n| n.sizing).unwrap_or_default(),
+                                start_world: (wx, wy),
+                                id: sel,
+                                snapshot: self.doc.clone(),
+                            };
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+                let hit = self.master_hit(&preview.root, wx, wy);
+                if let Some(hit) = hit {
+                    if ev.click_count >= 2 {
+                        let authored = self.doc.master_node(component, variant, hit);
+                        if let Some(inst) = authored.as_ref().and_then(|n| n.instance.clone()) {
+                            self.master_selection = vec![hit];
+                            self.enter_master(inst.component, inst.variant, cx);
+                            return;
+                        }
+                        if authored.map(|n| n.kind) == Some(NodeKind::Text) {
+                            self.master_selection = vec![hit];
+                            self.activate_field(FieldId::Text, window, cx);
+                            return;
+                        }
+                    }
+                    if ev.modifiers.shift {
+                        if self.master_selection.contains(&hit) {
+                            self.master_selection.retain(|&i| i != hit);
+                        } else {
+                            self.master_selection.push(hit);
+                        }
+                    } else if !self.master_selection.contains(&hit) {
+                        self.master_selection = vec![hit];
+                    }
+                    // Drag-move freeform non-root selection as a unit;
+                    // managed/root selections only select.
+                    let mut movable: Vec<(u64, DocPoint)> = Vec::new();
+                    let mut blocked = false;
+                    for &id in &self.master_top_level_selection() {
+                        if Some(id) == self.master_root_id() {
+                            blocked = true;
+                            continue;
+                        }
+                        match self
+                            .doc
+                            .master_node(component, variant, id)
+                            .and_then(|n| n.offset)
+                        {
+                            Some(offset) => movable.push((id, offset)),
+                            None => blocked = true,
+                        }
+                    }
+                    if !movable.is_empty()
+                        && movable.len() == self.master_top_level_selection().len()
+                    {
+                        self.drag = Drag::MasterMove {
+                            ids: movable,
+                            start_world: (wx, wy),
+                            snapshot: self.doc.clone(),
+                        };
+                    } else {
+                        if blocked && self.master_selection.len() == 1 {
+                            self.status = if Some(hit) == self.master_root_id() {
+                                "Master root: drag handles to resize, children to move".to_string()
+                            } else {
+                                "Position managed by master auto-layout (reorder via Layers)"
+                                    .to_string()
+                            };
+                        }
+                        self.drag = Drag::None;
+                    }
+                } else {
+                    if !ev.modifiers.shift {
+                        self.master_selection.clear();
+                    }
+                    self.drag = Drag::Marquee {
+                        start: (wx, wy),
+                        cur: (wx, wy),
+                    };
+                }
+            }
+            tool => {
+                let kind = tool.kind().unwrap();
+                self.drag = Drag::Create {
+                    kind,
+                    start: (wx, wy),
+                    cur: (wx, wy),
+                    snapshot: self.doc.clone(),
+                };
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn canvas_mouse_down_middle(
         &mut self,
         ev: &MouseDownEvent,
@@ -240,6 +434,8 @@ impl CraftApp {
         };
         let snap_threshold = 6.0 / self.zoom;
         let cur_bbox = self.selection_bbox();
+        let master_target = self.master_target();
+        let master_root = self.master_root_id();
         let mut new_guides: Vec<SnapGuide> = Vec::new();
         match &mut self.drag {
             Drag::None | Drag::TextSelect => return,
@@ -389,6 +585,94 @@ impl CraftApp {
                     self.relayout(cx);
                 }
             }
+            Drag::MasterMove {
+                ids, start_world, ..
+            } => {
+                if let Some((component, variant)) = master_target {
+                    let (dx, dy) = (wx - start_world.0, wy - start_world.1);
+                    for (id, orig_offset) in ids.clone() {
+                        self.doc.master_move_node_to(
+                            component,
+                            variant,
+                            id,
+                            DocPoint {
+                                x: orig_offset.x + dx,
+                                y: orig_offset.y + dy,
+                            },
+                        );
+                    }
+                }
+            }
+            Drag::MasterResize {
+                handle,
+                orig,
+                orig_offset,
+                orig_sizing,
+                start_world,
+                id,
+                snapshot,
+                ..
+            } => {
+                if let Some((component, variant)) = master_target {
+                    let (ox, oy, ow, oh) = *orig;
+                    let dx = wx - start_world.0;
+                    let dy = wy - start_world.1;
+                    let (ml, mt, mr, mb) = handle.edges();
+                    let (mut x, mut y, mut w, mut h) = (ox, oy, ow, oh);
+                    if ml {
+                        x = ox + dx;
+                        w = ow - dx;
+                    }
+                    if mr {
+                        w = ow + dx;
+                    }
+                    if mt {
+                        y = oy + dy;
+                        h = oh - dy;
+                    }
+                    if mb {
+                        h = oh + dy;
+                    }
+                    if w < 1.0 {
+                        if ml {
+                            x = ox + ow - 1.0;
+                        }
+                        w = 1.0;
+                    }
+                    if h < 1.0 {
+                        if mt {
+                            y = oy + oh - 1.0;
+                        }
+                        h = 1.0;
+                    }
+                    // Master root origin is fixed: left/top drags
+                    // resize from the origin edge.
+                    let is_root = master_root == Some(*id);
+                    if is_root {
+                        x = 0.0;
+                        y = 0.0;
+                    }
+                    let (id, orig_rect, orig_off, orig_sz) =
+                        (*id, *orig, *orig_offset, *orig_sizing);
+                    if (x, y, w, h) == orig_rect {
+                        // Dragged back to the start (or zero-delta
+                        // click): restore the exact pre-gesture
+                        // document so no phantom undo step is
+                        // recorded for intermediate preview sizes.
+                        self.doc = snapshot.clone();
+                    } else {
+                        self.doc.master_resize_node(
+                            component,
+                            variant,
+                            id,
+                            orig_rect,
+                            (x, y, w, h),
+                            orig_off,
+                            orig_sz,
+                        );
+                    }
+                }
+            }
             Drag::Marquee { cur, .. } => {
                 *cur = (wx, wy);
             }
@@ -399,7 +683,7 @@ impl CraftApp {
     pub(crate) fn canvas_mouse_up(
         &mut self,
         ev: &MouseUpEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // A drag whose mouse-up lands outside the canvas element arrives
@@ -427,13 +711,19 @@ impl CraftApp {
         // Evaluate the release target independently of the last
         // preview (Astra P2-01): synthesize a final move at the
         // mouse-up coordinates for move/resize gestures.
-        if matches!(self.drag, Drag::Move { .. } | Drag::Resize { .. }) {
+        if matches!(
+            self.drag,
+            Drag::Move { .. }
+                | Drag::Resize { .. }
+                | Drag::MasterMove { .. }
+                | Drag::MasterResize { .. }
+        ) {
             let final_move = MouseMoveEvent {
                 position: ev.position,
                 pressed_button: Some(MouseButton::Left),
                 modifiers: ev.modifiers,
             };
-            self.canvas_mouse_move(&final_move, _window, cx);
+            self.canvas_mouse_move(&final_move, window, cx);
         }
         self.guides.clear();
         let drag = std::mem::replace(&mut self.drag, Drag::None);
@@ -445,6 +735,66 @@ impl CraftApp {
                 cur,
                 snapshot,
             } => {
+                if let Some((component, variant)) = self.master_target() {
+                    let (x, y, mut w, mut h) = normalize(start, cur);
+                    if kind == NodeKind::Text && (w < 4.0 || h < 4.0) {
+                        w = 320.0;
+                        h = 40.0;
+                    }
+                    if w >= 4.0 && h >= 4.0 {
+                        // Parent: deepest authored frame at the drag
+                        // start; nested instances reject (structure
+                        // is the nested master's).
+                        let preview = self.master_preview(cx);
+                        let hit = preview
+                            .as_ref()
+                            .and_then(|p| self.master_hit(&p.root, start.0, start.1));
+                        let parent = match hit {
+                            None => None,
+                            Some(hit_id) => {
+                                let authored = self.doc.master_node(component, variant, hit_id);
+                                match authored {
+                                    Some(n) if n.instance.is_some() => {
+                                        self.status =
+                                            "Cannot create inside a nested instance (edit its master)"
+                                                .to_string();
+                                        cx.notify();
+                                        return;
+                                    }
+                                    Some(n) if n.kind == NodeKind::Frame => Some(hit_id),
+                                    Some(_) => self.master_parent_id(hit_id),
+                                    None => None,
+                                }
+                            }
+                        };
+                        let Some(parent) = parent else {
+                            self.status = "Create inside the master root frame".to_string();
+                            cx.notify();
+                            return;
+                        };
+                        let measurer = self.paint_measurer();
+                        let (outcome, created) = self.doc.master_add_child_with(
+                            component, variant, parent, kind, x, y, w, h, &measurer,
+                        );
+                        if outcome.is_changed() {
+                            self.history.push_snapshot(snapshot);
+                            self.relayout(cx);
+                            if let Some(created) = created {
+                                self.master_selection = vec![created];
+                            }
+                            self.status = format!("Created {} in master", kind.label());
+                            if kind == NodeKind::Text {
+                                self.tool = Tool::Select;
+                                self.activate_field(FieldId::Text, window, cx);
+                            }
+                        } else {
+                            self.status =
+                                "Create refused in master: component caps or allocator".to_string();
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
                 let (x, y, mut w, mut h) = normalize(start, cur);
                 // Text tool click (no real drag) creates a default-size
                 // text node at the click point and starts editing.
@@ -526,6 +876,22 @@ impl CraftApp {
                         }
                         self.begin_text_edit(id, true, snapshot, cx);
                     }
+                }
+            }
+            Drag::MasterMove { snapshot, .. } => {
+                if !self.relayout(cx) {
+                    self.doc = snapshot;
+                } else if self.doc != snapshot {
+                    self.history.push_snapshot(snapshot);
+                    self.status = "Moved in master — instances updated".to_string();
+                }
+            }
+            Drag::MasterResize { snapshot, .. } => {
+                if !self.relayout(cx) {
+                    self.doc = snapshot;
+                } else if self.doc != snapshot {
+                    self.history.push_snapshot(snapshot);
+                    self.status = "Resized in master — instances updated".to_string();
                 }
             }
             Drag::Resize {
@@ -687,6 +1053,33 @@ impl CraftApp {
             }
             Drag::Marquee { start, cur } => {
                 let (x, y, w, h) = normalize(start, cur);
+                if self.in_master() {
+                    if w >= 4.0 && h >= 4.0 {
+                        if let Some(preview) = self.master_preview(cx) {
+                            fn collect(node: &Node, rect: Rect, root: bool, out: &mut Vec<u64>) {
+                                if !root
+                                    && node.id != 0
+                                    && node.x < rect.0 + rect.2
+                                    && node.right() > rect.0
+                                    && node.y < rect.1 + rect.3
+                                    && node.bottom() > rect.1
+                                {
+                                    out.push(node.id);
+                                }
+                                for child in &node.children {
+                                    collect(child, rect, false, out);
+                                }
+                            }
+                            let mut hits = Vec::new();
+                            collect(&preview.root, (x, y, w, h), true, &mut hits);
+                            self.master_selection = hits;
+                            self.status =
+                                format!("Selected {} master nodes", self.master_selection.len());
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
                 if w >= 4.0 && h >= 4.0 {
                     let hits: Vec<u64> = self
                         .doc
@@ -737,6 +1130,16 @@ impl CraftApp {
         clipped_out: bool,
         out: &mut Vec<PaintItem>,
     ) {
+        Self::collect_paint_items_marked(nodes, clip, clipped_out, out, &[])
+    }
+
+    pub(crate) fn collect_paint_items_marked(
+        nodes: &[Node],
+        clip: Option<Rect>,
+        clipped_out: bool,
+        out: &mut Vec<PaintItem>,
+        instance_ids: &[u64],
+    ) {
         for n in nodes {
             out.push(PaintItem {
                 id: n.id,
@@ -748,17 +1151,28 @@ impl CraftApp {
                 fill: to_gpui(n.fill),
                 clip,
                 clipped_out,
+                is_instance: n.instance.is_some() || instance_ids.contains(&n.id),
             });
             if n.kind == NodeKind::Frame && !n.children.is_empty() {
                 let frame_rect = (n.x, n.y, n.w, n.h);
                 if clipped_out {
-                    Self::collect_paint_items(&n.children, clip, true, out);
+                    Self::collect_paint_items_marked(&n.children, clip, true, out, instance_ids);
                 } else {
                     match combine_clip(clip, frame_rect) {
-                        Some(child_clip) => {
-                            Self::collect_paint_items(&n.children, Some(child_clip), false, out)
-                        }
-                        None => Self::collect_paint_items(&n.children, clip, true, out),
+                        Some(child_clip) => Self::collect_paint_items_marked(
+                            &n.children,
+                            Some(child_clip),
+                            false,
+                            out,
+                            instance_ids,
+                        ),
+                        None => Self::collect_paint_items_marked(
+                            &n.children,
+                            clip,
+                            true,
+                            out,
+                            instance_ids,
+                        ),
                     }
                 }
             }
@@ -828,9 +1242,28 @@ impl CraftApp {
         let zoom = self.zoom;
         let pan = self.pan;
 
-        // Data cloned into the paint closure.
+        // Data cloned into the paint closure. In master-edit the
+        // canvas shows the solved master preview (root at origin,
+        // nested instances expanded and tinted); otherwise the
+        // canvas document.
+        let master_preview = if self.in_master() {
+            self.master_preview(cx)
+        } else {
+            None
+        };
         let mut items: Vec<PaintItem> = Vec::new();
-        Self::collect_paint_items(&self.doc.nodes, None, false, &mut items);
+        match &master_preview {
+            Some(preview) => {
+                Self::collect_paint_items_marked(
+                    std::slice::from_ref(&preview.root),
+                    None,
+                    false,
+                    &mut items,
+                    &preview.instance_ids,
+                );
+            }
+            None => Self::collect_paint_items(&self.doc.nodes, None, false, &mut items),
+        }
         let preview = match &self.drag {
             Drag::Create {
                 kind, start, cur, ..
@@ -918,7 +1351,11 @@ impl CraftApp {
         };
         let data = PaintData {
             items,
-            selection: self.selection.clone(),
+            selection: if self.in_master() {
+                self.master_selection.clone()
+            } else {
+                self.selection.clone()
+            },
             pan,
             zoom,
             preview,
@@ -930,7 +1367,17 @@ impl CraftApp {
 
         // Text nodes are real text elements positioned over the canvas.
         let mut text_overlays: Vec<Div> = Vec::new();
-        self.collect_text_overlays(&self.doc.nodes, None, false, &mut text_overlays);
+        match &master_preview {
+            Some(preview) => {
+                self.collect_text_overlays(
+                    std::slice::from_ref(&preview.root),
+                    None,
+                    false,
+                    &mut text_overlays,
+                );
+            }
+            None => self.collect_text_overlays(&self.doc.nodes, None, false, &mut text_overlays),
+        }
 
         let rect_cell = self.canvas_rect.clone();
         // Native IME/text-input registration (PR #10): only while a
@@ -970,7 +1417,7 @@ impl CraftApp {
             .flex_1()
             .relative()
             .overflow_hidden()
-            .bg(rgb(BG_APP))
+            .bg(rgb(if self.in_master() { 0x241f31 } else { BG_APP }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev, window, cx| {
@@ -1092,8 +1539,8 @@ pub(crate) fn paint_canvas(bounds: Bounds<Pixels>, data: &PaintData, window: &mu
                     b,
                     px(0.0),
                     item.fill,
-                    px(1.0),
-                    rgb(0x52525b),
+                    px(if item.is_instance { 1.5 } else { 1.0 }),
+                    rgb(if item.is_instance { 0xa855f7 } else { 0x52525b }),
                     Default::default(),
                 ));
             }
