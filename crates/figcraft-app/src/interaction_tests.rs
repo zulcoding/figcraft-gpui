@@ -3704,7 +3704,7 @@ fn numeric_reformat_unchanged_does_not_pin_layout_override(cx: &mut TestAppConte
     doc.set_text(label, "Hello");
     let layout = AutoLayout {
         gap: 8.0,
-        padding: Insets::uniform(4.0),
+        padding: figcraft_doc::Insets::uniform(4.0),
         ..Default::default()
     };
     assert!(doc.set_auto_layout(inner, layout));
