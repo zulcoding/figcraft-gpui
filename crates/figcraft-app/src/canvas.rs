@@ -153,9 +153,16 @@ impl CraftApp {
                     let owner = self.doc.outermost_instance_ancestor(raw_hit);
                     if ev.click_count >= 2 {
                         if owner.is_some() {
-                            let node = self.doc.find(raw_hit).cloned();
-                            if let Some(node) = node {
-                                if node.kind == NodeKind::Text && node.instance.is_none() {
+                            // Borrowed kind/instance only (Sol
+                            // PR32): cloning the hit node would
+                            // deep-copy its whole cache subtree
+                            // just to pick editor vs selection.
+                            let hit = self
+                                .doc
+                                .find(raw_hit)
+                                .map(|node| (node.kind, node.instance.is_some()));
+                            if let Some((kind, is_instance)) = hit {
+                                if kind == NodeKind::Text && !is_instance {
                                     let snapshot = self.doc.clone();
                                     self.begin_text_edit(raw_hit, false, snapshot, cx);
                                     let (ox, oy, _, _) = self.canvas_rect.get();
@@ -164,7 +171,7 @@ impl CraftApp {
                                 } else {
                                     self.selection = vec![raw_hit];
                                     self.drag = Drag::None;
-                                    self.status = if node.instance.is_some() {
+                                    self.status = if is_instance {
                                         "Nested instance — double-click its children to override, or Edit master from Properties"
                                             .to_string()
                                     } else {
@@ -177,11 +184,17 @@ impl CraftApp {
                             }
                         }
                         if self.doc.is_instance(raw_hit) {
-                            if let Some(inst) =
-                                self.doc.find(raw_hit).and_then(|n| n.instance.clone())
+                            // Borrowed scalars only: cloning the
+                            // InstanceRef would copy every stored
+                            // override just to enter master-edit.
+                            if let Some((component, variant)) = self
+                                .doc
+                                .find(raw_hit)
+                                .and_then(|n| n.instance.as_ref())
+                                .map(|inst| (inst.component, inst.variant))
                             {
                                 self.selection = vec![raw_hit];
-                                self.enter_master(inst.component, inst.variant, cx);
+                                self.enter_master(component, variant, cx);
                                 return;
                             }
                         }
@@ -390,13 +403,24 @@ impl CraftApp {
                 let hit = self.master_hit(&preview.root, wx, wy);
                 if let Some(hit) = hit {
                     if ev.click_count >= 2 {
-                        let authored = self.doc.master_node(component, variant, hit);
-                        if let Some(inst) = authored.as_ref().and_then(|n| n.instance.clone()) {
+                        // Borrowed kind/instance scalars only:
+                        // master_node() would deep-clone the
+                        // authored subtree (and instance.clone()
+                        // every stored override) to decide this.
+                        let authored = self.doc.master_node_ref(component, variant, hit).map(|n| {
+                            (
+                                n.kind,
+                                n.instance
+                                    .as_ref()
+                                    .map(|inst| (inst.component, inst.variant)),
+                            )
+                        });
+                        if let Some((_, Some((component, variant)))) = authored {
                             self.master_selection = vec![hit];
-                            self.enter_master(inst.component, inst.variant, cx);
+                            self.enter_master(component, variant, cx);
                             return;
                         }
-                        if authored.map(|n| n.kind) == Some(NodeKind::Text) {
+                        if authored.map(|(kind, _)| kind) == Some(NodeKind::Text) {
                             self.master_selection = vec![hit];
                             self.activate_field(FieldId::Text, window, cx);
                             return;

@@ -2163,16 +2163,19 @@ impl Document {
         self.override_targets_range_counted(instance_id, offset, limit, &mut 0)
     }
 
-    /// [`Document::override_targets_range`] plus the number of
-    /// authored master nodes the lookup visited, so tests can
+    /// [`Document::override_targets_range`] plus the authored
+    /// traversal work the lookup did — nodes scheduled (one
+    /// child at a time) plus nodes visited — so tests can
     /// bound the work a page render does against a near-cap
-    /// master (Sol PR32) instead of only checking returned rows.
+    /// master (Sol PR32) instead of only checking returned
+    /// rows. Counting scheduling is what catches a cursor
+    /// that queues every sibling up front.
     fn override_targets_range_counted(
         &self,
         instance_id: u64,
         offset: usize,
         limit: usize,
-        authored_visits: &mut usize,
+        authored_work: &mut usize,
     ) -> Vec<OverrideTarget> {
         let mut out = Vec::new();
         let Some(node) = self.find(instance_id) else {
@@ -2193,8 +2196,8 @@ impl Document {
         // full key index rebuilt per render. The scan advances
         // in preorder only until the requested key is found,
         // memoizing every node it passes, so the first page of
-        // a near-cap flat master visits ~page-size authored
-        // nodes, not the whole master; a key that never
+        // a near-cap flat master schedules/visits ~page-size
+        // authored nodes, not the whole master; a key that never
         // resolves (stale cache) necessarily exhausts the scan
         // once, after which every later lookup is memoized.
         // Semantics match resolve_override exactly: first
@@ -2206,24 +2209,65 @@ impl Document {
         struct MasterLookup<'a> {
             root_key: u64,
             by_key: HashMap<u64, &'a Node>,
-            // Authored nodes not yet scanned, in preorder
-            // (children pushed reversed; instance boundaries
-            // are leaves, exactly like authored_by_key).
-            pending: Vec<&'a Node>,
-            visits: usize,
+            // DFS cursor over the authored tree in preorder
+            // (instance boundaries are leaves, exactly like
+            // authored_by_key), advancing ONE child at a time
+            // (Sol PR32): a frame is a borrowed child slice plus
+            // the next index to schedule in it, so reaching the
+            // first child of a 60,000-child flat master costs
+            // O(1) scheduling, never a 60,000-entry pending vec.
+            // `next` is the one scheduled-but-unvisited node;
+            // `successor_of` is the last visited node whose
+            // preorder successor has not been computed yet (set
+            // when a lookup returns its match, so resuming never
+            // schedules past the node the caller asked for).
+            stack: Vec<(&'a [Node], usize)>,
+            next: Option<&'a Node>,
+            successor_of: Option<&'a Node>,
+            // Traversal work: every node scheduled PLUS every
+            // node visited, so the count includes scheduling
+            // children, not just popping them.
+            work: usize,
         }
         impl<'a> MasterLookup<'a> {
+            /// Schedule and return the next preorder node, if
+            /// any, touching at most one new child reference.
+            fn advance(&mut self) -> Option<&'a Node> {
+                if let Some(node) = self.next.take() {
+                    return Some(node);
+                }
+                if let Some(node) = self.successor_of.take() {
+                    if node.instance.is_none() && !node.children.is_empty() {
+                        self.stack.push((&node.children, 1));
+                        self.work += 1; // scheduling child 0
+                        return node.children.first();
+                    }
+                }
+                loop {
+                    let frame = self.stack.last_mut()?;
+                    if frame.1 < frame.0.len() {
+                        let children: &'a [Node] = frame.0;
+                        let child = &children[frame.1];
+                        frame.1 += 1;
+                        self.work += 1; // scheduling this child
+                        return Some(child);
+                    }
+                    self.stack.pop();
+                }
+            }
+
             fn lookup(&mut self, key: u64) -> Option<&'a Node> {
                 loop {
                     if let Some(node) = self.by_key.get(&key).copied() {
                         return Some(node);
                     }
-                    let node = self.pending.pop()?;
-                    self.visits += 1;
-                    // First preorder match wins.
+                    let node = self.advance()?;
+                    self.work += 1; // visiting
+                                    // First preorder match wins.
                     self.by_key.entry(node.key).or_insert(node);
-                    if node.instance.is_none() {
-                        self.pending.extend(node.children.iter().rev());
+                    self.successor_of = Some(node);
+                    if node.key == key {
+                        return Some(node);
                     }
                 }
             }
@@ -2241,8 +2285,10 @@ impl Document {
                     .map(|variant| MasterLookup {
                         root_key: variant.root.key,
                         by_key: HashMap::new(),
-                        pending: vec![&variant.root],
-                        visits: 0,
+                        stack: Vec::new(),
+                        next: Some(&variant.root),
+                        successor_of: None,
+                        work: 1, // scheduling the root
                     });
                 cache.insert((family, variant), lookup);
             }
@@ -2382,10 +2428,10 @@ impl Document {
             &mut seen,
             limit,
         );
-        *authored_visits = cache
+        *authored_work = cache
             .values()
             .filter_map(|lookup| lookup.as_ref())
-            .map(|lookup| lookup.visits)
+            .map(|lookup| lookup.work)
             .sum();
         out
     }
@@ -2596,25 +2642,34 @@ impl Document {
         if self.is_cache_descendant(instance_id) {
             return SetOverrideOutcome::Refused;
         }
-        let Some(inst) = self.find(instance_id).and_then(|n| n.instance.clone()) else {
+        // Borrowed scalars + unchanged probe only: cloning the
+        // InstanceRef would copy every stored override.
+        let Some((component, variant, unchanged)) = self
+            .find(instance_id)
+            .and_then(|n| n.instance.as_ref())
+            .map(|inst| {
+                (
+                    inst.component,
+                    inst.variant,
+                    inst.overrides
+                        .iter()
+                        .any(|ov| ov.path == path && ov.value == value),
+                )
+            })
+        else {
             return SetOverrideOutcome::Refused;
         };
         if override_value_domain(&value).is_err() {
             return SetOverrideOutcome::Refused;
         }
-        let Some((target, _, _)) =
-            resolve_override(&self.components, inst.component, inst.variant, path)
+        let Some((target, _, _)) = resolve_override(&self.components, component, variant, path)
         else {
             return SetOverrideOutcome::Refused;
         };
         if !override_eligible(target, &value) {
             return SetOverrideOutcome::Refused;
         }
-        if inst
-            .overrides
-            .iter()
-            .any(|ov| ov.path == path && ov.value == value)
-        {
+        if unchanged {
             return SetOverrideOutcome::Unchanged;
         }
         let backup = self.clone();
@@ -2761,10 +2816,16 @@ impl Document {
         if self.is_cache_descendant(instance_id) {
             return SwapComponentOutcome::Refused;
         }
-        let Some(inst) = self.find(instance_id).and_then(|n| n.instance.clone()) else {
+        // Borrowed scalars only: cloning the InstanceRef would
+        // copy every stored override just to count them.
+        let Some((component, dropped)) = self
+            .find(instance_id)
+            .and_then(|n| n.instance.as_ref())
+            .map(|inst| (inst.component, inst.overrides.len()))
+        else {
             return SwapComponentOutcome::Refused;
         };
-        if inst.component == new_component {
+        if component == new_component {
             return SwapComponentOutcome::Unchanged;
         }
         let Some(def) = find_component(&self.components, new_component) else {
@@ -2792,7 +2853,6 @@ impl Document {
                 height: hug(root.sizing.height.mode),
             },
         );
-        let dropped = inst.overrides.len();
         let backup = self.clone();
         if let Some(node) = self.find_mut(instance_id) {
             node.instance = Some(crate::InstanceRef {
@@ -4138,8 +4198,10 @@ mod master_tests {
         // WORK, not just the output — rendering page one of an
         // instance of the 60,001-node flat master (the cap
         // test's Big) must not index all 60,001 authored nodes,
-        // on the first render or any later one. Work is counted
-        // in authored nodes visited by the lookup.
+        // on the first render or any later one. Work counts
+        // authored nodes SCHEDULED plus visited, so a cursor
+        // that queues all 60,000 children before returning the
+        // first target fails here even if it pops only ~51.
         let rect = |id: u64, key: u64| {
             authored(
                 id,
@@ -4176,27 +4238,32 @@ mod master_tests {
         doc.next_id = 200_000;
 
         for render in 0..2 {
-            let mut visits = 0;
-            let page = doc.override_targets_range_counted(1, 0, 51, &mut visits);
+            let mut work = 0;
+            let page = doc.override_targets_range_counted(1, 0, 51, &mut work);
             assert_eq!(page.len(), 51, "page + has-more probe");
             assert_eq!(page[0].path, vec![seg(300, 2)]);
             assert_eq!(page[50].path, vec![seg(300, 52)]);
+            // Root + 51 children, each scheduled once and
+            // visited once = 104; scheduling all 60,000
+            // siblings up front would count ~60,000 here.
             assert!(
-                visits <= 100,
-                "render {render}: first page visited {visits} authored nodes, \
-                 must stay page-bounded, not rebuild a 60,001-node index"
+                work <= 110,
+                "render {render}: first page did {work} authored \
+                 schedule+visit work, must stay page-bounded, not \
+                 queue/index a 60,001-node master"
             );
         }
         // A later page's work scales with offset + page (the
         // targets counted past), still never the whole master
         // for an early page.
-        let mut visits = 0;
-        let page = doc.override_targets_range_counted(1, 50, 51, &mut visits);
+        let mut work = 0;
+        let page = doc.override_targets_range_counted(1, 50, 51, &mut work);
         assert_eq!(page.len(), 51);
         assert_eq!(page[0].path, vec![seg(300, 52)]);
         assert!(
-            visits <= 200,
-            "second page visited {visits} authored nodes, must stay offset+page bounded"
+            work <= 220,
+            "second page did {work} authored schedule+visit work, \
+             must stay offset+page bounded"
         );
     }
 
