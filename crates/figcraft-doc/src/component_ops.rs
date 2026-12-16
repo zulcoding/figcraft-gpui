@@ -2190,7 +2190,7 @@ mod master_tests {
         let mut doc = Document::new();
         let frame = doc.create(NodeKind::Frame, 100.0, 80.0, 160.0, 48.0);
         doc.find_mut(frame).unwrap().name = "Card".into();
-        let icon = doc
+        let _icon = doc
             .create_child(frame, NodeKind::Rectangle, 112.0, 92.0, 16.0, 16.0)
             .unwrap();
         let label = doc
