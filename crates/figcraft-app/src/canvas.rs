@@ -93,10 +93,25 @@ impl CraftApp {
 
         match self.tool {
             Tool::Select => {
-                // Resize handle first (single selection only).
+                // Cache double-click takes precedence over resize
+                // capture (Sol PR32): the first click selects the
+                // instance, so a cache child entirely inside the
+                // selected instance's handle zone (e.g. 2px inside
+                // the top-left corner at 100% zoom) would otherwise
+                // have its second click swallowed by the handle and
+                // could never enter instance context. Single clicks
+                // in the handle zone still resize, and a
+                // double-click on the instance's own frame/padding
+                // (no cache owner) still hits the handle first.
+                let raw_hit = self.doc.hit_test(wx, wy);
+                let cache_double_click = ev.click_count >= 2
+                    && raw_hit
+                        .is_some_and(|hit| self.doc.outermost_instance_ancestor(hit).is_some());
+                // Resize handle next (single selection only).
                 // Cache nodes have no resize handles (§9: geometry is
                 // master intent).
-                let handle_hit = if self.selection.len() == 1
+                let handle_hit = if !cache_double_click
+                    && self.selection.len() == 1
                     && !self.doc.is_cache_descendant(self.selection[0])
                 {
                     self.doc.find(self.selection[0]).and_then(|node| {
@@ -122,7 +137,7 @@ impl CraftApp {
                     return;
                 }
 
-                if let Some(raw_hit) = self.doc.hit_test(wx, wy) {
+                if let Some(raw_hit) = raw_hit {
                     // RFC 0002 §9: first click on cache selects the
                     // instance; double-click enters instance context
                     // and selects the cache node for override editing

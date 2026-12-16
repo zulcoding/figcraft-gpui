@@ -136,7 +136,12 @@ impl CraftApp {
                 // session snapshot predates the edit and the
                 // document was not mutated while editing, so
                 // apply_cache_override_at's own snapshot is that
-                // same pre-edit state.
+                // same pre-edit state. That call is the measured
+                // transaction (Sol PR32): it resolves with the
+                // paint measurer before recording history, and
+                // only on success does this session close; on
+                // refusal the buffer and marked range below are
+                // preserved exactly and no history is recorded.
                 let Some((owner, path)) = session.override_target.clone() else {
                     // Unreachable by construction (is_override is
                     // derived from the captured target); refuse
@@ -160,10 +165,12 @@ impl CraftApp {
                     cx.notify();
                     return false;
                 }
+                // Measured resolve already succeeded inside the
+                // transaction; no post-commit relayout whose
+                // failure would be ignored over a closed editor.
                 self.text_edit = None;
                 self.selection = vec![id];
                 self.prune_selection();
-                self.relayout(cx);
                 self.status = "Text override committed".to_string();
                 cx.notify();
                 return true;

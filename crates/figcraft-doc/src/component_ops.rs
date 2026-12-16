@@ -2291,15 +2291,34 @@ impl Document {
     }
 
     /// Set (or replace) one override on a canvas instance (§7.1,
-    /// §7.2). Transactional: eligibility, domain, and the §6.2
-    /// caps are all checked before commit; refusal mutates
-    /// nothing. The cache re-expands in the same transaction, so
-    /// the new value is visible immediately.
+    /// §7.2) with the approximate measurer; see
+    /// [`Document::set_override_with`] for the measured form the
+    /// app commits through.
     pub fn set_override(
         &mut self,
         instance_id: u64,
         path: &[OverrideSegment],
         value: OverrideValue,
+    ) -> SetOverrideOutcome {
+        self.set_override_with(instance_id, path, value, &ApproxTextMeasurer)
+    }
+
+    /// [`Document::set_override`] resolved with the caller's text
+    /// measurer (the app's paint measurer), so committed Hug /
+    /// auto-layout bounds are the rendered bounds, not the
+    /// approximate measurer's (Sol PR32). Transactional:
+    /// eligibility, domain, and the §6.2 caps are all checked and
+    /// the measured resolve must succeed before commit; refusal
+    /// mutates nothing (cache ids and allocator included), so the
+    /// caller records history / closes its editor only on `Set`.
+    /// The cache re-expands in the same transaction, so the new
+    /// value is visible immediately.
+    pub fn set_override_with(
+        &mut self,
+        instance_id: u64,
+        path: &[OverrideSegment],
+        value: OverrideValue,
+        measurer: &dyn TextMeasurer,
     ) -> SetOverrideOutcome {
         if self.is_cache_descendant(instance_id) {
             return SetOverrideOutcome::Refused;
@@ -2342,7 +2361,7 @@ impl Document {
                 }
             }
         }
-        if validate_component_document(self).is_ok() && self.resolve() {
+        if validate_component_document(self).is_ok() && self.resolve_with(measurer) {
             SetOverrideOutcome::Set
         } else {
             *self = backup;
@@ -2351,14 +2370,31 @@ impl Document {
     }
 
     /// Remove one override (`path` + `kind`) from a canvas
-    /// instance, returning the field to master tracking (§7.4).
-    /// `false` (no mutation) when there is no such override or the
-    /// id is not a canvas instance.
+    /// instance, returning the field to master tracking (§7.4),
+    /// with the approximate measurer; see
+    /// [`Document::reset_override_with`].
     pub fn reset_override(
         &mut self,
         instance_id: u64,
         path: &[OverrideSegment],
         kind: OverrideKind,
+    ) -> bool {
+        self.reset_override_with(instance_id, path, kind, &ApproxTextMeasurer)
+    }
+
+    /// [`Document::reset_override`] resolved with the caller's
+    /// text measurer (Sol PR32): the reset commits only when the
+    /// measured resolve succeeds, so the caller records history
+    /// after measured bounds exist. `false` (no mutation, cache
+    /// ids and allocator included) when there is no such override,
+    /// the id is not a canvas instance, or the transaction
+    /// refuses.
+    pub fn reset_override_with(
+        &mut self,
+        instance_id: u64,
+        path: &[OverrideSegment],
+        kind: OverrideKind,
+        measurer: &dyn TextMeasurer,
     ) -> bool {
         if self.is_cache_descendant(instance_id) {
             return false;
@@ -2385,7 +2421,7 @@ impl Document {
         // Shrinking cannot break the caps, but resolve can still
         // refuse at allocator exhaustion if cache ids churn; roll
         // back rather than leave stale cache (§6.3).
-        if validate_component_document(self).is_ok() && self.resolve() {
+        if validate_component_document(self).is_ok() && self.resolve_with(measurer) {
             true
         } else {
             *self = backup;
@@ -2394,9 +2430,22 @@ impl Document {
     }
 
     /// Remove every override from a canvas instance (§13 Reset
-    /// overrides), returning how many were dropped. Zero means no
-    /// mutation (already pure master tracking, or not an instance).
+    /// overrides) with the approximate measurer; see
+    /// [`Document::reset_all_overrides_with`].
     pub fn reset_all_overrides(&mut self, instance_id: u64) -> usize {
+        self.reset_all_overrides_with(instance_id, &ApproxTextMeasurer)
+    }
+
+    /// [`Document::reset_all_overrides`] resolved with the
+    /// caller's text measurer (Sol PR32): returns how many were
+    /// dropped, committing only when the measured resolve
+    /// succeeds. Zero means no mutation (already pure master
+    /// tracking, not an instance, or the transaction refused).
+    pub fn reset_all_overrides_with(
+        &mut self,
+        instance_id: u64,
+        measurer: &dyn TextMeasurer,
+    ) -> usize {
         if self.is_cache_descendant(instance_id) {
             return 0;
         }
@@ -2414,7 +2463,7 @@ impl Document {
                 inst.overrides.clear();
             }
         }
-        if validate_component_document(self).is_ok() && self.resolve() {
+        if validate_component_document(self).is_ok() && self.resolve_with(measurer) {
             count
         } else {
             *self = backup;
@@ -3768,5 +3817,299 @@ mod master_tests {
         // Layout override applied to the Stack cache node.
         let stack = &loaded.find(1).unwrap().children[2];
         assert_eq!(stack.layout.map(|l| l.gap), Some(20.0));
+    }
+
+    #[test]
+    fn override_edits_resolve_with_caller_measurer() {
+        // Sol PR32: set/reset/reset-all commit measured bounds in
+        // the same transaction, not the approximate measurer's.
+        // Wide measurer: 20pt per char (Approx: 9.6pt at 16px), so
+        // the Hug label width proves which measurer resolved.
+        let mut doc = override_doc();
+        let wide = |text: &str, fs: f32| (text.chars().count() as f32 * 20.0, fs * 2.0);
+        let label_path = vec![seg(100, 3)];
+
+        assert_eq!(
+            doc.set_override_with(
+                1,
+                &label_path,
+                OverrideValue::Text("Save changes".into()),
+                &wide,
+            ),
+            SetOverrideOutcome::Set
+        );
+        assert_eq!(label_cache(&doc, 1).w, 240.0, "12 chars measured wide");
+        assert!(
+            doc.find(1).unwrap().w > 300.0,
+            "auto-layout instance hugs the measured label, w={}",
+            doc.find(1).unwrap().w
+        );
+
+        // Reset returns to the master text, still measured wide.
+        assert!(doc.reset_override_with(1, &label_path, OverrideKind::Text, &wide));
+        assert_eq!(label_cache(&doc, 1).text, "Button");
+        assert_eq!(label_cache(&doc, 1).w, 120.0, "6 chars measured wide");
+
+        // Reset-all likewise.
+        assert_eq!(
+            doc.set_override_with(
+                1,
+                &label_path,
+                OverrideValue::Text("Save changes".into()),
+                &wide,
+            ),
+            SetOverrideOutcome::Set
+        );
+        assert_eq!(label_cache(&doc, 1).w, 240.0);
+        assert_eq!(doc.reset_all_overrides_with(1, &wide), 1);
+        assert_eq!(label_cache(&doc, 1).w, 120.0);
+    }
+
+    #[test]
+    fn set_override_serialized_cap_rolls_back_exactly() {
+        // Sol PR32: aggregate-cap rollback after a valid tentative
+        // mutation, not a pre-mutation rejection. The document is
+        // valid and 1,851,528 bytes below the 512 MiB serialized
+        // cap: 84 filler instances of Heavy (1 MiB control-char
+        // master text, escaped 6x in canonical JSON) contribute
+        // 6,294,214 serialized bytes each on top of the
+        // definitions + target instance (6,305,408). An
+        // individually legal 1 MiB control-char Text override on
+        // the target adds 12,583,994 serialized bytes (escaped
+        // cache-text delta + escaped override payload bound), so
+        // only the aggregate serialized cap refuses it; expanded
+        // bytes (~88 MiB) and authored bytes stay far below
+        // theirs. Filler caches are left unmaterialized
+        // (stale-cache state, §10.2): serialized accounting counts
+        // the authoritative expansion summary, not stored cache,
+        // so the test allocates no 84 MiB of cache text. The
+        // target instance is resolved, so its cache ids are real.
+        let mut target_root = authored(110, NodeKind::Frame, "Target", 160.0, 48.0, 1, None);
+        let mut target_label = authored(
+            112,
+            NodeKind::Text,
+            "Label",
+            60.0,
+            20.0,
+            2,
+            Some(Point { x: 12.0, y: 12.0 }),
+        );
+        target_label.text = "Button".into();
+        target_label.sizing = LayoutSizing {
+            width: AxisSizing::hug(),
+            height: AxisSizing::hug(),
+        };
+        target_root.children = vec![target_label];
+
+        let mut heavy_root = authored(210, NodeKind::Frame, "Heavy", 160.0, 48.0, 1, None);
+        let mut heavy_label = authored(
+            212,
+            NodeKind::Text,
+            "Label",
+            60.0,
+            20.0,
+            2,
+            Some(Point { x: 12.0, y: 12.0 }),
+        );
+        heavy_label.text = "\u{1}".repeat(1024 * 1024);
+        heavy_root.children = vec![heavy_label];
+
+        let mut doc = Document::new();
+        doc.schema_version = 2;
+        doc.components = vec![
+            def(100, "Target", 101, target_root, 3),
+            def(200, "Heavy", 201, heavy_root, 3),
+        ];
+        let mut target = Node::new(
+            1,
+            NodeKind::Frame,
+            "Target instance".into(),
+            0.0,
+            0.0,
+            160.0,
+            48.0,
+        );
+        target.instance = Some(InstanceRef {
+            component: 100,
+            variant: 101,
+            overrides: Vec::new(),
+        });
+        doc.nodes = vec![target];
+        doc.next_id = 1000;
+        assert!(doc.resolve(), "target instance resolves");
+        let cache_ids: Vec<u64> = doc.find(1).unwrap().children.iter().map(|n| n.id).collect();
+        assert_eq!(cache_ids.len(), 1, "resolved target cache label");
+
+        for i in 0..84u64 {
+            let mut filler = Node::new(
+                10_000 + i,
+                NodeKind::Frame,
+                "I".into(),
+                (i % 10) as f32 * 170.0,
+                (i / 10) as f32 * 60.0,
+                160.0,
+                48.0,
+            );
+            filler.instance = Some(InstanceRef {
+                component: 200,
+                variant: 201,
+                overrides: Vec::new(),
+            });
+            doc.nodes.push(filler);
+        }
+        doc.next_id = 10_084;
+        assert!(
+            validate_component_document(&doc).is_ok(),
+            "valid document just below the serialized cap"
+        );
+
+        let before = doc.clone();
+        let next_id = doc.next_id;
+        let value = OverrideValue::Text("\u{1}".repeat(1024 * 1024));
+        assert_eq!(
+            doc.set_override(1, &[seg(100, 2)], value),
+            SetOverrideOutcome::Refused,
+            "escaped JSON crosses the aggregate serialized cap"
+        );
+        assert!(doc == before, "refusal restores the exact document");
+        assert_eq!(
+            doc.find(1)
+                .unwrap()
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            cache_ids,
+            "cache ids unchanged"
+        );
+        assert_eq!(doc.next_id, next_id, "allocator unchanged");
+        assert_eq!(
+            doc.override_value(1, &[seg(100, 2)], OverrideKind::Text),
+            None,
+            "no override stored"
+        );
+    }
+
+    #[test]
+    fn swap_expanded_node_cap_rolls_back_exactly() {
+        // Sol PR32: swap rollback when the new expansion crosses
+        // the document-wide expanded-node cap. Both definitions
+        // are valid and individually materializable (Medium
+        // expands to 1,001 nodes, Big to 60,001, cap 100,000);
+        // 50 Medium filler instances plus the Small target expand
+        // to 50,052 nodes today, but swapping the target to Big
+        // would expand to 110,051. Serialized (~180 MB),
+        // expanded-byte (~42 MiB), and authored-node (~61k)
+        // totals stay below their caps, so expanded nodes bind.
+        // Filler caches are unmaterialized (stale-cache state,
+        // §10.2; accounting is authoritative-summary based); the
+        // target cache is resolved so its ids are real.
+        let mut small_root = authored(110, NodeKind::Frame, "Small", 160.0, 48.0, 1, None);
+        let mut small_label = authored(
+            112,
+            NodeKind::Text,
+            "Label",
+            60.0,
+            20.0,
+            2,
+            Some(Point { x: 12.0, y: 12.0 }),
+        );
+        small_label.text = "Hi".into();
+        small_root.children = vec![small_label];
+
+        let rect_children = |first_id: u64, count: u64| -> Vec<Node> {
+            (0..count)
+                .map(|i| {
+                    authored(
+                        first_id + i,
+                        NodeKind::Rectangle,
+                        "c",
+                        1.0,
+                        1.0,
+                        i + 2,
+                        Some(Point { x: 0.0, y: 0.0 }),
+                    )
+                })
+                .collect()
+        };
+        let mut medium_root = authored(210, NodeKind::Frame, "Medium", 100.0, 100.0, 1, None);
+        medium_root.children = rect_children(1_000, 1_000);
+        let mut big_root = authored(310, NodeKind::Frame, "Big", 100.0, 100.0, 1, None);
+        big_root.children = rect_children(10_000, 60_000);
+
+        let mut doc = Document::new();
+        doc.schema_version = 2;
+        doc.components = vec![
+            def(100, "Small", 101, small_root, 3),
+            def(200, "Medium", 201, medium_root, 1_002),
+            def(300, "Big", 301, big_root, 60_002),
+        ];
+        let mut target = Node::new(
+            1,
+            NodeKind::Frame,
+            "Small instance".into(),
+            0.0,
+            0.0,
+            160.0,
+            48.0,
+        );
+        target.instance = Some(InstanceRef {
+            component: 100,
+            variant: 101,
+            overrides: Vec::new(),
+        });
+        doc.nodes = vec![target];
+        doc.next_id = 500;
+        assert!(doc.resolve(), "target instance resolves");
+        let cache_ids: Vec<u64> = doc.find(1).unwrap().children.iter().map(|n| n.id).collect();
+        assert_eq!(cache_ids.len(), 1, "resolved target cache label");
+
+        for i in 0..50u64 {
+            let mut filler = Node::new(
+                100_000 + i,
+                NodeKind::Frame,
+                "I".into(),
+                (i % 10) as f32 * 170.0,
+                (i / 10) as f32 * 60.0,
+                100.0,
+                100.0,
+            );
+            filler.instance = Some(InstanceRef {
+                component: 200,
+                variant: 201,
+                overrides: Vec::new(),
+            });
+            doc.nodes.push(filler);
+        }
+        doc.next_id = 100_050;
+        assert!(
+            validate_component_document(&doc).is_ok(),
+            "valid document below the expanded-node cap"
+        );
+
+        let before = doc.clone();
+        let next_id = doc.next_id;
+        assert_eq!(
+            doc.swap_component(1, 300),
+            SwapComponentOutcome::Refused,
+            "swap expansion crosses the document-wide expanded-node cap"
+        );
+        assert!(doc == before, "refusal restores the exact document");
+        assert_eq!(
+            doc.find(1)
+                .unwrap()
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            cache_ids,
+            "cache ids unchanged"
+        );
+        assert_eq!(doc.next_id, next_id, "allocator unchanged");
+        assert_eq!(
+            doc.find(1).unwrap().instance.as_ref().unwrap().component,
+            100,
+            "target still instances Small"
+        );
     }
 }

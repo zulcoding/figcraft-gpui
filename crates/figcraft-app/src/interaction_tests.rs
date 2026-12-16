@@ -2779,3 +2779,171 @@ fn nested_instance_edit_master_opens_nested_component(cx: &mut TestAppContext) {
         assert_eq!(app.selection, vec![nested]);
     });
 }
+
+#[gpui::test]
+fn measured_override_commits_and_resets_keep_measured_bounds(cx: &mut TestAppContext) {
+    // Sol PR32: Properties override commits and resets resolve
+    // with the app's paint measurer inside the transaction, so
+    // the committed Hug/auto-layout bounds are already the
+    // rendered bounds — an explicit relayout (what render does)
+    // must not move them. Fixture: Button instance (id 1) with a
+    // Hug label cache (id 3) in an auto-layout root.
+    let json = include_str!("../../../examples/components.craft.json");
+    let doc = Document::from_json(json).expect("components fixture loads");
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        assert!(app.relayout(cx), "measured baseline resolves");
+        let widths = |app: &CraftApp| (app.doc.find(1).unwrap().w, app.doc.find(3).unwrap().w);
+        app.select_cache_node(3, cx);
+        assert_eq!(app.selection, vec![3]);
+
+        // Text override through Properties.
+        app.activate_field(FieldId::Text, window, cx);
+        type_text(app, window, cx, "Measured override");
+        app.field_key_down(FieldId::Text, &key("enter"), window, cx);
+        assert_eq!(app.doc.find(3).unwrap().text, "Measured override");
+        assert_eq!(app.history.undo_depth(), 1, "one undo entry");
+        let committed = widths(app);
+        assert!(app.relayout(cx));
+        assert_eq!(widths(app), committed, "committed bounds are measured");
+
+        // Font-size override likewise.
+        app.activate_field(FieldId::FontSize, window, cx);
+        type_text(app, window, cx, "20");
+        app.field_key_down(FieldId::FontSize, &key("enter"), window, cx);
+        assert_eq!(app.doc.find(3).unwrap().font_size, 20.0);
+        assert_eq!(app.history.undo_depth(), 2);
+        let committed = widths(app);
+        assert!(app.relayout(cx));
+        assert_eq!(widths(app), committed, "font-size bounds are measured");
+
+        // Per-field reset: text follows master again, measured.
+        app.reset_cache_override(OverrideKind::Text, cx);
+        assert_eq!(app.doc.find(3).unwrap().text, "Button");
+        assert_eq!(
+            app.doc.find(3).unwrap().font_size,
+            20.0,
+            "other override stays"
+        );
+        assert_eq!(app.history.undo_depth(), 3);
+        let committed = widths(app);
+        assert!(app.relayout(cx));
+        assert_eq!(widths(app), committed, "reset bounds are measured");
+
+        // Reset-all: font size follows master again, measured.
+        app.reset_all_overrides_selection(cx);
+        assert!(app.status.contains("Reset 1"), "status: {}", app.status);
+        assert_eq!(app.doc.find(3).unwrap().font_size, 16.0);
+        assert_eq!(app.history.undo_depth(), 4);
+        let committed = widths(app);
+        assert!(app.relayout(cx));
+        assert_eq!(widths(app), committed, "reset-all bounds are measured");
+    });
+}
+
+#[gpui::test]
+fn inline_override_refusal_preserves_buffer_and_history(cx: &mut TestAppContext) {
+    // Sol PR32: the inline editor closes only after the measured
+    // transaction succeeds. With the allocator exhausted and the
+    // card instance's cache stripped, the measured resolve inside
+    // the override transaction refuses; the session must stay
+    // open with its buffer, and document/selection/history must
+    // be exactly as before the commit.
+    let json = include_str!("../../../examples/components.craft.json");
+    let mut doc = Document::from_json(json).expect("components fixture loads");
+    doc.nodes[1].children.clear();
+    doc.next_id = u64::MAX;
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let before = app.doc.clone();
+
+        // Double-click the Button label cache (id 3).
+        let mut dbl = down(140.0, 95.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        assert!(app.text_edit.is_some(), "inline override session opens");
+        assert_eq!(app.selection, vec![3]);
+
+        app.on_key_down(&ctrl_key("a"), window, cx);
+        type_text(app, window, cx, "Nope");
+        app.on_key_down(&key("enter"), window, cx);
+
+        assert!(
+            app.text_edit.is_some(),
+            "refused commit keeps the editor open"
+        );
+        assert_eq!(
+            app.text_edit.as_ref().unwrap().buffer,
+            "Nope",
+            "buffer preserved on refusal"
+        );
+        assert_eq!(app.doc, before, "refused commit mutates nothing");
+        assert_eq!(app.selection, vec![3]);
+        assert_eq!(app.history.undo_depth(), 0, "no history on refusal");
+        assert_eq!(app.history.redo_depth(), 0);
+        assert!(app.status.contains("refused"), "status: {}", app.status);
+
+        // Esc still cancels the preserved session cleanly.
+        app.on_key_down(&key("escape"), window, cx);
+        assert!(app.text_edit.is_none());
+        assert_eq!(app.doc, before);
+        assert_eq!(app.history.undo_depth(), 0);
+    });
+}
+
+#[gpui::test]
+fn cache_double_click_in_resize_handle_zone_two_clicks(cx: &mut TestAppContext) {
+    // Sol PR32: actual two-click sequence, not a lone
+    // click_count=2. A 4x4 cache rect sits entirely inside the
+    // instance's top-left resize-handle zone (2px inside the
+    // corner at 100% zoom): click 1 selects the instance, click 2
+    // must enter instance context instead of starting a resize.
+    let mut doc = Document::new();
+    let frame = doc.create(NodeKind::Frame, 100.0, 80.0, 160.0, 48.0);
+    doc.find_mut(frame).unwrap().name = "Card".into();
+    doc.create_child(frame, NodeKind::Rectangle, 102.0, 82.0, 4.0, 4.0)
+        .unwrap();
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let rect_cache = app.doc.find(frame).unwrap().children[0].id;
+        let rect = app.doc.find(rect_cache).unwrap();
+        assert_eq!((rect.x, rect.y, rect.w, rect.h), (102.0, 82.0, 4.0, 4.0));
+        app.selection.clear();
+        let before = app.doc.clone();
+        let depth = app.history.undo_depth();
+
+        // Click 1 on the cache child selects the instance.
+        app.canvas_mouse_down(&down(102.0, 82.0), window, cx);
+        app.canvas_mouse_up(&up(102.0, 82.0), window, cx);
+        assert_eq!(app.selection, vec![frame], "first click selects instance");
+
+        // Click 2 at the same point (now inside the selected
+        // instance's handle zone) enters instance context.
+        let mut dbl = down(102.0, 82.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        assert_eq!(
+            app.selection,
+            vec![rect_cache],
+            "second click selects the cache child, not resize capture"
+        );
+        assert!(matches!(app.drag, Drag::None), "no resize drag started");
+        app.canvas_mouse_up(&up(102.0, 82.0), window, cx);
+        assert_eq!(app.doc, before, "double-click mutates nothing");
+        assert_eq!(app.history.undo_depth(), depth);
+
+        // A single click in the handle zone still resizes.
+        app.selection = vec![frame];
+        app.canvas_mouse_down(&down(102.0, 82.0), window, cx);
+        assert!(
+            matches!(app.drag, Drag::Resize { .. }),
+            "single click in handle zone still captures resize"
+        );
+        app.drag = Drag::None;
+    });
+}

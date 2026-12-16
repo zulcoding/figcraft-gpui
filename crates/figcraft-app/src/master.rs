@@ -539,6 +539,13 @@ impl CraftApp {
     /// (Sol PR32 P2): the inline text session commits through here
     /// with the identity captured when it opened, never through
     /// whatever the selection happens to be at commit time.
+    ///
+    /// One measured transaction (Sol PR32): the doc op resolves
+    /// with the app's paint measurer before this records history,
+    /// so committed Hug/auto-layout bounds are the rendered
+    /// bounds; on refusal the document is exactly as before and
+    /// no history is recorded, so callers keep their editor/field
+    /// buffer open.
     pub(crate) fn apply_cache_override_at(
         &mut self,
         owner: u64,
@@ -547,7 +554,8 @@ impl CraftApp {
         label: &str,
     ) -> bool {
         let snapshot = self.doc.clone();
-        match self.doc.set_override(owner, path, value) {
+        let measurer = self.paint_measurer();
+        match self.doc.set_override_with(owner, path, value, &measurer) {
             SetOverrideOutcome::Set => {
                 self.history.push_snapshot(snapshot);
                 self.prune_selection();
@@ -603,6 +611,9 @@ impl CraftApp {
     }
 
     /// Per-field reset for the selected cache node (§7.4).
+    /// Measured transaction like `apply_cache_override_at`: the
+    /// reset resolves with the paint measurer before history is
+    /// recorded; refusal mutates nothing and records nothing.
     pub(crate) fn reset_cache_override(&mut self, kind: OverrideKind, cx: &mut Context<Self>) {
         if !self.finish_inline_edit(cx) {
             return;
@@ -614,15 +625,34 @@ impl CraftApp {
         let Some((owner, path)) = self.doc.cache_override_path(sel) else {
             return;
         };
+        self.reset_override_measured(owner, &path, kind);
+        cx.notify();
+    }
+
+    /// Shared measured reset for the per-field and by-path
+    /// actions: history only after the measured resolve inside
+    /// the doc transaction succeeds; a present-but-refused reset
+    /// is reported as refused, not as a missing override.
+    fn reset_override_measured(
+        &mut self,
+        owner: u64,
+        path: &[OverrideSegment],
+        kind: OverrideKind,
+    ) {
+        if self.doc.override_value(owner, path, kind).is_none() {
+            self.status = "No such override to reset".to_string();
+            return;
+        }
         let snapshot = self.doc.clone();
-        if self.doc.reset_override(owner, &path, kind) {
+        let measurer = self.paint_measurer();
+        if self.doc.reset_override_with(owner, path, kind, &measurer) {
             self.history.push_snapshot(snapshot);
             self.prune_selection();
             self.status = format!("Override reset: {kind:?} follows master again");
         } else {
-            self.status = "No such override to reset".to_string();
+            self.status = "Override reset refused: resolve failed (component caps or id allocator)"
+                .to_string();
         }
-        cx.notify();
     }
 
     /// Reset one stored override addressed by path (Properties
@@ -638,19 +668,14 @@ impl CraftApp {
             return;
         }
         self.flush_active_field();
-        let snapshot = self.doc.clone();
-        if self.doc.reset_override(owner, &path, kind) {
-            self.history.push_snapshot(snapshot);
-            self.prune_selection();
-            self.status = format!("Override reset: {kind:?} follows master again");
-        } else {
-            self.status = "No such override to reset".to_string();
-        }
+        self.reset_override_measured(owner, &path, kind);
         cx.notify();
     }
 
     /// Reset every override on the selected instance (or on the
-    /// owner of the selected cache node), §13.
+    /// owner of the selected cache node), §13. Measured
+    /// transaction: history only after the measured resolve
+    /// inside the doc op succeeds.
     pub(crate) fn reset_all_overrides_selection(&mut self, cx: &mut Context<Self>) {
         if !self.finish_inline_edit(cx) {
             return;
@@ -661,12 +686,23 @@ impl CraftApp {
             cx.notify();
             return;
         };
+        let present = self
+            .doc
+            .find(owner)
+            .and_then(|n| n.instance.as_ref())
+            .map(|inst| inst.overrides.len())
+            .unwrap_or(0);
         let snapshot = self.doc.clone();
-        let dropped = self.doc.reset_all_overrides(owner);
+        let measurer = self.paint_measurer();
+        let dropped = self.doc.reset_all_overrides_with(owner, &measurer);
         if dropped > 0 {
             self.history.push_snapshot(snapshot);
             self.prune_selection();
             self.status = format!("Reset {dropped} override(s) — instance follows master");
+        } else if present > 0 {
+            self.status =
+                "Reset overrides refused: resolve failed (component caps or id allocator)"
+                    .to_string();
         } else {
             self.status = "No overrides to reset".to_string();
         }
