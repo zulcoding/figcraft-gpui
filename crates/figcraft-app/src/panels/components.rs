@@ -138,6 +138,7 @@ impl CraftApp {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .gap_1()
                     .child(self.picker_button(
                         format!("comp-insert-{component}"),
