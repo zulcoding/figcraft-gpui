@@ -68,8 +68,12 @@ impl CraftApp {
                 action,
                 ActionKind::ZoomIn | ActionKind::ZoomOut | ActionKind::ZoomReset
             )
+            && !self.commit_text_edit(cx)
         {
-            self.commit_text_edit(cx);
+            // Refused commit (caps): the session stays open and
+            // the action does not run over uncommitted text.
+            cx.notify();
+            return;
         }
         if !matches!(
             action,

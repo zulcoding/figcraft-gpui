@@ -67,7 +67,13 @@ impl CraftApp {
                 cx.notify();
                 return;
             }
-            self.commit_text_edit(cx); // click outside commits, then handle click
+            // Click outside commits, then handle click. A refused
+            // commit (caps) keeps the session open and swallows
+            // the click: selection/document/history stay untouched.
+            if !self.commit_text_edit(cx) {
+                cx.notify();
+                return;
+            }
         }
         // Flush/commit may have changed intent; hit-test resolved rects.
         self.relayout(cx);
@@ -506,7 +512,18 @@ impl CraftApp {
                         // commit pushes the pre-create snapshot once,
                         // cancel removes the node with no history.
                         self.tool = Tool::Select;
-                        self.doc.set_text(id, "");
+                        // Clearing the default text only shrinks
+                        // the payload of a just-validated create,
+                        // so caps cannot refuse it; if it ever
+                        // did, roll the create back rather than
+                        // edit over a stale default text.
+                        if !self.doc.set_text(id, "") {
+                            self.doc = snapshot;
+                            self.prune_selection();
+                            self.status = "Create refused: component caps exceeded".to_string();
+                            cx.notify();
+                            return;
+                        }
                         self.begin_text_edit(id, true, snapshot, cx);
                     }
                 }

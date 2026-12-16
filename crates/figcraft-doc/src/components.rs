@@ -2673,6 +2673,43 @@ mod tests {
     }
 
     #[test]
+    fn set_text_growth_validates_caps_transactionally() {
+        // Dot PR29 P2: text growth on a component document is
+        // validated against the §6.2 caps before committing; a
+        // refusal mutates nothing (including `next_id`), so the
+        // app layer can safely record no history for it.
+        let mut doc = button_doc();
+        let text_id = 300u64;
+        let mut text = Node::new(text_id, NodeKind::Text, "plain".into(), 0.0, 0.0, 100.0, 20.0);
+        text.text = "plain".into();
+        doc.nodes.push(text);
+        doc.next_id = 400;
+        assert!(validate_component_document(&doc).is_ok());
+        let before = doc.clone();
+
+        // One byte over the 1 MiB per-node text cap: refused.
+        assert!(!doc.set_text(text_id, &"x".repeat(1024 * 1024 + 1)));
+        assert_eq!(doc, before, "over-cap set_text mutates nothing");
+
+        // Unknown id and instance target: refused, no mutation.
+        assert!(!doc.set_text(999_999, "nope"));
+        assert!(!doc.set_text(1, "nope"), "instance text is master intent");
+        assert_eq!(doc, before);
+
+        // Exactly at the cap succeeds and still validates; the
+        // same text again is a no-op success.
+        assert!(doc.set_text(text_id, &"x".repeat(1024 * 1024)));
+        assert!(validate_component_document(&doc).is_ok());
+        assert!(doc.set_text(text_id, &"x".repeat(1024 * 1024)));
+
+        // Component-free documents keep pre-PR29 behavior: the
+        // component text cap does not apply.
+        let mut legacy = Document::new();
+        let id = legacy.create(NodeKind::Text, 0.0, 0.0, 100.0, 20.0);
+        assert!(legacy.set_text(id, &"x".repeat(2 * 1024 * 1024)));
+    }
+
+    #[test]
     fn serialized_bound_dominates_actual_with_huge_next_id() {
         let mut doc = button_doc();
         assert!(doc.resolve());

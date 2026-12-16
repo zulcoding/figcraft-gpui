@@ -78,6 +78,63 @@ impl std::io::Write for BoundedWriter {
     }
 }
 
+/// Write `json` to `temp` and rename it over `path` (Dot PR29
+/// P2s). The temp file is created with `create_new` and, on Unix,
+/// mode `0o600` at creation, so the content is never readable by
+/// anyone else while it is being written — even when the file it
+/// replaces is private and the process umask is permissive. The
+/// replaced file's permissions (where there is one) are applied
+/// only after the write, before the rename; a fresh save keeps
+/// the restrictive `0o600` on Unix. Cleanup removes `temp` only
+/// when this call created it: a `create_new` collision means the
+/// file at `temp` belongs to someone else and must be preserved,
+/// never deleted.
+fn write_temp_and_rename(
+    temp: &std::path::Path,
+    path: &std::path::Path,
+    json: &str,
+) -> Result<(), std::io::Error> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // Collision or any other open failure: `temp` is not ours, so
+    // return without touching it.
+    let file = options.open(temp)?;
+    let result = write_sync_rename(file, temp, path, json);
+    if result.is_err() {
+        // `create_new` succeeded above, so this temp file is the
+        // one this call created; removing it cannot delete a
+        // pre-existing file.
+        let _ = std::fs::remove_file(temp);
+    }
+    result
+}
+
+/// Write, apply final permissions, sync, and rename an already
+/// created temp file. Split out so `?` cannot skip the caller's
+/// cleanup of the temp file it owns.
+fn write_sync_rename(
+    mut file: std::fs::File,
+    temp: &std::path::Path,
+    path: &std::path::Path,
+    json: &str,
+) -> Result<(), std::io::Error> {
+    use std::io::Write;
+    file.write_all(json.as_bytes())?;
+    // Final permissions before rename, after the content is
+    // written under the restrictive creation mode.
+    if let Ok(metadata) = std::fs::metadata(path) {
+        file.set_permissions(metadata.permissions())?;
+    }
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(temp, path)
+}
+
 impl Document {
     pub fn new() -> Self {
         Self {
@@ -641,12 +698,43 @@ impl Document {
         }
     }
 
-    pub fn set_text(&mut self, id: u64, text: &str) {
+    /// Set a node's text transactionally (Dot PR29 P2): text is
+    /// growth, so on a component document the tentative document
+    /// is validated against the §6.2 caps before anything is
+    /// committed — a refusal (instance/cache target, unknown id,
+    /// or a cap the new text would break, per-node or aggregate)
+    /// returns false and mutates nothing, so callers must not
+    /// record history or report success. Component-free documents
+    /// keep the pre-PR29 behavior (no component caps; the
+    /// serialized-output bound still applies at save). Validation
+    /// runs at commit time only, never per keystroke, so the
+    /// candidate clone is not on an input hot path.
+    pub fn set_text(&mut self, id: u64, text: &str) -> bool {
         if self.is_instance(id) || self.is_cache_descendant(id) {
-            return;
+            return false;
         }
-        if let Some(n) = self.find_mut(id) {
+        let Some(current) = self.find(id).map(|n| n.text.as_str()) else {
+            return false;
+        };
+        if current == text {
+            return true;
+        }
+        if self.has_components() {
+            let mut candidate = self.clone();
+            let Some(n) = candidate.find_mut(id) else {
+                return false;
+            };
             n.text = text.to_string();
+            if crate::components::validate_component_document(&candidate).is_err() {
+                return false;
+            }
+            *self = candidate;
+            true
+        } else if let Some(n) = self.find_mut(id) {
+            n.text = text.to_string();
+            true
+        } else {
+            false
         }
     }
 
@@ -1009,7 +1097,6 @@ impl Document {
         measurer: &dyn TextMeasurer,
         limit: u64,
     ) -> Result<(), std::io::Error> {
-        use std::io::Write;
         let json = self
             .to_json_with_limit(measurer, limit)
             .map_err(std::io::Error::other)?;
@@ -1024,24 +1111,7 @@ impl Document {
         static SAVE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let unique = SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let temp = dir.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
-        let write_temp = |temp: &std::path::Path| -> Result<(), std::io::Error> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(temp)?;
-            file.write_all(json.as_bytes())?;
-            // Preserve the replaced file's permissions where there
-            // is one; a fresh save keeps the default mode.
-            if let Ok(metadata) = std::fs::metadata(path) {
-                file.set_permissions(metadata.permissions())?;
-            }
-            file.sync_all()
-        };
-        if let Err(e) = write_temp(&temp).and_then(|()| std::fs::rename(&temp, path)) {
-            let _ = std::fs::remove_file(&temp);
-            return Err(e);
-        }
-        Ok(())
+        write_temp_and_rename(&temp, path, &json)
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self, std::io::Error> {
@@ -1322,6 +1392,85 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(leftovers.len(), 1, "no temp files left: {leftovers:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_temp_collision_preserves_existing_file() {
+        // Dot PR29 P2: cleanup must only remove a temp file this
+        // save created. A pre-existing file at the temp path
+        // (create_new collision) is someone else's and survives,
+        // byte-identical, and the destination is untouched.
+        let dir = std::env::temp_dir().join(format!(
+            "figcraft-save-collision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("document.craft.json");
+        std::fs::write(&path, "previous good save").unwrap();
+        let temp = dir.join(".document.craft.json.tmp-collision");
+        std::fs::write(&temp, "not ours").unwrap();
+        let err = write_temp_and_rename(&temp, &path, "{}").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&temp).unwrap(), "not ours");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "previous good save"
+        );
+
+        // Failure after create_new succeeded (rename over a
+        // non-empty directory) does clean up our own temp file.
+        let dest_dir = dir.join("dest-dir");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::write(dest_dir.join("keep"), "keep").unwrap();
+        let temp2 = dir.join(".dest-dir.tmp-ours");
+        assert!(write_temp_and_rename(&temp2, &dest_dir, "{}").is_err());
+        assert!(!temp2.exists(), "own temp file cleaned up on failure");
+        assert_eq!(
+            std::fs::read_to_string(dest_dir.join("keep")).unwrap(),
+            "keep"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_temp_restrictive_creation_and_final_permissions() {
+        // Dot PR29 P2: temp is 0o600 from creation; the final
+        // file carries the replaced file's permissions (applied
+        // before rename), and a fresh save stays 0o600 instead of
+        // inheriting a permissive umask default.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "figcraft-save-perms-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut doc = Document::new();
+        doc.create(NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0);
+
+        // Fresh save: restrictive mode, not umask default.
+        let fresh = dir.join("fresh.craft.json");
+        doc.save(&fresh).unwrap();
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "fresh save mode {mode:o}");
+
+        // Replacing a group-readable file preserves its mode.
+        let existing = dir.join("existing.craft.json");
+        std::fs::write(&existing, "previous").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o640)).unwrap();
+        doc.save(&existing).unwrap();
+        let mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "replaced file mode preserved {mode:o}");
+        assert!(Document::load(&existing).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

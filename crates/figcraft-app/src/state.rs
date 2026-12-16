@@ -484,8 +484,11 @@ impl CraftApp {
             .collect()
     }
     pub(crate) fn set_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
-        if self.text_edit.is_some() {
-            self.commit_text_edit(cx);
+        if self.text_edit.is_some() && !self.commit_text_edit(cx) {
+            // Refused commit (caps): session stays open, tool and
+            // selection unchanged.
+            cx.notify();
+            return;
         }
         self.flush_active_field();
         self.tool = tool;
@@ -997,8 +1000,11 @@ impl CraftApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.text_edit.is_some() {
-            self.commit_text_edit(cx);
+        if self.text_edit.is_some() && !self.commit_text_edit(cx) {
+            // Refused commit (caps): session stays open, no field
+            // is activated over it.
+            cx.notify();
+            return;
         }
         if let Some(active) = self.active_field {
             if active == id {
@@ -1143,8 +1149,25 @@ impl CraftApp {
                     return invalid(self, "Text too long (max 10000 chars)");
                 }
                 if self.doc.find(sel).map(|n| n.text.as_str()) != Some(buffer.as_str()) {
-                    self.history.commit(&self.doc);
-                    self.doc.set_text(sel, &buffer);
+                    // Text growth is transactional (Dot PR29 P2):
+                    // caps are validated inside `set_text` and the
+                    // document must resolve before history is
+                    // recorded. Refusal keeps the field active
+                    // with its buffer, document/selection/history
+                    // untouched (blur reverts, as for any invalid
+                    // field value).
+                    let snapshot = self.doc.clone();
+                    if !self.doc.set_text(sel, &buffer) {
+                        return invalid(self, "Text refused: component caps exceeded");
+                    }
+                    if self.doc.has_components() && !self.doc.resolve() {
+                        self.doc = snapshot;
+                        return invalid(
+                            self,
+                            "Text refused: resolve failed (component caps or id allocator)",
+                        );
+                    }
+                    self.history.push_snapshot(snapshot);
                 }
                 self.status = "Text updated".to_string();
             }
