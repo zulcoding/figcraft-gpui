@@ -1372,6 +1372,8 @@ impl Document {
             node.id = *cursor;
             *cursor += 1;
             node.key = 0;
+            // Canvas nodes carry no master offset metadata.
+            node.offset = None;
             // A still-linked nested instance keeps its cache as-is;
             // resolve reuses those ids instead of churning fresh ones.
             if node.instance.is_some() {
@@ -1391,7 +1393,19 @@ impl Document {
         node.key = 0;
         // fill/layout already carry the root projection; text and
         // font_size were reset by resolve. Sizing is instance
-        // intent and stays exactly as-is (§9.3).
+        // intent and stays exactly as-is (§9.3) — except Hug on a
+        // plain non-auto frame, which relayout cannot hug: keep
+        // the resolved size and convert the axis to Fixed so the
+        // detached frame does not snap to a stale authored size.
+        if node.layout.is_none() {
+            for axis in [&mut node.sizing.width, &mut node.sizing.height] {
+                if axis.mode == SizeMode::Hug {
+                    *axis = AxisSizing::fixed();
+                }
+            }
+            node.w = node.w.clamp(1.0, 1e6);
+            node.h = node.h.clamp(1.0, 1e6);
+        }
         true
     }
 
@@ -1424,12 +1438,21 @@ impl Document {
         };
         let detached_key = node.key;
         let frame_pos = (node.x, node.y);
+        let detached_sizing = node.sizing;
         let deleted = inst.component;
         let expander = Expander {
             components: &self.components,
             measurer: &ApproxTextMeasurer,
         };
         let (children, fill, layout) = expander.expand_instance(&inst, &inst.overrides, &[]);
+        // A Hug instance of a non-auto root sizes from the expanded
+        // children extent, not its stale authored w/h; materialize
+        // that extent on detach (plain non-auto frames cannot hug).
+        let hug_extent = if layout.is_none() {
+            expander.hug_extent(&children, detached_sizing)
+        } else {
+            (None, None)
+        };
         // Author-ize on clones with local allocator cursors; commit
         // the counters only once the whole tree is built.
         let mut next_id = self.next_id;
@@ -1494,6 +1517,22 @@ impl Document {
         node_mut.instance = None;
         node_mut.fill = fill;
         node_mut.layout = layout;
+        if layout.is_none() {
+            if node_mut.sizing.width.mode == SizeMode::Hug {
+                node_mut.sizing.width = AxisSizing::fixed();
+                if let Some(w) = hug_extent.0 {
+                    node_mut.w = w;
+                }
+            }
+            if node_mut.sizing.height.mode == SizeMode::Hug {
+                node_mut.sizing.height = AxisSizing::fixed();
+                if let Some(h) = hug_extent.1 {
+                    node_mut.h = h;
+                }
+            }
+            node_mut.w = node_mut.w.clamp(1.0, 1e6);
+            node_mut.h = node_mut.h.clamp(1.0, 1e6);
+        }
         node_mut.text = String::new();
         node_mut.font_size = 16.0;
         node_mut.children = authored_children;
@@ -2039,6 +2078,42 @@ mod tests {
         // Round-trips through serialization.
         let json = doc.to_json().unwrap();
         assert_eq!(Document::from_json(&json).unwrap().to_json().unwrap(), json);
+    }
+
+    #[test]
+    fn detach_hug_non_auto_materializes_extent() {
+        // Gemini P2: B instance inside A is Hug with stale authored
+        // 120x40; B root is non-auto. Deleting B detach-all must
+        // materialize the hugged extent as Fixed, not snap back.
+        let mut doc = multilevel_doc();
+        assert!(matches!(
+            doc.delete_component(200, true),
+            DeleteComponentOutcome::Deleted { .. }
+        ));
+        let a_root = &doc
+            .components
+            .iter()
+            .find(|c| c.id == 100)
+            .unwrap()
+            .variants[0]
+            .root;
+        let detached = &a_root.children[0];
+        assert!(detached.instance.is_none());
+        assert_eq!(detached.sizing.width.mode, SizeMode::Fixed);
+        assert_eq!(detached.sizing.height.mode, SizeMode::Fixed);
+        // Expanded children extent: C instance 8+120 wide, B label
+        // 32+20 tall.
+        assert_eq!((detached.w, detached.h), (128.0, 52.0));
+        // Stable across resolve (no snap to stale 120x40).
+        assert!(doc.resolve());
+        let a_root = &doc
+            .components
+            .iter()
+            .find(|c| c.id == 100)
+            .unwrap()
+            .variants[0]
+            .root;
+        assert_eq!((a_root.children[0].w, a_root.children[0].h), (128.0, 52.0));
     }
 
     #[test]

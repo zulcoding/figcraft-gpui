@@ -610,6 +610,7 @@ impl CraftApp {
                 orig_sizing,
                 start_world,
                 id,
+                snapshot,
                 ..
             } => {
                 if let Some((component, variant)) = master_target {
@@ -653,15 +654,23 @@ impl CraftApp {
                     }
                     let (id, orig_rect, orig_off, orig_sz) =
                         (*id, *orig, *orig_offset, *orig_sizing);
-                    self.doc.master_resize_node(
-                        component,
-                        variant,
-                        id,
-                        orig_rect,
-                        (x, y, w, h),
-                        orig_off,
-                        orig_sz,
-                    );
+                    if (x, y, w, h) == orig_rect {
+                        // Dragged back to the start (or zero-delta
+                        // click): restore the exact pre-gesture
+                        // document so no phantom undo step is
+                        // recorded for intermediate preview sizes.
+                        self.doc = snapshot.clone();
+                    } else {
+                        self.doc.master_resize_node(
+                            component,
+                            variant,
+                            id,
+                            orig_rect,
+                            (x, y, w, h),
+                            orig_off,
+                            orig_sz,
+                        );
+                    }
                 }
             }
             Drag::Marquee { cur, .. } => {

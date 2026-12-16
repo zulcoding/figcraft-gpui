@@ -747,48 +747,53 @@ impl CraftApp {
                 if node.kind == NodeKind::Text {
                     panel = panel.child(self.labeled_field("Text", FieldId::Text, cx));
                 }
-                let mut swatches = div().flex().flex_row().gap_2();
-                for color in SWATCHES {
-                    let current = node.fill == color;
-                    swatches = swatches.child(
-                        div()
-                            .id(format!("master-swatch-{}", color.to_hex()))
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .rounded_md()
-                            .bg(to_gpui(color))
-                            .border_1()
-                            .border_color(if current { rgb(0xffffff) } else { rgb(BORDER) })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.flush_active_field();
-                                if let Some((component, variant)) = this.master_target() {
-                                    if let Some(sel) = this.master_single_selection() {
-                                        let snapshot = this.doc.clone();
-                                        let outcome = this
-                                            .doc
-                                            .master_set_fill(component, variant, sel, color);
-                                        this.commit_master_outcome(
-                                            snapshot,
-                                            outcome,
-                                            &format!("Master fill {}", color.to_hex()),
-                                            cx,
-                                        );
+                // Fill is master intent of the nested component;
+                // master_set_fill refuses instances, so do not offer
+                // swatches/hex for them.
+                if node.instance.is_none() {
+                    let mut swatches = div().flex().flex_row().gap_2();
+                    for color in SWATCHES {
+                        let current = node.fill == color;
+                        swatches = swatches.child(
+                            div()
+                                .id(format!("master-swatch-{}", color.to_hex()))
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded_md()
+                                .bg(to_gpui(color))
+                                .border_1()
+                                .border_color(if current { rgb(0xffffff) } else { rgb(BORDER) })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.flush_active_field();
+                                    if let Some((component, variant)) = this.master_target() {
+                                        if let Some(sel) = this.master_single_selection() {
+                                            let snapshot = this.doc.clone();
+                                            let outcome = this
+                                                .doc
+                                                .master_set_fill(component, variant, sel, color);
+                                            this.commit_master_outcome(
+                                                snapshot,
+                                                outcome,
+                                                &format!("Master fill {}", color.to_hex()),
+                                                cx,
+                                            );
+                                        }
                                     }
-                                }
-                                cx.notify();
-                            })),
-                    );
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    panel = panel
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(TEXT_MUTED))
+                                .child("Fill".to_string()),
+                        )
+                        .child(swatches)
+                        .child(self.labeled_field("#", FieldId::Hex, cx));
                 }
-                panel = panel
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child("Fill".to_string()),
-                    )
-                    .child(swatches)
-                    .child(self.labeled_field("#", FieldId::Hex, cx))
-                    .child(self.action_button("Delete", ActionKind::Delete, cx));
+                panel = panel.child(self.action_button("Delete", ActionKind::Delete, cx));
             }
             None => {
                 if self.master_selection.len() > 1 {
