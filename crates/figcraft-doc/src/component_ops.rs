@@ -3883,8 +3883,7 @@ mod master_tests {
         assert!(doc.resolve(), "amplification fixture resolves");
 
         let targets = doc.override_targets(3);
-        let labels: Vec<&OverrideTarget> =
-            targets.iter().filter(|t| t.name == "Label").collect();
+        let labels: Vec<&OverrideTarget> = targets.iter().filter(|t| t.name == "Label").collect();
         assert_eq!(labels.len(), 64, "one label target per nested instance");
         // Whole projection is metadata-sized: names + paths for
         // every target together are orders of magnitude below

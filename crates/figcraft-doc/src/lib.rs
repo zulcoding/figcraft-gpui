@@ -22,8 +22,7 @@ mod validate;
 pub use align::{selection_bbox, snap_move, Align, Distribute, SnapGuide};
 pub use color::Color;
 pub use component_ops::{
-    DeleteComponentOutcome, MasterEditOutcome, MasterPreview, OverrideTarget,
-    OverrideTargetMaster,
+    DeleteComponentOutcome, MasterEditOutcome, MasterPreview, OverrideTarget, OverrideTargetMaster,
     RenameComponentOutcome, SetOverrideOutcome, SwapComponentOutcome,
 };
 pub use components::{
