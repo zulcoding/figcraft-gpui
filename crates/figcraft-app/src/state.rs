@@ -374,20 +374,34 @@ impl CraftApp {
     /// intent (RFC §4.2). Called before paint, hit-testing after a
     /// commit, save and export — no path reads stale cache. Freeform
     /// documents skip entirely. Debug builds assert idempotence.
-    pub(crate) fn relayout(&mut self, cx: &App) {
+    ///
+    /// Returns false when resolve is refused (component caps or
+    /// id allocator exhausted, Dot PR29 P2): the status line says
+    /// so instead of letting a caller report success over stale
+    /// cache, and growth/save/export callers must not record
+    /// history or claim success on a false return.
+    pub(crate) fn relayout(&mut self, cx: &App) -> bool {
         if !self.doc.has_layout() && !self.doc.has_components() {
-            return;
+            return true;
         }
         let measurer = self.measurer(cx);
         // Complete resolve (RFC 0002 §8.1): expansion + solver.
         // Component-free documents take the plain solver path.
-        self.doc.resolve_with(&measurer);
+        let resolved = self.doc.resolve_with(&measurer);
+        if !resolved {
+            self.status =
+                "Resolve refused: document exceeds component caps or id allocator is exhausted"
+                    .to_string();
+            return false;
+        }
         #[cfg(debug_assertions)]
         {
             let once = self.doc.clone();
-            self.doc.resolve_with(&measurer);
+            let again = self.doc.resolve_with(&measurer);
+            debug_assert!(again, "resolve must stay successful");
             debug_assert_eq!(self.doc, once, "resolve must be idempotent");
         }
+        true
     }
 }
 
@@ -512,15 +526,23 @@ impl CraftApp {
         let snapshot = self.doc.clone();
         let new_ids = self.doc.duplicate(&self.selection);
         if new_ids.is_empty() {
+            // Refused growth (caps/allocator/domain): the document
+            // is untouched and no history is recorded.
             self.status = if self
                 .selection
                 .iter()
                 .any(|&id| self.doc.is_instance(id) || self.doc.is_cache_descendant(id))
             {
                 "Component instances cannot be duplicated yet (PR31)".to_string()
-            } else {
+            } else if self.selection.is_empty() {
                 "Nothing to duplicate".to_string()
+            } else {
+                "Duplicate refused: component caps, id allocator, or destination domain".to_string()
             };
+        } else if !self.relayout(cx) {
+            // Resolve refused after growth: roll the whole edit
+            // back rather than record history over stale cache.
+            self.doc = snapshot;
         } else {
             self.history.push_snapshot(snapshot);
             self.status = format!("Duplicated {} node(s)", new_ids.len());
@@ -565,8 +587,10 @@ impl CraftApp {
             {
                 "Cannot paste into a component instance".to_string()
             } else {
-                "Nothing to paste".to_string()
+                "Paste refused: component caps, id allocator, or destination domain".to_string()
             };
+        } else if !self.relayout(cx) {
+            self.doc = snapshot;
         } else {
             self.history.push_snapshot(snapshot);
             self.status = format!("Pasted {} node(s)", new_ids.len());
@@ -755,9 +779,10 @@ impl CraftApp {
         } else {
             self.doc.enable_auto_layout(sel)
         };
-        if changed {
+        if changed && !self.relayout(cx) {
+            self.doc = snapshot;
+        } else if changed {
             self.history.push_snapshot(snapshot);
-            self.relayout(cx);
             self.status = if enabled {
                 "Auto-layout off (geometry preserved)".to_string()
             } else {
@@ -791,9 +816,12 @@ impl CraftApp {
         self.relayout(cx);
         let snapshot = self.doc.clone();
         if self.doc.set_auto_layout(sel, layout) {
-            self.history.push_snapshot(snapshot);
-            self.relayout(cx);
-            self.status = label.to_string();
+            if self.relayout(cx) {
+                self.history.push_snapshot(snapshot);
+                self.status = label.to_string();
+            } else {
+                self.doc = snapshot;
+            }
         }
         cx.notify();
     }
@@ -805,12 +833,15 @@ impl CraftApp {
         self.relayout(cx);
         let snapshot = self.doc.clone();
         if self.doc.set_sizing_mode(sel, width_axis, mode) {
-            self.history.push_snapshot(snapshot);
-            self.relayout(cx);
-            self.status = format!(
-                "{} sizing: {mode:?}",
-                if width_axis { "Width" } else { "Height" }
-            );
+            if self.relayout(cx) {
+                self.history.push_snapshot(snapshot);
+                self.status = format!(
+                    "{} sizing: {mode:?}",
+                    if width_axis { "Width" } else { "Height" }
+                );
+            } else {
+                self.doc = snapshot;
+            }
         }
         cx.notify();
     }
@@ -1148,13 +1179,24 @@ impl CraftApp {
                     _ => unreachable!(),
                 }
                 let snapshot = self.doc.clone();
+                let mut refused = false;
                 if self.doc.set_auto_layout(sel, layout) {
-                    self.history.push_snapshot(snapshot);
                     // Immediate resolved geometry; render relayouts
-                    // with the GPUI measurer before paint anyway.
-                    self.doc.resolve();
+                    // with the GPUI measurer before paint anyway. A
+                    // refused resolve rolls the edit back with no
+                    // history instead of reporting success.
+                    if self.doc.resolve() {
+                        self.history.push_snapshot(snapshot);
+                    } else {
+                        self.doc = snapshot;
+                        refused = true;
+                    }
                 }
-                self.status = format!("{id:?} = {}", fmt_num(v));
+                self.status = if refused {
+                    "Edit refused: resolve failed (component caps or id allocator)".to_string()
+                } else {
+                    format!("{id:?} = {}", fmt_num(v))
+                };
             }
             FieldId::X | FieldId::Y | FieldId::W | FieldId::H => {
                 let Some(v) = parse_field_number(&buffer) else {
@@ -1177,9 +1219,15 @@ impl CraftApp {
                 let snapshot = self.doc.clone();
                 match self.doc.set_rect_axis_intent(sel, axis, v) {
                     RectEdit::Changed => {
-                        self.history.push_snapshot(snapshot);
-                        self.doc.resolve();
-                        self.status = format!("{id:?} = {}", fmt_num(v));
+                        if self.doc.resolve() {
+                            self.history.push_snapshot(snapshot);
+                            self.status = format!("{id:?} = {}", fmt_num(v));
+                        } else {
+                            self.doc = snapshot;
+                            self.status =
+                                "Edit refused: resolve failed (component caps or id allocator)"
+                                    .to_string();
+                        }
                     }
                     RectEdit::Unchanged => self.status = "Unchanged".to_string(),
                     RectEdit::Rejected => {

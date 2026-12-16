@@ -53,6 +53,31 @@ impl Default for Document {
     }
 }
 
+/// Serialization sink that refuses to store more than `limit`
+/// bytes, so the actual output bound is enforced during
+/// serialization rather than after building an oversized string.
+struct BoundedWriter {
+    buf: Vec<u8>,
+    limit: u64,
+}
+
+impl std::io::Write for BoundedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() as u64 + bytes.len() as u64 > self.limit {
+            return Err(std::io::Error::other(format!(
+                "serialized document exceeds {} byte cap",
+                self.limit
+            )));
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Document {
     pub fn new() -> Self {
         Self {
@@ -63,10 +88,86 @@ impl Document {
         }
     }
 
-    pub(crate) fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+    /// Largest id anywhere in the document (canvas incl. cache,
+    /// component/variant/master ids), or 0 when there are none.
+    pub(crate) fn max_existing_id(&self) -> u64 {
+        let mut max = 0u64;
+        let mut stack: Vec<&Node> = self.nodes.iter().collect();
+        for def in &self.components {
+            max = max.max(def.id);
+            for variant in &def.variants {
+                max = max.max(variant.id);
+                stack.push(&variant.root);
+            }
+        }
+        while let Some(node) = stack.pop() {
+            max = max.max(node.id);
+            stack.extend(node.children.iter());
+        }
+        max
+    }
+
+    /// Checked id reservation for a growth edit needing `count`
+    /// fresh ids: returns `(start, end)` where ids are
+    /// `start..end` and `end` becomes the new `next_id`. The
+    /// allocator invariant is that allocatable ids are
+    /// `1..u64::MAX` (`u64::MAX` is the exhausted sentinel for
+    /// `next_id`, never an id) and `next_id` exceeds every
+    /// existing id. A stale/low `next_id` is repaired from the
+    /// existing maximum; exhaustion or an existing `u64::MAX` id
+    /// refuses (`None`) instead of wrapping or duplicating.
+    pub(crate) fn id_reservation(&self, count: u64) -> Option<(u64, u64)> {
+        if count == 0 {
+            return None;
+        }
+        let max_id = self.max_existing_id();
+        if max_id == u64::MAX {
+            return None;
+        }
+        let start = self.next_id.max(max_id + 1).max(1);
+        let end = start.checked_add(count)?;
+        // end == u64::MAX is the exhausted sentinel: the last id
+        // handed out is end - 1 < u64::MAX. checked_add already
+        // refused any range that would pass it.
+        Some((start, end))
+    }
+
+    /// Transactional growth edit (Dot PR29 P2): reserve `count`
+    /// ids with checked arithmetic, apply the mutation, and — for
+    /// component documents, or when `force_validate` says the
+    /// payload itself carries component data — validate the
+    /// tentative document against the §6.2 caps before committing
+    /// it. Any refusal (allocator exhausted, cap exceeded,
+    /// `apply` returning `None`) leaves `self` completely
+    /// untouched, including `next_id`. `apply` receives the
+    /// working document (a clone on the validated path) and the
+    /// first reserved id, and must itself be atomic after the
+    /// caller's preflight.
+    pub(crate) fn apply_growth<T>(
+        &mut self,
+        count: u64,
+        force_validate: bool,
+        apply: impl FnOnce(&mut Document, u64) -> Option<T>,
+    ) -> Option<T> {
+        let (start, end) = self.id_reservation(count)?;
+        if force_validate || self.has_components() {
+            let mut candidate = self.clone();
+            candidate.next_id = end;
+            let out = apply(&mut candidate, start)?;
+            crate::components::validate_component_document(&candidate).ok()?;
+            *self = candidate;
+            Some(out)
+        } else {
+            let old_next_id = self.next_id;
+            self.next_id = end;
+            match apply(self, start) {
+                Some(out) => Some(out),
+                None => {
+                    self.next_id = old_next_id;
+                    None
+                }
+            }
+        }
     }
 
     fn default_name(&self, kind: NodeKind) -> String {
@@ -74,16 +175,24 @@ impl Document {
         format!("{} {}", kind.label(), count)
     }
 
-    /// Create a top-level node and return its id.
+    /// Create a top-level node and return its id, or 0 (never a
+    /// valid id) when the edit is refused: the id allocator is
+    /// exhausted, or — on a component document — the new node
+    /// would break the §6.2 caps. Refusal mutates nothing.
     pub fn create(&mut self, kind: NodeKind, x: f32, y: f32, w: f32, h: f32) -> u64 {
-        let name = self.default_name(kind);
-        let id = self.alloc_id();
-        self.nodes.push(Node::new(id, kind, name, x, y, w, h));
-        id
+        self.apply_growth(1, false, |doc, id| {
+            let name = doc.default_name(kind);
+            doc.nodes.push(Node::new(id, kind, name, x, y, w, h));
+            Some(id)
+        })
+        .unwrap_or(0)
     }
 
     /// Create a child node inside the frame `parent_id`. Returns the new
-    /// id, or `None` if the parent does not exist or is not a frame.
+    /// id, or `None` if the parent does not exist or is not a frame,
+    /// the allocator is exhausted, or — on a component document —
+    /// inserting the node would break the §6.2 caps. Refusal
+    /// mutates nothing (including `next_id`).
     pub fn create_child(
         &mut self,
         parent_id: u64,
@@ -100,18 +209,19 @@ impl Document {
         if self.find(parent_id).map(|p| p.kind) != Some(NodeKind::Frame) {
             return None;
         }
-        let name = self.default_name(kind);
-        let id = self.alloc_id();
-        let parent = self.find_mut(parent_id)?;
-        let mut node = Node::new(id, kind, name, x, y, w, h);
-        if parent.layout.is_none() {
-            node.offset = Some(Point {
-                x: x - parent.x,
-                y: y - parent.y,
-            });
-        }
-        parent.children.push(node);
-        Some(id)
+        self.apply_growth(1, false, |doc, id| {
+            let name = doc.default_name(kind);
+            let parent = doc.find_mut(parent_id)?;
+            let mut node = Node::new(id, kind, name, x, y, w, h);
+            if parent.layout.is_none() {
+                node.offset = Some(Point {
+                    x: x - parent.x,
+                    y: y - parent.y,
+                });
+            }
+            parent.children.push(node);
+            Some(id)
+        })
     }
 
     /// Depth-first list of all nodes (parents before children).
@@ -633,13 +743,36 @@ impl Document {
     }
 
     pub fn to_json_with(&self, measurer: &dyn TextMeasurer) -> Result<String, String> {
+        self.to_json_with_limit(measurer, crate::components::MAX_SERIALIZED_BYTES)
+    }
+
+    /// `to_json_with` with an explicit serialized-size limit
+    /// (production: the 512 MiB §6.2 cap; tests inject a small
+    /// limit instead of allocating half a gigabyte). The bound is
+    /// on the *actual* serialized output for every document —
+    /// legacy included, whose validation has no component caps to
+    /// bound it — and is enforced while serializing, so stored
+    /// output never exceeds the limit and a refusal happens
+    /// before any file is touched.
+    fn to_json_with_limit(
+        &self,
+        measurer: &dyn TextMeasurer,
+        limit: u64,
+    ) -> Result<String, String> {
         let mut doc = self.clone();
-        doc.canonicalize_with(measurer);
+        // A refused resolve (caps/allocator) must not serialize
+        // stale cache into a file that cannot reopen.
+        doc.canonicalize_with_checked(measurer)?;
         // Never write a document that cannot reopen (Astra B1).
         // Validation only here: canonicalize already resolved with
         // the caller's measurer, rebuilding would overwrite it.
         crate::validate::validate_only(&mut doc)?;
-        serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+        let mut writer = BoundedWriter {
+            buf: Vec::new(),
+            limit,
+        };
+        serde_json::to_writer_pretty(&mut writer, &doc).map_err(|e| e.to_string())?;
+        String::from_utf8(writer.buf).map_err(|e| e.to_string())
     }
 
     pub fn from_json(s: &str) -> Result<Self, String> {
@@ -667,6 +800,15 @@ impl Document {
     }
 
     pub fn canonicalize_with(&mut self, measurer: &dyn TextMeasurer) {
+        let _ = self.canonicalize_with_checked(measurer);
+    }
+
+    /// Canonicalize, reporting component validation / resolve
+    /// refusal instead of silently leaving stale cache. The save
+    /// path uses this so it never writes a document whose cache
+    /// could not be rebuilt; the public wrapper keeps the old
+    /// best-effort behavior for in-memory callers.
+    fn canonicalize_with_checked(&mut self, measurer: &dyn TextMeasurer) -> Result<(), String> {
         fn walk(nodes: &mut [Node], parent: Option<(bool, f64, f64)>, in_cache: bool) {
             for n in nodes {
                 match parent {
@@ -711,15 +853,23 @@ impl Document {
             }
         }
         walk(&mut self.nodes, None, false);
+        let mut result = Ok(());
         if self.has_components() {
             self.canonicalize_definitions();
             // Resolve only a cap-valid document (§6.2); an invalid
             // one is left untouched for validate to reject loudly.
-            if crate::components::validate_component_document(self).is_ok() {
-                self.resolve_with(measurer);
-                // Resolve rewrote cache geometry; offsets inside the
-                // cache follow the same sync rules as authored nodes.
-                walk(&mut self.nodes, None, false);
+            match crate::components::validate_component_document(self) {
+                Ok(_) => {
+                    if !self.resolve_with(measurer) {
+                        result = Err("component resolve refused (caps or id allocator exhausted)"
+                            .to_string());
+                    }
+                    // Resolve rewrote cache geometry; offsets inside
+                    // the cache follow the same sync rules as
+                    // authored nodes.
+                    walk(&mut self.nodes, None, false);
+                }
+                Err(e) => result = Err(e),
             }
         }
         self.schema_version = if self.has_layout_payload() || self.has_components() {
@@ -727,6 +877,7 @@ impl Document {
         } else {
             1
         };
+        result
     }
 
     /// Definition-side canonicalization (§10.1): props sorted by axis
@@ -841,19 +992,77 @@ impl Document {
         path: &std::path::Path,
         measurer: &dyn TextMeasurer,
     ) -> Result<(), std::io::Error> {
-        let json = self.to_json_with(measurer).map_err(std::io::Error::other)?;
-        std::fs::write(path, json)
+        self.save_with_limit(path, measurer, crate::components::MAX_SERIALIZED_BYTES)
+    }
+
+    /// Save with an explicit serialized-size limit. The actual
+    /// output is bounded (and the document validated/resolved)
+    /// before the destination is touched, then written to a
+    /// temporary file in the same directory and renamed over the
+    /// destination, so a refused or interrupted save never
+    /// truncates the previous file (atomic-ish: rename is atomic
+    /// on the same filesystem; a symlinked destination is
+    /// replaced itself rather than followed).
+    fn save_with_limit(
+        &self,
+        path: &std::path::Path,
+        measurer: &dyn TextMeasurer,
+        limit: u64,
+    ) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        let json = self
+            .to_json_with_limit(measurer, limit)
+            .map_err(std::io::Error::other)?;
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("save path has no file name"))?
+            .to_string_lossy();
+        let dir = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        };
+        static SAVE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = dir.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
+        let write_temp = |temp: &std::path::Path| -> Result<(), std::io::Error> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(temp)?;
+            file.write_all(json.as_bytes())?;
+            // Preserve the replaced file's permissions where there
+            // is one; a fresh save keeps the default mode.
+            if let Ok(metadata) = std::fs::metadata(path) {
+                file.set_permissions(metadata.permissions())?;
+            }
+            file.sync_all()
+        };
+        if let Err(e) = write_temp(&temp).and_then(|()| std::fs::rename(&temp, path)) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self, std::io::Error> {
-        // Ingestion cap before reading the file into memory (§6.2).
-        let len = std::fs::metadata(path)?.len();
-        if len > crate::components::MAX_SERIALIZED_BYTES {
-            return Err(std::io::Error::other(
-                "serialized document exceeds 512 MiB ingestion cap",
-            ));
+        Self::load_with_limit(path, crate::components::MAX_SERIALIZED_BYTES)
+    }
+
+    /// Load with an explicit ingestion limit. The limit is
+    /// enforced on the stream itself (`Read::take(limit + 1)`),
+    /// not on file metadata, so a file that grows after a stat,
+    /// reports a lying size, or is not a regular file still
+    /// cannot make the reader allocate past the cap (§6.2).
+    fn load_with_limit(path: &std::path::Path, limit: u64) -> Result<Self, std::io::Error> {
+        use std::io::Read;
+        let file = std::fs::File::open(path)?;
+        let mut s = String::new();
+        file.take(limit.saturating_add(1)).read_to_string(&mut s)?;
+        if s.len() as u64 > limit {
+            return Err(std::io::Error::other(format!(
+                "serialized document exceeds {limit} byte ingestion cap"
+            )));
         }
-        let s = std::fs::read_to_string(path)?;
         Self::from_json(&s).map_err(std::io::Error::other)
     }
 
@@ -958,6 +1167,186 @@ mod tests {
         let mut back = back;
         let id = back.create(NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0);
         assert!(id > 3);
+    }
+
+    #[test]
+    fn allocator_checked_no_wrap_no_duplicate_no_mutation_on_refusal() {
+        // Exhausted sentinel: refuse, never wrap to 0 or hand out
+        // u64::MAX itself, and mutate nothing.
+        let mut doc = Document::new();
+        let first = doc.create(NodeKind::Frame, 0.0, 0.0, 100.0, 100.0);
+        doc.next_id = u64::MAX;
+        let before = doc.clone();
+        assert_eq!(doc.create(NodeKind::Rectangle, 20.0, 0.0, 10.0, 10.0), 0);
+        assert_eq!(doc, before);
+        assert_eq!(
+            doc.create_child(first, NodeKind::Rectangle, 0.0, 0.0, 5.0, 5.0),
+            None,
+            "insert with exhausted allocator refused"
+        );
+        assert_eq!(doc, before);
+
+        // Last allocatable id is u64::MAX - 1; taking it moves
+        // next_id to the exhausted sentinel.
+        let mut doc = Document::new();
+        doc.next_id = u64::MAX - 1;
+        assert_eq!(
+            doc.create(NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0),
+            u64::MAX - 1
+        );
+        assert_eq!(doc.next_id, u64::MAX);
+        assert_eq!(doc.create(NodeKind::Rectangle, 20.0, 0.0, 10.0, 10.0), 0);
+        assert_eq!(doc.node_count(), 1);
+
+        // Stale/low/zero counter is repaired above every existing
+        // id instead of duplicating one.
+        let mut doc = Document::new();
+        doc.nodes.push(Node::new(
+            41,
+            NodeKind::Rectangle,
+            "existing".into(),
+            0.0,
+            0.0,
+            10.0,
+            10.0,
+        ));
+        doc.next_id = 0;
+        assert_eq!(doc.create(NodeKind::Ellipse, 20.0, 0.0, 10.0, 10.0), 42);
+        assert_eq!(doc.next_id, 43);
+
+        // An existing u64::MAX id poisons allocation entirely.
+        let mut doc = Document::new();
+        doc.nodes.push(Node::new(
+            u64::MAX,
+            NodeKind::Rectangle,
+            "poison".into(),
+            0.0,
+            0.0,
+            10.0,
+            10.0,
+        ));
+        doc.next_id = 1;
+        let before = doc.clone();
+        assert_eq!(doc.create(NodeKind::Ellipse, 20.0, 0.0, 10.0, 10.0), 0);
+        assert_eq!(doc, before);
+    }
+
+    #[test]
+    fn load_allocator_invariant_legacy() {
+        let node = |id: u64| {
+            format!(
+                r#"{{"id":{id},"kind":"Rectangle","name":"R","x":0.0,"y":0.0,"w":10.0,"h":10.0,"fill":{{"r":1,"g":2,"b":3,"a":255}},"text":"","font_size":16.0,"children":[]}}"#
+            )
+        };
+        // Stale next_id raised above the largest id.
+        let json = format!(r#"{{"nodes":[{}],"next_id":1}}"#, node(41));
+        let mut doc = Document::from_json(&json).unwrap();
+        assert_eq!(doc.next_id, 42);
+        assert_eq!(doc.create(NodeKind::Ellipse, 20.0, 0.0, 10.0, 10.0), 42);
+        // Zero next_id on an empty document repaired to 1.
+        let doc = Document::from_json(r#"{"nodes":[],"next_id":0}"#).unwrap();
+        assert_eq!(doc.next_id, 1);
+        // Largest allocatable id loads exhausted, growth refuses.
+        let json = format!(r#"{{"nodes":[{}],"next_id":1}}"#, node(u64::MAX - 1));
+        let mut doc = Document::from_json(&json).unwrap();
+        assert_eq!(doc.next_id, u64::MAX);
+        assert_eq!(doc.create(NodeKind::Ellipse, 20.0, 0.0, 10.0, 10.0), 0);
+        // Duplicate, zero, and u64::MAX ids are load errors.
+        let dup = format!(r#"{{"nodes":[{0},{0}],"next_id":9}}"#, node(5));
+        assert!(Document::from_json(&dup).is_err(), "duplicate id");
+        let zero = format!(r#"{{"nodes":[{}],"next_id":9}}"#, node(0));
+        assert!(Document::from_json(&zero).is_err(), "zero id");
+        let max = format!(r#"{{"nodes":[{}],"next_id":9}}"#, node(u64::MAX));
+        assert!(Document::from_json(&max).is_err(), "u64::MAX id");
+    }
+
+    #[test]
+    fn serialized_output_bound_applies_to_legacy_too() {
+        // Legacy documents have no component caps bounding their
+        // text, so the actual-output bound is the only thing
+        // keeping a save reopenable. Injected small limit stands
+        // in for 512 MiB.
+        let mut doc = Document::new();
+        let text = doc.create(NodeKind::Text, 0.0, 0.0, 100.0, 20.0);
+        doc.set_text(text, &"x".repeat(10_000));
+        let err = doc
+            .to_json_with_limit(&ApproxTextMeasurer, 1_000)
+            .unwrap_err();
+        assert!(err.contains("exceeds 1000 byte cap"), "{err}");
+        // Same document under a sufficient limit serializes, and
+        // the production limit admits it.
+        assert!(doc.to_json_with_limit(&ApproxTextMeasurer, 100_000).is_ok());
+        assert!(doc.to_json().is_ok());
+    }
+
+    #[test]
+    fn save_refusal_preserves_existing_file_and_success_is_atomic() {
+        let dir = std::env::temp_dir().join(format!(
+            "figcraft-save-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("document.craft.json");
+        std::fs::write(&path, "previous good save").unwrap();
+
+        // Oversized actual output: error before overwrite, the
+        // previous file is byte-identical, no temp left behind.
+        let mut doc = Document::new();
+        let text = doc.create(NodeKind::Text, 0.0, 0.0, 100.0, 20.0);
+        doc.set_text(text, &"x".repeat(10_000));
+        assert!(doc
+            .save_with_limit(&path, &ApproxTextMeasurer, 1_000)
+            .is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "previous good save"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "no temp files left: {leftovers:?}");
+
+        // Successful save replaces via rename and reopens.
+        let mut doc = Document::new();
+        doc.create(NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0);
+        doc.save(&path).unwrap();
+        let back = Document::load(&path).unwrap();
+        assert_eq!(back.node_count(), 1);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "no temp files left: {leftovers:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_limit_enforced_on_stream() {
+        let dir = std::env::temp_dir().join(format!(
+            "figcraft-load-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("document.craft.json");
+        // Valid JSON padded with trailing whitespace to a known
+        // size: exactly at the limit loads, one byte over refuses
+        // (the take(limit + 1) stream bound, not metadata).
+        let base = r#"{"nodes":[],"next_id":1}"#;
+        let padded = format!("{base}{}", " ".repeat(100));
+        std::fs::write(&path, &padded).unwrap();
+        assert!(Document::load_with_limit(&path, padded.len() as u64).is_ok());
+        let err = Document::load_with_limit(&path, padded.len() as u64 - 1).unwrap_err();
+        assert!(err.to_string().contains("ingestion cap"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

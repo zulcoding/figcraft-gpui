@@ -460,9 +460,6 @@ impl CraftApp {
                             }
                         }
                     }
-                    if kind != NodeKind::Text {
-                        self.history.commit(&self.doc);
-                    }
                     // Parent into the deepest frame containing the
                     // drag start (auto frame: appended at end of
                     // flow, Fixed/Fixed at drawn size, RFC §9).
@@ -474,14 +471,34 @@ impl CraftApp {
                             _ => None,
                         }
                     };
-                    let id = match parent {
-                        Some(pid) => self
-                            .doc
-                            .create_child(pid, kind, x, y, w, h)
-                            .unwrap_or_else(|| self.doc.create(kind, x, y, w, h)),
-                        None => self.doc.create(kind, x, y, w, h),
+                    // Growth is transactional (Dot PR29 P2): a
+                    // refused insert (component caps / allocator)
+                    // must not fall back to a root create, record
+                    // history, change selection, or report success.
+                    // History is pushed only after the node exists
+                    // and resolves; `snapshot` is the pre-create
+                    // document captured at drag start.
+                    let created = match parent {
+                        Some(pid) => self.doc.create_child(pid, kind, x, y, w, h),
+                        None => match self.doc.create(kind, x, y, w, h) {
+                            0 => None,
+                            id => Some(id),
+                        },
                     };
-                    self.relayout(cx);
+                    let Some(id) = created else {
+                        self.status =
+                            "Create refused: component caps or id allocator exhausted".to_string();
+                        cx.notify();
+                        return;
+                    };
+                    if !self.relayout(cx) {
+                        self.doc = snapshot;
+                        cx.notify();
+                        return;
+                    }
+                    if kind != NodeKind::Text {
+                        self.history.push_snapshot(snapshot.clone());
+                    }
                     self.selection = vec![id];
                     self.status = format!("Created {}", kind.label());
                     if kind == NodeKind::Text {
@@ -503,8 +520,9 @@ impl CraftApp {
                     cx.notify();
                     return;
                 }
-                self.relayout(cx);
-                if self.doc != snapshot {
+                if !self.relayout(cx) {
+                    self.doc = snapshot;
+                } else if self.doc != snapshot {
                     self.history.push_snapshot(snapshot);
                     self.status = "Resized".to_string();
                 }
@@ -549,12 +567,11 @@ impl CraftApp {
                 if rejected {
                     self.doc = snapshot;
                     self.status = "Drop rejected: destination out of domain".to_string();
-                } else {
-                    self.relayout(cx);
-                    if self.doc != snapshot {
-                        self.history.push_snapshot(snapshot);
-                        self.status = "Moved".to_string();
-                    }
+                } else if !self.relayout(cx) {
+                    self.doc = snapshot;
+                } else if self.doc != snapshot {
+                    self.history.push_snapshot(snapshot);
+                    self.status = "Moved".to_string();
                 }
             }
             Drag::Reorder {
@@ -642,14 +659,13 @@ impl CraftApp {
                 if rejected {
                     self.doc = snapshot;
                     self.status = "Drop rejected: destination out of domain".to_string();
+                } else if !self.relayout(cx) {
+                    self.doc = snapshot;
+                } else if self.doc != snapshot {
+                    self.history.push_snapshot(snapshot);
+                    self.status = "Reordered".to_string();
                 } else {
-                    self.relayout(cx);
-                    if self.doc != snapshot {
-                        self.history.push_snapshot(snapshot);
-                        self.status = "Reordered".to_string();
-                    } else {
-                        self.status = "Reorder unchanged".to_string();
-                    }
+                    self.status = "Reorder unchanged".to_string();
                 }
             }
             Drag::Marquee { start, cur } => {

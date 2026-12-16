@@ -2589,6 +2589,90 @@ mod tests {
     }
 
     #[test]
+    fn growth_edits_preflight_caps_atomically() {
+        // Component document exactly at the authored-node cap:
+        // 6 master nodes + 1 instance + 99_993 plain canvas nodes.
+        // Every growth edit must refuse with zero mutation
+        // (including `next_id`), not push the document over the
+        // cap and fail later at resolve/save.
+        let mut doc = button_doc();
+        let frame_id = 1_000u64;
+        doc.nodes.push(Node::new(
+            frame_id,
+            NodeKind::Frame,
+            "plain frame".into(),
+            500.0,
+            0.0,
+            100.0,
+            100.0,
+        ));
+        for i in 1..99_993u64 {
+            doc.nodes.push(Node::new(
+                frame_id + i,
+                NodeKind::Rectangle,
+                "r".into(),
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+            ));
+        }
+        doc.next_id = 200_000;
+        assert!(
+            validate_component_document(&doc).is_ok(),
+            "fixture sits exactly at the cap"
+        );
+        let clip = crate::Clipboard {
+            nodes: vec![Node::new(
+                7,
+                NodeKind::Rectangle,
+                "pasted".into(),
+                0.0,
+                0.0,
+                10.0,
+                10.0,
+            )],
+        };
+
+        let mut attempt = doc.clone();
+        assert_eq!(
+            attempt.create(NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0),
+            0,
+            "create over cap refused"
+        );
+        assert_eq!(attempt, doc, "create refusal mutates nothing");
+
+        let mut attempt = doc.clone();
+        assert_eq!(
+            attempt.create_child(frame_id, NodeKind::Rectangle, 510.0, 10.0, 10.0, 10.0),
+            None,
+            "insert over cap refused"
+        );
+        assert_eq!(attempt, doc, "insert refusal mutates nothing");
+
+        let mut attempt = doc.clone();
+        assert!(
+            attempt.duplicate(&[frame_id]).is_empty(),
+            "duplicate over cap refused"
+        );
+        assert_eq!(attempt, doc, "duplicate refusal mutates nothing");
+
+        let mut attempt = doc.clone();
+        assert!(
+            attempt.paste(&clip, Some(frame_id)).is_empty(),
+            "paste over cap refused"
+        );
+        assert_eq!(attempt, doc, "paste refusal mutates nothing");
+
+        // Positive control: one node below the cap, growth works
+        // and the result still validates.
+        doc.nodes.pop();
+        let created = doc.create(NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0);
+        assert_ne!(created, 0);
+        assert!(validate_component_document(&doc).is_ok());
+    }
+
+    #[test]
     fn serialized_bound_dominates_actual_with_huge_next_id() {
         let mut doc = button_doc();
         assert!(doc.resolve());

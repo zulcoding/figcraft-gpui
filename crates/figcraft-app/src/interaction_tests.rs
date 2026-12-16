@@ -1587,3 +1587,66 @@ fn ime_multiline_bounds_second_line(cx: &mut TestAppContext) {
         assert_eq!(app.history.undo_depth(), 0);
     });
 }
+
+#[gpui::test]
+fn growth_refusal_no_history_no_success(cx: &mut TestAppContext) {
+    // Dot PR29 P2: with the id allocator exhausted, drag-create
+    // (root and insert-into-frame) and duplicate must refuse
+    // without history, selection change, or a success status.
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.doc.next_id = u64::MAX;
+        let before = app.doc.clone();
+        app.set_tool(Tool::Rectangle, cx);
+        // Root create on empty canvas.
+        app.canvas_mouse_down(&down(800.0, 100.0), window, cx);
+        app.canvas_mouse_move(&moved(950.0, 250.0), window, cx);
+        app.canvas_mouse_up(&up(950.0, 250.0), window, cx);
+        assert_eq!(app.doc, before, "root create refusal mutates nothing");
+        assert_eq!(app.history.undo_depth(), 0);
+        assert!(app.selection.is_empty());
+        assert!(app.status.contains("refused"), "status: {}", app.status);
+        // Insert into the starter frame: no fallback root node.
+        app.canvas_mouse_down(&down(150.0, 130.0), window, cx);
+        app.canvas_mouse_move(&moved(250.0, 220.0), window, cx);
+        app.canvas_mouse_up(&up(250.0, 220.0), window, cx);
+        assert_eq!(app.doc, before, "insert refusal mutates nothing");
+        assert_eq!(app.history.undo_depth(), 0);
+        assert!(app.status.contains("refused"), "status: {}", app.status);
+        // Duplicate refusal likewise.
+        app.selection = vec![id_of_kind(app, NodeKind::Rectangle)];
+        app.duplicate_selection(cx);
+        assert_eq!(app.doc, before);
+        assert_eq!(app.history.undo_depth(), 0);
+        assert!(app.status.contains("refused"), "status: {}", app.status);
+        // Paste refusal likewise.
+        app.copy_selection(cx);
+        app.paste_clipboard(cx);
+        assert_eq!(app.doc, before);
+        assert_eq!(app.history.undo_depth(), 0);
+        assert!(app.status.contains("refused"), "status: {}", app.status);
+    });
+}
+
+#[gpui::test]
+fn relayout_refusal_is_reported_not_success(cx: &mut TestAppContext) {
+    // Component document whose cache was stripped while the
+    // allocator is exhausted: resolve must refuse, relayout
+    // returns false, and the status line says so.
+    let json = include_str!("../../../examples/components.craft.json");
+    let mut doc = Document::from_json(json).expect("components fixture loads");
+    for node in &mut doc.nodes {
+        node.children.clear();
+    }
+    doc.next_id = u64::MAX;
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, _window, cx| {
+        assert!(!app.relayout(cx), "resolve must refuse");
+        assert!(
+            app.status.contains("Resolve refused"),
+            "status: {}",
+            app.status
+        );
+    });
+}

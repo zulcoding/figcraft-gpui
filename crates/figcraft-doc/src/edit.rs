@@ -108,10 +108,14 @@ impl Document {
         }
     }
 
-    fn fresh_ids(&mut self, node: &mut Node) {
-        node.id = self.alloc_id();
+    /// Assign ids from a range already reserved by
+    /// `Document::apply_growth` (checked: every id handed out is
+    /// `< u64::MAX`, so the cursor increment cannot overflow).
+    fn fresh_ids(node: &mut Node, cursor: &mut u64) {
+        node.id = *cursor;
+        *cursor += 1;
         for child in &mut node.children {
-            self.fresh_ids(child);
+            Self::fresh_ids(child, cursor);
         }
     }
 
@@ -129,6 +133,14 @@ impl Document {
     /// these operations reject rather than corrupt.
     fn subtree_has_instance(node: &Node) -> bool {
         node.instance.is_some() || node.children.iter().any(Self::subtree_has_instance)
+    }
+
+    /// Template keys are component payload: a clone/paste carrying
+    /// one into a component-free document must still go through
+    /// component validation (which rejects stray keys) instead of
+    /// silently creating a component-payload document.
+    fn subtree_has_key(node: &Node) -> bool {
+        node.key != 0 || node.children.iter().any(Self::subtree_has_key)
     }
 
     fn roots_blocked_for_clone(&self, roots: &[u64]) -> bool {
@@ -188,38 +200,69 @@ impl Document {
                 return Vec::new();
             }
         }
-        let mut new_ids = Vec::new();
-        for id in roots {
-            let parent = self.parent_id(id);
-            let managed = self.is_managed(id);
-            let Some(mut clone) = self.find(id).cloned() else {
-                continue;
-            };
-            self.fresh_ids(&mut clone);
-            if managed {
-                clone.offset = None;
-            } else {
-                Self::offset_subtree(&mut clone, DUPLICATE_OFFSET, DUPLICATE_OFFSET);
-                if let Some(offset) = &mut clone.offset {
-                    offset.x += DUPLICATE_OFFSET;
-                    offset.y += DUPLICATE_OFFSET;
-                }
-            }
-            new_ids.push(clone.id);
-            if let Some(siblings) = self.siblings_mut(parent) {
-                if managed {
-                    let at = siblings
-                        .iter()
-                        .position(|n| n.id == id)
-                        .map(|i| i + 1)
-                        .unwrap_or(siblings.len());
-                    siblings.insert(at, clone);
-                } else {
-                    siblings.push(clone);
+        // Destination siblings must be insertable for every root
+        // before any mutation (a child of a non-frame in a
+        // hand-built document would otherwise fail mid-clone).
+        for &id in &roots {
+            if let Some(parent) = self.parent_id(id) {
+                if self.find(parent).map(|p| p.kind) != Some(NodeKind::Frame) {
+                    return Vec::new();
                 }
             }
         }
-        new_ids
+        // Transactional growth (Dot PR29 P2): checked id
+        // reservation for the whole clone set, and on a component
+        // document the tentative result must pass the §6.2 caps
+        // before anything commits. Refusal is an empty vec with
+        // the document (and `next_id`) untouched.
+        let roots_len = roots.len();
+        let count: u64 = roots
+            .iter()
+            .filter_map(|&id| self.find(id))
+            .map(|n| count_nodes(std::slice::from_ref(n)))
+            .fold(0u64, |acc, n| acc.saturating_add(n));
+        let force_validate = roots
+            .iter()
+            .any(|&id| self.find(id).map(Self::subtree_has_key).unwrap_or(false));
+        self.apply_growth(count, force_validate, |doc, start| {
+            let mut cursor = start;
+            let mut new_ids = Vec::new();
+            for id in roots {
+                let parent = doc.parent_id(id);
+                let managed = doc.is_managed(id);
+                let Some(mut clone) = doc.find(id).cloned() else {
+                    continue;
+                };
+                Self::fresh_ids(&mut clone, &mut cursor);
+                if managed {
+                    clone.offset = None;
+                } else {
+                    Self::offset_subtree(&mut clone, DUPLICATE_OFFSET, DUPLICATE_OFFSET);
+                    if let Some(offset) = &mut clone.offset {
+                        offset.x += DUPLICATE_OFFSET;
+                        offset.y += DUPLICATE_OFFSET;
+                    }
+                }
+                let clone_id = clone.id;
+                if let Some(siblings) = doc.siblings_mut(parent) {
+                    if managed {
+                        let at = siblings
+                            .iter()
+                            .position(|n| n.id == id)
+                            .map(|i| i + 1)
+                            .unwrap_or(siblings.len());
+                        siblings.insert(at, clone);
+                    } else {
+                        siblings.push(clone);
+                    }
+                    new_ids.push(clone_id);
+                }
+            }
+            // Preflight makes this unreachable; if it ever
+            // triggers, the candidate path discards the clone.
+            (new_ids.len() == roots_len).then_some(new_ids)
+        })
+        .unwrap_or_default()
     }
 
     /// Paste a clipboard payload with fresh ids on every paste.
@@ -297,29 +340,43 @@ impl Document {
                 return Vec::new();
             }
         }
-        let mut clones = clipboard.nodes.clone();
-        for clone in &mut clones {
-            self.fresh_ids(clone);
-            Self::offset_subtree(clone, dx, dy);
-            // Root-of-clone offset intent follows the destination.
-            clone.offset = match parent_info {
-                Some((true, _, _)) => None,
-                Some((false, px, py)) => Some(Point {
-                    x: clone.x - px,
-                    y: clone.y - py,
-                }),
-                None => None,
-            };
-            if !matches!(parent_info, Some((true, _, _))) {
-                let (kind, has_layout) = (clone.kind, clone.layout.is_some());
-                convert_sizing_for_freeform(clone, kind, has_layout);
+        // Transactional growth (Dot PR29 P2), same contract as
+        // `duplicate`: checked reservation for every payload node,
+        // §6.2 cap validation of the tentative document on
+        // component documents (or key-carrying payloads), and an
+        // empty-vec refusal with no mutation at all.
+        let count = count_nodes(&clipboard.nodes);
+        let force_validate = clipboard.nodes.iter().any(Self::subtree_has_key);
+        self.apply_growth(count, force_validate, |doc, start| {
+            let mut cursor = start;
+            let mut clones = clipboard.nodes.clone();
+            for clone in &mut clones {
+                Self::fresh_ids(clone, &mut cursor);
+                Self::offset_subtree(clone, dx, dy);
+                // Root-of-clone offset intent follows the destination.
+                clone.offset = match parent_info {
+                    Some((true, _, _)) => None,
+                    Some((false, px, py)) => Some(Point {
+                        x: clone.x - px,
+                        y: clone.y - py,
+                    }),
+                    None => None,
+                };
+                if !matches!(parent_info, Some((true, _, _))) {
+                    let (kind, has_layout) = (clone.kind, clone.layout.is_some());
+                    convert_sizing_for_freeform(clone, kind, has_layout);
+                }
             }
-        }
-        let new_ids: Vec<u64> = clones.iter().map(|n| n.id).collect();
-        if let Some(siblings) = self.siblings_mut(parent) {
-            siblings.extend(clones);
-        }
-        new_ids
+            let new_ids: Vec<u64> = clones.iter().map(|n| n.id).collect();
+            match doc.siblings_mut(parent) {
+                Some(siblings) => {
+                    siblings.extend(clones);
+                    Some(new_ids)
+                }
+                None => None,
+            }
+        })
+        .unwrap_or_default()
     }
 
     /// Apply a sibling z-order operation to the top-level selected
@@ -450,9 +507,13 @@ impl Document {
         };
         if old_parent != new_parent {
             // Destination may reflow once the node leaves its old
-            // parent; resolve before deriving offset intent.
-            if self.has_layout() || self.has_components() {
-                self.resolve();
+            // parent; resolve before deriving offset intent. A
+            // refused resolve (caps/allocator) aborts the whole
+            // insertion instead of deriving intent from stale
+            // geometry and reporting success.
+            if (self.has_layout() || self.has_components()) && !self.resolve() {
+                *self = backup;
+                return false;
             }
             match dest_auto {
                 Some(true) => node.offset = None,
@@ -502,8 +563,9 @@ impl Document {
                     *self = backup;
                     return false;
                 }
-                if self.has_layout() || self.has_components() {
-                    self.resolve();
+                if (self.has_layout() || self.has_components()) && !self.resolve() {
+                    *self = backup;
+                    return false;
                 }
                 true
             }
@@ -668,6 +730,18 @@ fn convert_sizing_for_freeform(node: &mut Node, kind: NodeKind, has_layout: bool
 }
 
 static EMPTY: Vec<Node> = Vec::new();
+
+/// Total nodes in a forest, iteratively (payload depth is
+/// caller-controlled) and saturating.
+fn count_nodes(nodes: &[Node]) -> u64 {
+    let mut count = 0u64;
+    let mut stack: Vec<&Node> = nodes.iter().collect();
+    while let Some(node) = stack.pop() {
+        count = count.saturating_add(1);
+        stack.extend(node.children.iter());
+    }
+    count
+}
 
 fn payload_min(nodes: &[Node]) -> (f32, f32) {
     fn walk(node: &Node, min: &mut (f32, f32)) {
@@ -1156,6 +1230,45 @@ mod tests {
         assert!(d4.reparent_node(a4, Some(sibling), None));
         d4.relayout();
         assert_eq!(d4.find(a4).unwrap().x, sib_x + 20.0, "visual preserved");
+    }
+
+    #[test]
+    fn duplicate_paste_allocator_range_checked_atomically() {
+        // Subtree of 2 needs 2 ids; only 1 allocatable id left
+        // (u64::MAX - 1) must refuse the whole edit with no
+        // mutation, not allocate one node and wrap on the next.
+        let (mut doc, frame, _child) = frame_with_child();
+        doc.next_id = u64::MAX - 1;
+        let before = doc.clone();
+        assert!(doc.duplicate(&[frame]).is_empty());
+        assert_eq!(doc, before, "duplicate refusal mutates nothing");
+        let clip = doc.copy(&[frame]);
+        assert!(doc.paste(&clip, None).is_empty());
+        assert_eq!(doc, before, "paste refusal mutates nothing");
+
+        // Exactly enough range succeeds and lands on the sentinel.
+        doc.next_id = u64::MAX - 2;
+        let dup = doc.duplicate(&[frame]);
+        assert_eq!(dup, vec![u64::MAX - 2]);
+        assert_eq!(doc.find(dup[0]).unwrap().children[0].id, u64::MAX - 1);
+        assert_eq!(doc.next_id, u64::MAX);
+        assert!(doc.duplicate(&[frame]).is_empty(), "now exhausted");
+
+        // Stale counter repaired above existing ids on duplicate
+        // and paste instead of colliding with them.
+        let (mut doc, frame, child) = frame_with_child();
+        doc.next_id = 1;
+        let dup = doc.duplicate(&[child]);
+        assert_eq!(dup.len(), 1);
+        assert!(dup[0] > child && dup[0] != frame);
+        let clip = doc.copy(&[child]);
+        doc.next_id = 1;
+        let pasted = doc.paste(&clip, None);
+        assert_eq!(pasted.len(), 1);
+        let mut ids: Vec<u64> = doc.flatten().iter().map(|n| n.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), doc.node_count(), "all ids unique");
     }
 
     #[test]
