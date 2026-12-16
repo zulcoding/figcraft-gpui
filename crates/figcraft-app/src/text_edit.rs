@@ -31,6 +31,11 @@ pub(crate) struct TextEditSession {
     /// Node was created by this session (T tool): cancel removes it,
     /// commit's undo snapshot predates its creation.
     pub(crate) is_new: bool,
+    /// Cache text node inside an instance (RFC 0002 §9, PR32):
+    /// commit writes a Text override on the owning instance
+    /// instead of mutating the cache node; empty text is a valid
+    /// override and never deletes anything.
+    pub(crate) is_override: bool,
     /// Document before the session (before creation when `is_new`).
     pub(crate) snapshot: Document,
 }
@@ -63,23 +68,28 @@ impl CraftApp {
         let Some(node) = self.doc.find(id) else {
             return;
         };
-        if node.kind != NodeKind::Text || self.doc.is_cache_descendant(id) {
-            if self.doc.is_cache_descendant(id) {
-                self.status = "Text inside a component: double-click the instance to edit its master (overrides PR32)".to_string();
-                cx.notify();
-            }
+        if node.kind != NodeKind::Text || node.instance.is_some() {
             return;
         }
+        // Cache text edits through an override on the owning
+        // instance (§9); plain text edits the node itself.
+        let is_override = self.doc.is_cache_descendant(id);
         let original = node.text.clone();
         self.selection = vec![id];
         self.text_edit = Some(TextEditSession {
             id,
             input: TextInput::new(original.clone()),
             original,
-            is_new,
+            is_new: is_new && !is_override,
+            is_override,
             snapshot,
         });
-        self.status = "Editing text — Enter/click outside to commit, Esc to cancel".to_string();
+        self.status = if is_override {
+            "Editing instance text override — Enter/click outside to commit, Esc to cancel"
+                .to_string()
+        } else {
+            "Editing text — Enter/click outside to commit, Esc to cancel".to_string()
+        };
         cx.notify();
     }
 
@@ -112,6 +122,29 @@ impl CraftApp {
         } else if session.buffer != session.original || session.is_new {
             let id = session.id;
             let buffer = session.buffer.clone();
+            if session.is_override {
+                // One Text override, one undo (§9). The session
+                // snapshot predates the edit and the document was
+                // not mutated while editing, so apply_cache_override's
+                // own snapshot is that same pre-edit state.
+                if !self.apply_cache_override(OverrideValue::Text(buffer), "Text") {
+                    if let Some(s) = &mut self.text_edit {
+                        s.marked = marked;
+                    }
+                    self.status =
+                        "Text override refused: component caps exceeded — shorten the text or Esc to cancel"
+                            .to_string();
+                    cx.notify();
+                    return false;
+                }
+                self.text_edit = None;
+                self.selection = vec![id];
+                self.prune_selection();
+                self.relayout(cx);
+                self.status = "Text override committed".to_string();
+                cx.notify();
+                return true;
+            }
             let pre_commit = self.doc.clone();
             if !self.doc.set_text(id, &buffer) {
                 if let Some(s) = &mut self.text_edit {

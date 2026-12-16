@@ -94,7 +94,11 @@ impl CraftApp {
         match self.tool {
             Tool::Select => {
                 // Resize handle first (single selection only).
-                let handle_hit = if self.selection.len() == 1 {
+                // Cache nodes have no resize handles (§9: geometry is
+                // master intent).
+                let handle_hit = if self.selection.len() == 1
+                    && !self.doc.is_cache_descendant(self.selection[0])
+                {
                     self.doc.find(self.selection[0]).and_then(|node| {
                         let tol = 6.0 / self.zoom;
                         hit_handle(node, wx, wy, tol)
@@ -119,23 +123,62 @@ impl CraftApp {
                 }
 
                 if let Some(raw_hit) = self.doc.hit_test(wx, wy) {
-                    // RFC 0002 §9: clicking cache selects the instance;
-                    // override editing inside instances lands in PR32.
-                    let hit = self
-                        .doc
-                        .outermost_instance_ancestor(raw_hit)
-                        .unwrap_or(raw_hit);
-                    if ev.click_count >= 2 && self.doc.is_instance(hit) {
-                        // §13: double-click an instance (or its cache)
-                        // enters master-edit for its variant.
-                        if let Some(inst) = self.doc.find(hit).and_then(|n| n.instance.clone()) {
-                            self.selection = vec![hit];
-                            self.enter_master(inst.component, inst.variant, cx);
-                            return;
+                    // RFC 0002 §9: first click on cache selects the
+                    // instance; double-click enters instance context
+                    // and selects the cache node for override editing
+                    // (double-click cache text edits it via override).
+                    // Double-click on the instance frame itself (its
+                    // border/padding, §13) enters master-edit.
+                    let owner = self.doc.outermost_instance_ancestor(raw_hit);
+                    if ev.click_count >= 2 {
+                        if owner.is_some() {
+                            let node = self.doc.find(raw_hit).cloned();
+                            if let Some(node) = node {
+                                if node.kind == NodeKind::Text && node.instance.is_none() {
+                                    let snapshot = self.doc.clone();
+                                    self.begin_text_edit(raw_hit, false, snapshot, cx);
+                                    let (ox, oy, _, _) = self.canvas_rect.get();
+                                    self.text_click_at(window, sx - ox, sy - oy, false, cx);
+                                    self.drag = Drag::TextSelect;
+                                } else {
+                                    self.selection = vec![raw_hit];
+                                    self.drag = Drag::None;
+                                    self.status = if node.instance.is_some() {
+                                        "Nested instance — double-click its children to override, or Edit master from Properties"
+                                            .to_string()
+                                    } else {
+                                        "Inside instance — edit Properties fields to set overrides"
+                                            .to_string()
+                                    };
+                                }
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        if self.doc.is_instance(raw_hit) {
+                            if let Some(inst) =
+                                self.doc.find(raw_hit).and_then(|n| n.instance.clone())
+                            {
+                                self.selection = vec![raw_hit];
+                                self.enter_master(inst.component, inst.variant, cx);
+                                return;
+                            }
                         }
                     }
+                    // Already inside this instance's context: a plain
+                    // click selects the cache node directly (and the
+                    // drag guard below rejects moving it, §9).
+                    let in_context = owner.is_some()
+                        && self.selection.len() == 1
+                        && self.doc.outermost_instance_ancestor(self.selection[0]) == owner;
+                    let hit = if in_context {
+                        raw_hit
+                    } else {
+                        owner.unwrap_or(raw_hit)
+                    };
                     if ev.click_count >= 2
                         && hit == raw_hit
+                        && owner.is_none()
                         && self.doc.find(hit).map(|n| n.kind) == Some(NodeKind::Text)
                     {
                         let snapshot = self.doc.clone();
@@ -161,7 +204,14 @@ impl CraftApp {
                         .copied()
                         .filter(|&id| self.doc.is_managed(id))
                         .collect();
-                    if managed.len() == 1 && roots.len() == 1 {
+                    if roots.iter().any(|&id| self.doc.is_cache_descendant(id)) {
+                        // §9: cache nodes cannot move/reorder; the
+                        // selection stays for override editing.
+                        self.status =
+                            "Inside a component instance: position is master intent (override via Properties, or detach)"
+                                .to_string();
+                        self.drag = Drag::None;
+                    } else if managed.len() == 1 && roots.len() == 1 {
                         let id = managed[0];
                         let parent = self.doc.parent_id(id).unwrap();
                         let n = self.doc.find(id).unwrap();
@@ -1081,13 +1131,18 @@ impl CraftApp {
                     return;
                 }
                 if w >= 4.0 && h >= 4.0 {
-                    let hits: Vec<u64> = self
-                        .doc
-                        .flatten()
-                        .iter()
-                        .filter(|n| n.x < x + w && n.right() > x && n.y < y + h && n.bottom() > y)
-                        .map(|n| n.id)
-                        .collect();
+                    // §9 mixed-selection normalization: cache hits
+                    // are represented by their owning instance,
+                    // deduplicated in hit order.
+                    let mut hits: Vec<u64> = Vec::new();
+                    for n in self.doc.flatten() {
+                        if n.x < x + w && n.right() > x && n.y < y + h && n.bottom() > y {
+                            let id = self.doc.outermost_instance_ancestor(n.id).unwrap_or(n.id);
+                            if !hits.contains(&id) {
+                                hits.push(id);
+                            }
+                        }
+                    }
                     self.selection = hits;
                     self.status = format!("Selected {} nodes", self.selection.len());
                 }

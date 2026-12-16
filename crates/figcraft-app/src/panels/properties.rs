@@ -139,6 +139,7 @@ impl CraftApp {
         // Long labels ("Name", "Text") need a wider gutter than "X"/"Y"/"#".
         let label_w = match label {
             "Name" | "Text" => 40.0,
+            "Font" => 32.0,
             "Gap" => 28.0,
             _ => 16.0,
         };
@@ -417,6 +418,219 @@ impl CraftApp {
             .hover(|this| this.bg(rgb(0x52525b)))
             .on_click(cx.listener(move |this, _, _, cx| this.distribute_selection(dir, cx)))
     }
+    /// Per-field reset affordance for an overridden cache field
+    /// (§13): shown only while that `(path, kind)` override exists.
+    pub(crate) fn override_reset_row(
+        &self,
+        kind: OverrideKind,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(rgb(0xc084fc))
+                    .child(format!("● {label} overridden")),
+            )
+            .child(
+                self.segmented(format!("reset-override-{kind:?}"), "Reset", false, true)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.reset_cache_override(kind, cx);
+                    })),
+            )
+    }
+
+    /// Stored overrides of an instance with per-override reset
+    /// (§13), labelled by target name + value summary.
+    pub(crate) fn render_override_list(&self, owner: u64, cx: &mut Context<Self>) -> Div {
+        let mut section = div().flex().flex_col().gap_1();
+        let overrides = self
+            .doc
+            .find(owner)
+            .and_then(|n| n.instance.as_ref())
+            .map(|inst| inst.overrides.clone())
+            .unwrap_or_default();
+        if overrides.is_empty() {
+            return section.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("No overrides — instance follows master".to_string()),
+            );
+        }
+        let targets = self.doc.override_targets(owner);
+        for ov in overrides {
+            let target_name = targets
+                .iter()
+                .find(|t| t.path == ov.path)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| "?".to_string());
+            let (kind, summary) = match &ov.value {
+                OverrideValue::Text(s) => {
+                    let shown: String = s.chars().take(24).collect();
+                    (OverrideKind::Text, format!("\"{shown}\""))
+                }
+                OverrideValue::Fill(c) => (OverrideKind::Fill, c.to_hex()),
+                OverrideValue::FontSize(v) => {
+                    (OverrideKind::FontSize, format!("{}px", fmt_num(*v)))
+                }
+                OverrideValue::Layout(l) => {
+                    (OverrideKind::Layout, format!("gap {}", fmt_num(l.gap)))
+                }
+            };
+            let path = ov.path.clone();
+            let path_id = path
+                .iter()
+                .map(|s| format!("{}:{}", s.component, s.key))
+                .collect::<Vec<_>>()
+                .join("-");
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgb(TEXT))
+                            .truncate()
+                            .child(format!("● {target_name} · {kind:?} {summary}")),
+                    )
+                    .child(
+                        self.segmented(
+                            format!("override-reset-{path_id}-{kind:?}"),
+                            "Reset",
+                            false,
+                            true,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.reset_override_at(owner, path.clone(), kind, cx);
+                        })),
+                    ),
+            );
+        }
+        section
+    }
+
+    /// Overridable descendants of an instance (§7.1): clicking one
+    /// selects its cache node (instance context) so the fields
+    /// above edit overrides. Indented by boundary depth, dotted
+    /// when already overridden.
+    pub(crate) fn render_override_targets(&self, owner: u64, cx: &mut Context<Self>) -> Div {
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(self.section_label("Override targets (click to edit inside)"));
+        let overrides = self
+            .doc
+            .find(owner)
+            .and_then(|n| n.instance.as_ref())
+            .map(|inst| inst.overrides.clone())
+            .unwrap_or_default();
+        for target in self.doc.override_targets(owner) {
+            let cache_id = target.cache_id;
+            let overridden = overrides.iter().any(|ov| ov.path == target.path);
+            let selected = self.selection == vec![cache_id];
+            section = section.child(
+                div()
+                    .id(format!("override-target-{cache_id}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .pl(px(4.0 + (target.depth.saturating_sub(1)) as f32 * 14.0))
+                    .py_1()
+                    .rounded_md()
+                    .bg(if selected { rgb(ACCENT) } else { rgb(BG_FIELD) })
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_xs()
+                    .text_color(rgb(TEXT))
+                    .child(format!(
+                        "{} {} · {}",
+                        if overridden { "●" } else { "○" },
+                        target.name,
+                        target.kind.label()
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_cache_node(cache_id, cx);
+                    })),
+            );
+        }
+        section
+    }
+
+    /// Instance actions (§13): Edit master / Detach / Reset
+    /// overrides / Swap to another component.
+    pub(crate) fn render_instance_actions(
+        &self,
+        component: u64,
+        variant: u64,
+        override_count: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut section = div().flex().flex_col().gap_1();
+        section = section.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_1()
+                .child(
+                    self.segmented("edit-master".to_string(), "Edit master", false, true)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.enter_master(component, variant, cx);
+                        })),
+                )
+                .child(
+                    self.segmented("detach-instance".to_string(), "Detach", false, true)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.detach_selection(cx);
+                        })),
+                ),
+        );
+        let reset_btn = self.segmented(
+            "reset-all-overrides".to_string(),
+            "Reset overrides",
+            false,
+            override_count > 0,
+        );
+        section = section.child(if override_count > 0 {
+            reset_btn.on_click(cx.listener(|this, _, _, cx| {
+                this.reset_all_overrides_selection(cx);
+            }))
+        } else {
+            reset_btn
+        });
+        let others: Vec<(u64, String)> = self
+            .doc
+            .components
+            .iter()
+            .filter(|c| c.id != component)
+            .map(|c| (c.id, c.name.clone()))
+            .collect();
+        if !others.is_empty() {
+            section = section.child(self.section_label("Swap component (drops overrides)"));
+            for (other, name) in others {
+                section = section.child(
+                    self.segmented(format!("swap-{other}"), &format!("⇄ {name}"), false, true)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.swap_selection_component(other, cx);
+                        })),
+                );
+            }
+        }
+        section
+    }
+
     pub(crate) fn render_properties(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = div()
             .id("properties-panel")
@@ -492,11 +706,14 @@ impl CraftApp {
                 let Some(node) = self.doc.find(sel).cloned() else {
                     return panel;
                 };
+                let is_cache = self.doc.is_cache_descendant(sel);
+                let owner = self.selected_instance_owner();
                 panel = panel
                     .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
-                        "{} · id {}",
+                        "{} · id {}{}",
                         node.kind.label(),
-                        node.id
+                        node.id,
+                        if is_cache { " · inside instance" } else { "" }
                     )))
                     .child(self.labeled_field("Name", FieldId::Name, cx))
                     .child(
@@ -515,53 +732,101 @@ impl CraftApp {
                             .child(self.labeled_field("W", FieldId::W, cx))
                             .child(self.labeled_field("H", FieldId::H, cx)),
                     );
-                if self.doc.is_managed(sel) {
+                if is_cache {
+                    panel = panel.child(self.section_label(
+                        "Geometry/name/sizing are master intent; fields below write overrides",
+                    ));
+                } else if self.doc.is_managed(sel) {
                     panel =
                         panel.child(self.section_label("Position managed by parent auto-layout"));
                 }
-                panel = panel
-                    .child(self.section_label("Sizing"))
-                    .child(self.sizing_row(&node, true, cx))
-                    .child(self.sizing_row(&node, false, cx));
-                if node.kind == NodeKind::Frame {
-                    panel = panel.child(self.layout_section(&node, cx));
+                if !is_cache {
+                    panel = panel
+                        .child(self.section_label("Sizing"))
+                        .child(self.sizing_row(&node, true, cx))
+                        .child(self.sizing_row(&node, false, cx));
                 }
-                // Components (PR30 basic): instance identity, or
-                // create-from-frame for a plain frame.
+                // Layout: plain/instance-root layout is master or
+                // node intent; a plain cache frame's layout fields
+                // write a Layout override (§7.1). A nested instance
+                // cache node is a boundary — no layout section.
+                if node.kind == NodeKind::Frame && node.instance.is_none() {
+                    panel = panel.child(self.layout_section(&node, cx));
+                    if is_cache && self.cache_field_overridden(OverrideKind::Layout) {
+                        panel = panel.child(self.override_reset_row(
+                            OverrideKind::Layout,
+                            "Layout",
+                            cx,
+                        ));
+                    }
+                }
+                // Components: instance identity + actions, cache
+                // override context, or create-from-frame.
                 if node.instance.is_some()
-                    || (node.kind == NodeKind::Frame && !self.doc.is_cache_descendant(sel))
+                    || is_cache
+                    || node.kind == NodeKind::Frame
                     || !self.doc.components.is_empty()
                 {
                     panel = panel.child(self.section_label("Component"));
                 }
-                if let Some(inst) = &node.instance {
-                    let comp_name = self
-                        .doc
-                        .components
-                        .iter()
-                        .find(|c| c.id == inst.component)
-                        .map(|c| c.name.clone())
-                        .unwrap_or_else(|| "?".to_string());
-                    let (inst_component, inst_variant) = (inst.component, inst.variant);
+                if is_cache {
+                    if let Some(owner) = owner {
+                        let comp_name = self
+                            .doc
+                            .find(owner)
+                            .and_then(|n| n.instance.as_ref())
+                            .map(|inst| self.component_name(inst.component))
+                            .unwrap_or_else(|| "?".to_string());
+                        panel = panel
+                            .child(div().text_xs().text_color(rgb(0xc084fc)).child(format!(
+                                "◈ Inside {comp_name} instance — edits are overrides"
+                            )))
+                            .child(
+                                self.segmented(
+                                    "back-to-instance".to_string(),
+                                    "← Back to instance",
+                                    false,
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.flush_active_field();
+                                        this.selection = vec![owner];
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(self.render_override_list(owner, cx))
+                            .child(self.render_override_targets(owner, cx));
+                    }
+                    if node.instance.is_some() {
+                        panel = panel.child(self.section_label(
+                            "Nested instance: override its children, not the instance itself",
+                        ));
+                    }
+                } else if let Some(inst) = &node.instance {
+                    let comp_name = self.component_name(inst.component);
                     panel = panel
                         .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
                             "◈ Instance of {comp_name} · {} override(s)",
                             inst.overrides.len()
                         )))
-                        .child(
-                            self.segmented("edit-master".to_string(), "Edit master", false, true)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.enter_master(inst_component, inst_variant, cx);
-                                })),
-                        );
-                } else if node.kind == NodeKind::Frame && !self.doc.is_cache_descendant(sel) {
+                        .child(self.render_instance_actions(
+                            inst.component,
+                            inst.variant,
+                            inst.overrides.len(),
+                            cx,
+                        ))
+                        .child(self.render_override_list(sel, cx))
+                        .child(self.render_override_targets(sel, cx));
+                } else if node.kind == NodeKind::Frame {
                     panel = panel.child(self.action_button(
                         "Create component",
                         ActionKind::CreateComponent,
                         cx,
                     ));
                 }
-                if !self.doc.components.is_empty() {
+                if !is_cache && !self.doc.components.is_empty() {
                     panel = panel
                         .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
                             "{} component(s) in document",
@@ -582,8 +847,20 @@ impl CraftApp {
                             })),
                         );
                 }
-                if node.kind == NodeKind::Text {
+                if node.kind == NodeKind::Text && node.instance.is_none() {
                     panel = panel.child(self.labeled_field("Text", FieldId::Text, cx));
+                    if is_cache && self.cache_field_overridden(OverrideKind::Text) {
+                        panel =
+                            panel.child(self.override_reset_row(OverrideKind::Text, "Text", cx));
+                    }
+                    panel = panel.child(self.labeled_field("Font", FieldId::FontSize, cx));
+                    if is_cache && self.cache_field_overridden(OverrideKind::FontSize) {
+                        panel = panel.child(self.override_reset_row(
+                            OverrideKind::FontSize,
+                            "Font size",
+                            cx,
+                        ));
+                    }
                 }
                 // Fill swatches + hex field.
                 let mut swatches = div().flex().flex_row().gap_2();
@@ -601,11 +878,18 @@ impl CraftApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.flush_active_field();
                                 if let Some(sel) = this.single_selection() {
-                                    if this.doc.is_instance(sel)
-                                        || this.doc.is_cache_descendant(sel)
-                                    {
+                                    if this.doc.is_cache_descendant(sel) {
+                                        // Fill override (§7.1); a
+                                        // nested-instance boundary
+                                        // refuses in the doc API.
+                                        this.apply_cache_override(
+                                            OverrideValue::Fill(color),
+                                            &format!("Fill {}", color.to_hex()),
+                                        );
+                                    } else if this.doc.is_instance(sel) {
                                         this.status =
-                                            "Fill inside a component is master intent".to_string();
+                                            "Instance root fill is master intent (override a descendant)"
+                                                .to_string();
                                     } else {
                                         this.history.commit(&this.doc);
                                         this.doc.set_fill(sel, color);
@@ -621,11 +905,20 @@ impl CraftApp {
                         div()
                             .text_xs()
                             .text_color(rgb(TEXT_MUTED))
-                            .child("Fill".to_string()),
+                            .child(if is_cache {
+                                "Fill (override)".to_string()
+                            } else {
+                                "Fill".to_string()
+                            }),
                     )
                     .child(swatches)
-                    .child(self.labeled_field("#", FieldId::Hex, cx))
-                    .child(self.action_button("Delete", ActionKind::Delete, cx));
+                    .child(self.labeled_field("#", FieldId::Hex, cx));
+                if is_cache && self.cache_field_overridden(OverrideKind::Fill) {
+                    panel = panel.child(self.override_reset_row(OverrideKind::Fill, "Fill", cx));
+                }
+                if !is_cache {
+                    panel = panel.child(self.action_button("Delete", ActionKind::Delete, cx));
+                }
             }
             None => {
                 if self.selection.len() > 1 {

@@ -475,4 +475,201 @@ impl CraftApp {
         window.focus(&focus, cx);
         cx.notify();
     }
+    // -- Overrides / detach / swap (RFC 0002 §7/§9, PR32) -----------
+    // Every action: snapshot first, one history entry on commit,
+    // none on unchanged/refused; selection is reconciled to nodes
+    // that still exist after re-expansion (cache ids survive by
+    // semantic identity, §6.3, except across swap/detach where the
+    // instance node itself is the stable selection).
+
+    /// Whether the single canvas selection is a cache node whose
+    /// `(path, kind)` currently carries an override (Properties
+    /// "overridden" affordance + per-field reset).
+    pub(crate) fn cache_field_overridden(&self, kind: OverrideKind) -> bool {
+        let Some(sel) = self.single_selection() else {
+            return false;
+        };
+        let Some((owner, path)) = self.doc.cache_override_path(sel) else {
+            return false;
+        };
+        self.doc.override_value(owner, &path, kind).is_some()
+    }
+
+    /// Apply one override value to the selected cache node through
+    /// the doc API. Returns true when committed or unchanged (the
+    /// field may deactivate), false when refused (field keeps its
+    /// buffer, like other invalid commits).
+    pub(crate) fn apply_cache_override(&mut self, value: OverrideValue, label: &str) -> bool {
+        let Some(sel) = self.single_selection() else {
+            return false;
+        };
+        let Some((owner, path)) = self.doc.cache_override_path(sel) else {
+            self.status = "Select a node inside an instance to override it".to_string();
+            return false;
+        };
+        let snapshot = self.doc.clone();
+        match self.doc.set_override(owner, &path, value) {
+            SetOverrideOutcome::Set => {
+                self.history.push_snapshot(snapshot);
+                self.prune_selection();
+                self.status = format!("Override set: {label}");
+                true
+            }
+            SetOverrideOutcome::Unchanged => {
+                self.status = "Unchanged".to_string();
+                true
+            }
+            SetOverrideOutcome::Refused => {
+                self.status = "Override refused: not overridable here, or component caps exceeded"
+                    .to_string();
+                false
+            }
+        }
+    }
+
+    /// Per-field reset for the selected cache node (§7.4).
+    pub(crate) fn reset_cache_override(&mut self, kind: OverrideKind, cx: &mut Context<Self>) {
+        self.flush_active_field();
+        let Some(sel) = self.single_selection() else {
+            return;
+        };
+        let Some((owner, path)) = self.doc.cache_override_path(sel) else {
+            return;
+        };
+        let snapshot = self.doc.clone();
+        if self.doc.reset_override(owner, &path, kind) {
+            self.history.push_snapshot(snapshot);
+            self.prune_selection();
+            self.status = format!("Override reset: {kind:?} follows master again");
+        } else {
+            self.status = "No such override to reset".to_string();
+        }
+        cx.notify();
+    }
+
+    /// Reset one stored override addressed by path (Properties
+    /// override list on the instance / cache selection).
+    pub(crate) fn reset_override_at(
+        &mut self,
+        owner: u64,
+        path: Vec<OverrideSegment>,
+        kind: OverrideKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_active_field();
+        let snapshot = self.doc.clone();
+        if self.doc.reset_override(owner, &path, kind) {
+            self.history.push_snapshot(snapshot);
+            self.prune_selection();
+            self.status = format!("Override reset: {kind:?} follows master again");
+        } else {
+            self.status = "No such override to reset".to_string();
+        }
+        cx.notify();
+    }
+
+    /// Reset every override on the selected instance (or on the
+    /// owner of the selected cache node), §13.
+    pub(crate) fn reset_all_overrides_selection(&mut self, cx: &mut Context<Self>) {
+        self.flush_active_field();
+        let Some(owner) = self.selected_instance_owner() else {
+            self.status = "Select an instance to reset its overrides".to_string();
+            cx.notify();
+            return;
+        };
+        let snapshot = self.doc.clone();
+        let dropped = self.doc.reset_all_overrides(owner);
+        if dropped > 0 {
+            self.history.push_snapshot(snapshot);
+            self.prune_selection();
+            self.status = format!("Reset {dropped} override(s) — instance follows master");
+        } else {
+            self.status = "No overrides to reset".to_string();
+        }
+        cx.notify();
+    }
+
+    /// Detach the selected instance into a plain frame (§9.3),
+    /// baking overrides into authored children.
+    pub(crate) fn detach_selection(&mut self, cx: &mut Context<Self>) {
+        self.flush_active_field();
+        let Some(owner) = self.selected_instance_owner() else {
+            self.status = "Select an instance to detach".to_string();
+            cx.notify();
+            return;
+        };
+        let snapshot = self.doc.clone();
+        if self.doc.detach_instance(owner) && self.relayout(cx) {
+            self.history.push_snapshot(snapshot);
+            self.selection = vec![owner];
+            self.status = "Instance detached — plain frame, appearance preserved".to_string();
+        } else {
+            self.doc = snapshot;
+            self.status = "Detach refused: component caps or id allocator".to_string();
+        }
+        cx.notify();
+    }
+
+    /// Swap the selected instance to another component (§7.5):
+    /// overrides drop, count surfaced in the status line.
+    pub(crate) fn swap_selection_component(&mut self, component: u64, cx: &mut Context<Self>) {
+        self.flush_active_field();
+        let Some(owner) = self.selected_instance_owner() else {
+            self.status = "Select an instance to swap".to_string();
+            cx.notify();
+            return;
+        };
+        let snapshot = self.doc.clone();
+        match self.doc.swap_component(owner, component) {
+            SwapComponentOutcome::Swapped { dropped } => {
+                if self.relayout(cx) {
+                    self.history.push_snapshot(snapshot);
+                    self.selection = vec![owner];
+                    self.status = format!(
+                        "Swapped to {}{}",
+                        self.component_name(component),
+                        if dropped > 0 {
+                            format!(" — {dropped} override(s) dropped")
+                        } else {
+                            String::new()
+                        }
+                    );
+                } else {
+                    self.doc = snapshot;
+                    self.status = "Swap refused: resolve failed".to_string();
+                }
+            }
+            SwapComponentOutcome::Unchanged => {
+                self.status = "Already an instance of that component".to_string();
+            }
+            SwapComponentOutcome::Refused => {
+                self.status = "Swap refused: component caps or unknown component".to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    /// The authored canvas instance the current single selection
+    /// belongs to: itself when an instance is selected, its
+    /// outermost owner when a cache node is selected.
+    pub(crate) fn selected_instance_owner(&self) -> Option<u64> {
+        let sel = self.single_selection()?;
+        if self.doc.is_instance(sel) && !self.doc.is_cache_descendant(sel) {
+            return Some(sel);
+        }
+        self.doc.outermost_instance_ancestor(sel)
+    }
+
+    /// Select a cache node of an instance (Properties target list):
+    /// enters instance context without touching the document.
+    pub(crate) fn select_cache_node(&mut self, cache_id: u64, cx: &mut Context<Self>) {
+        self.flush_active_field();
+        if self.doc.is_cache_descendant(cache_id) {
+            self.selection = vec![cache_id];
+            self.status =
+                "Inside instance — edit fields to set overrides, Esc/click outside to leave"
+                    .to_string();
+        }
+        cx.notify();
+    }
 }

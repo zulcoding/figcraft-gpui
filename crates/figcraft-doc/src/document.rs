@@ -769,6 +769,47 @@ impl Document {
         }
     }
 
+    /// Set a text node's font size transactionally, like
+    /// [`Document::set_text`]: domain (0, 1e6] (the override domain,
+    /// RFC 0002 §7.1), instance/cache targets refused, and on a
+    /// component document the tentative document is validated
+    /// against the §6.2 caps before commit. Cache text font size
+    /// is edited through a FontSize override instead (PR32).
+    pub fn set_font_size(&mut self, id: u64, font_size: f32) -> bool {
+        if !font_size.is_finite() || font_size <= 0.0 || font_size > 1e6 {
+            return false;
+        }
+        if self.is_instance(id) || self.is_cache_descendant(id) {
+            return false;
+        }
+        let Some(node) = self.find(id) else {
+            return false;
+        };
+        if node.kind != crate::NodeKind::Text {
+            return false;
+        }
+        if node.font_size == font_size {
+            return true;
+        }
+        if self.has_components() {
+            let mut candidate = self.clone();
+            let Some(n) = candidate.find_mut(id) else {
+                return false;
+            };
+            n.font_size = font_size;
+            if crate::components::validate_component_document(&candidate).is_err() {
+                return false;
+            }
+            *self = candidate;
+            true
+        } else if let Some(n) = self.find_mut(id) {
+            n.font_size = font_size;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Topmost node at a document-space point, or `None`.
     /// Later siblings are on top; children are on top of their frame.
     /// Hit-testing respects frame clipping: a child spilling outside an

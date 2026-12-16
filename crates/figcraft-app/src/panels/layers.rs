@@ -16,6 +16,19 @@ impl CraftApp {
             } else {
                 self.selection.contains(&id)
             };
+            // §13 override dot: cache node carrying any override.
+            let overridden = !self.in_master()
+                && self
+                    .doc
+                    .cache_override_path(id)
+                    .map(|(owner, path)| {
+                        self.doc
+                            .find(owner)
+                            .and_then(|n| n.instance.as_ref())
+                            .map(|inst| inst.overrides.iter().any(|ov| ov.path == path))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
             let kind_bg = match node.kind {
                 NodeKind::Frame => rgb(0x52525b),
                 NodeKind::Rectangle => rgb(0x3b82f6),
@@ -58,6 +71,14 @@ impl CraftApp {
                         .truncate()
                         .child(node.name.clone()),
                 )
+                .children(overridden.then(|| {
+                    div()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded_md()
+                        .bg(rgb(0xa855f7))
+                        .flex_shrink_0()
+                }))
                 .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                     // Commit/revert any Properties edit before the
                     // selection (its target) changes underneath it.
@@ -79,21 +100,18 @@ impl CraftApp {
                         cx.notify();
                         return;
                     }
-                    // §9: cache rows are read-only expansion; clicking
-                    // one selects its instance, double-clicking enters
-                    // master-edit.
+                    // §9/§13: clicking a cache row selects its
+                    // instance; double-clicking enters instance
+                    // context and selects the cache node itself for
+                    // override editing (PR32).
                     let outermost = this.doc.outermost_instance_ancestor(id);
                     let select_id = outermost.unwrap_or(id);
-                    if ev.click_count() == 2 {
-                        if let Some(instance_id) = outermost {
-                            if let Some(inst) =
-                                this.doc.find(instance_id).and_then(|n| n.instance.clone())
-                            {
-                                this.selection = vec![instance_id];
-                                this.enter_master(inst.component, inst.variant, cx);
-                                return;
-                            }
-                        }
+                    if ev.click_count() == 2 && outermost.is_some() {
+                        this.selection = vec![id];
+                        this.status =
+                            "Inside instance — edit Properties fields to set overrides".to_string();
+                        cx.notify();
+                        return;
                     }
                     if ev.modifiers().shift {
                         if this.selection.contains(&select_id) {

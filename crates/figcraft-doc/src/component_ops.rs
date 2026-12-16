@@ -2220,14 +2220,12 @@ impl Document {
         if !override_eligible(target, &value) {
             return SetOverrideOutcome::Refused;
         }
-        if let Some(existing) = inst
+        if inst
             .overrides
             .iter()
-            .find(|ov| ov.path == path && ov.value.kind() == value.kind())
+            .any(|ov| ov.path == path && ov.value == value)
         {
-            if existing.value == value {
-                return SetOverrideOutcome::Unchanged;
-            }
+            return SetOverrideOutcome::Unchanged;
         }
         let backup = self.clone();
         if let Some(node) = self.find_mut(instance_id) {
