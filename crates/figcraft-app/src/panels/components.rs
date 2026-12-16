@@ -75,7 +75,10 @@ impl CraftApp {
                     .child("Exit master edit to insert, rename, or delete.".to_string()),
             );
         }
-        let renaming = if self.active_field == Some(FieldId::ComponentName) {
+        // In master mode the banner owns the rename field for the
+        // current component; rendering it here too would duplicate
+        // the element id and focus handle in one frame.
+        let renaming = if !self.in_master() && self.active_field == Some(FieldId::ComponentName) {
             self.fields[FieldId::ComponentName.idx()].target
         } else {
             None

@@ -2148,3 +2148,53 @@ fn master_canvas_drag_create_delete_ui(cx: &mut TestAppContext) {
         assert_eq!(app.history.undo_depth(), 3);
     });
 }
+
+#[gpui::test]
+fn master_reparent_into_frame_skips_descendant_and_rename_field_single_owner(
+    cx: &mut TestAppContext,
+) {
+    // Gemini pre-push P1/P2 regressions.
+    let (doc, frame, _label) = component_doc();
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let comp = app.doc.components[0].id;
+        let variant = app.doc.components[0].default_variant;
+        let root = app.doc.components[0].variants[0].root.id;
+        // Master tree: root > label, A > SubA, B (sibling of A).
+        let (_, a) =
+            app.doc
+                .master_add_child(comp, variant, root, NodeKind::Frame, 8.0, 8.0, 60.0, 30.0);
+        let a = a.unwrap();
+        let (_, sub_a) =
+            app.doc
+                .master_add_child(comp, variant, a, NodeKind::Frame, 4.0, 4.0, 20.0, 10.0);
+        let _sub_a = sub_a.unwrap();
+        let (_, b) =
+            app.doc
+                .master_add_child(comp, variant, root, NodeKind::Frame, 80.0, 8.0, 60.0, 30.0);
+        let b = b.unwrap();
+
+        app.enter_master(comp, variant, cx);
+        assert!(app.picker_open, "picker stays open in master mode");
+        // Rename from the banner: the picker must not also render the
+        // ComponentName field (duplicate id/focus) — render gate is
+        // `!in_master()`; state side: exactly one active field.
+        app.activate_component_rename(comp, window, cx);
+        assert_eq!(app.active_field, Some(FieldId::ComponentName));
+        assert!(app.in_master());
+        app.field_key_down(FieldId::ComponentName, &key("escape"), window, cx);
+        assert_eq!(app.active_field, None);
+        assert!(app.in_master(), "Esc cancels rename, stays in master");
+
+        // Move A into a frame: SubA (descendant) must be skipped in
+        // favour of sibling B, one undo step.
+        app.master_selection = vec![a];
+        let depth = app.history.undo_depth();
+        app.reparent_selection_into_frame(cx);
+        assert_eq!(app.master_parent_id(a), Some(b));
+        assert_eq!(app.history.undo_depth(), depth + 1);
+    });
+}

@@ -844,13 +844,14 @@ impl CraftApp {
         if self.in_master() {
             // Nearest usable plain frame in the master tree.
             let nodes = self.master_authored_nodes();
-            let roots = self.master_selection.clone();
+            let roots = self.master_top_level_selection();
             let target = nodes
                 .iter()
                 .find(|n| {
                     n.kind == NodeKind::Frame
                         && n.instance.is_none()
                         && !roots.contains(&n.id)
+                        && !roots.iter().any(|&r| self.master_is_descendant(r, n.id))
                         && !roots
                             .iter()
                             .all(|&r| self.master_parent_id(r) == Some(n.id))
@@ -1295,10 +1296,10 @@ impl CraftApp {
             self.prune_selection();
             self.status = "Undo".to_string();
             // §9.1 reconciliation: exit master if its target vanished.
-            let status = self.status.clone();
             self.reconcile_editor_state();
-            if self.status == status {
-                self.relayout(cx);
+            let reconciled = self.status.clone();
+            if self.relayout(cx) {
+                self.status = reconciled;
             }
         } else {
             self.status = "Nothing to undo".to_string();
@@ -1316,10 +1317,11 @@ impl CraftApp {
         if self.history.redo(&mut self.doc) {
             self.prune_selection();
             self.status = "Redo".to_string();
-            let status = self.status.clone();
+            // §9.1 reconciliation: exit master if its target vanished.
             self.reconcile_editor_state();
-            if self.status == status {
-                self.relayout(cx);
+            let reconciled = self.status.clone();
+            if self.relayout(cx) {
+                self.status = reconciled;
             }
         } else {
             self.status = "Nothing to redo".to_string();

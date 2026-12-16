@@ -629,6 +629,11 @@ impl Document {
         {
             return MasterEditOutcome::Refused;
         }
+        // Zero-delta handle click / drag back to origin: no-op, and
+        // never rewrite authored x/y with preview coordinates.
+        if target == orig {
+            return MasterEditOutcome::Unchanged;
+        }
         let parent_auto = find_component(&self.components, component)
             .and_then(|d| find_variant(d, variant))
             .and_then(|v| parent_tree(&v.root, id))
@@ -1096,7 +1101,9 @@ impl Document {
                 return None;
             }
             let dest_auto = dest.layout.is_some();
-            if parent_tree(root, id).map(|p| p.id) == Some(dest_id) && !dest_auto {
+            if parent_tree(root, id).map(|p| p.id) == Some(dest_id)
+                && (!dest_auto || dest.children.last().map(|c| c.id) == Some(id))
+            {
                 return Some(false);
             }
             let mut node = remove_tree(root, id)?;
@@ -1365,6 +1372,11 @@ impl Document {
             node.id = *cursor;
             *cursor += 1;
             node.key = 0;
+            // A still-linked nested instance keeps its cache as-is;
+            // resolve reuses those ids instead of churning fresh ones.
+            if node.instance.is_some() {
+                return;
+            }
             for child in &mut node.children {
                 author_canvas(child, cursor);
             }
@@ -1730,8 +1742,8 @@ impl Document {
 mod tests {
     use super::*;
     use crate::{
-        Axis, AxisSizing, ComponentDef, History, Insets, InstanceRef, LayoutSizing, Override,
-        OverrideValue, Variant,
+        AxisSizing, ComponentDef, History, InstanceRef, LayoutSizing, Override, OverrideValue,
+        Variant,
     };
 
     fn authored(
@@ -2370,5 +2382,52 @@ mod master_tests {
             doc.master_reparent_node(comp, variant, root, Some(frame)),
             MasterEditOutcome::Refused
         );
+    }
+
+    #[test]
+    fn master_noop_resize_and_reparent_record_no_change() {
+        // Gemini pre-push P2 regressions: zero-delta resize and
+        // reparenting the last child into its own auto-layout frame
+        // are Unchanged with zero mutation (no spurious undo step).
+        let (mut doc, comp, variant, _inst, root, icon, label) = card_doc();
+        let root_node = doc.master_node(comp, variant, root).unwrap();
+        let before = doc.clone();
+        assert_eq!(
+            doc.master_resize_node(
+                comp,
+                variant,
+                root,
+                (0.0, 0.0, root_node.w, root_node.h),
+                (0.0, 0.0, root_node.w, root_node.h),
+                None,
+                root_node.sizing,
+            ),
+            MasterEditOutcome::Unchanged
+        );
+        assert_eq!(doc, before, "zero-delta resize mutates nothing");
+
+        let layout = AutoLayout {
+            axis: Axis::Horizontal,
+            gap: 8.0,
+            padding: Insets::uniform(12.0),
+            ..Default::default()
+        };
+        assert!(doc
+            .master_set_layout(comp, variant, root, Some(layout))
+            .is_changed());
+        // Label is the last child: reparent into the same auto frame
+        // would pop and re-append at the same index.
+        let before = doc.clone();
+        assert_eq!(
+            doc.master_reparent_node(comp, variant, label, Some(root)),
+            MasterEditOutcome::Unchanged
+        );
+        assert_eq!(doc, before);
+        // Icon is not last: same-frame reparent moves it to the end.
+        assert!(doc
+            .master_reparent_node(comp, variant, icon, Some(root))
+            .is_changed());
+        let children = &doc.components[0].variants[0].root.children;
+        assert_eq!(children.last().map(|c| c.id), Some(icon));
     }
 }

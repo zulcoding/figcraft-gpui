@@ -127,6 +127,19 @@ impl CraftApp {
             .collect()
     }
 
+    /// True when `id` sits inside the authored subtree of `ancestor`
+    /// in the current master (cache children do not count).
+    pub(crate) fn master_is_descendant(&self, ancestor: u64, id: u64) -> bool {
+        let mut cur = id;
+        while let Some(parent) = self.master_parent_id(cur) {
+            if parent == ancestor {
+                return true;
+            }
+            cur = parent;
+        }
+        false
+    }
+
     pub(crate) fn master_parent_id(&self, id: u64) -> Option<u64> {
         let (component, variant) = self.master_target()?;
         let root = self
@@ -182,7 +195,11 @@ impl CraftApp {
             cx.notify();
             return;
         };
-        if self.master_target() == Some((component, variant)) {
+        if self
+            .master_stack
+            .iter()
+            .any(|f| f.component == component && f.variant == variant)
+        {
             self.status = "Already editing this master".to_string();
             cx.notify();
             return;
