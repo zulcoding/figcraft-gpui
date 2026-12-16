@@ -13,6 +13,12 @@ pub(crate) const SWATCHES: [Color; 8] = [
     Color::rgb(0x18, 0x18, 0x1b),
 ];
 
+/// Override rows built per Properties render (Sol PR32): a
+/// near-cap instance has tens of thousands of targets, so both
+/// override sections page at this size with a Show more button
+/// instead of building a control per target on every render.
+pub(crate) const OVERRIDE_PAGE_SIZE: usize = 50;
+
 impl CraftApp {
     pub(crate) fn field(
         &self,
@@ -446,44 +452,130 @@ impl CraftApp {
             )
     }
 
-    /// Override list + targets for one instance, built ONCE per
-    /// render (Sol PR32 P2): the target enumeration and the stored
-    /// overrides are shared by both sections through path indexes
-    /// (`name_by_path`, `overridden_paths`) — no repeated target
-    /// builds and no per-row list scans while editing a field.
+    /// Pagination key for one instance's override sections:
+    /// owner + component + variant, so a selection change to
+    /// another instance (or a swap under the same owner) resets
+    /// both sections to the first page at render time.
+    fn override_page_key(&self, owner: u64) -> Option<(u64, u64, u64)> {
+        let inst = self.doc.find(owner)?.instance.as_ref()?;
+        Some((owner, inst.component, inst.variant))
+    }
+
+    /// Rows to show for `owner` given its stored count: the
+    /// stored count only applies while the page key still
+    /// matches this owner/component/variant.
+    fn override_shown(&self, owner: u64, stored: usize) -> usize {
+        match self.override_page_key(owner) {
+            Some(key) if self.override_page_key == Some(key) => stored.max(OVERRIDE_PAGE_SIZE),
+            _ => OVERRIDE_PAGE_SIZE,
+        }
+    }
+
+    /// The override-target page the panel renders (Sol PR32):
+    /// at most the shown count of targets — bounded by
+    /// [`OVERRIDE_PAGE_SIZE`] until the user clicks Show more,
+    /// independent of the document cap — plus whether another
+    /// page exists (one extra target is probed, never rendered).
+    pub(crate) fn override_targets_page(&self, owner: u64) -> (Vec<OverrideTarget>, bool) {
+        let shown = self.override_shown(owner, self.override_targets_shown);
+        let mut fetched = self.doc.override_targets_limited(owner, shown + 1);
+        let has_more = fetched.len() > shown;
+        fetched.truncate(shown);
+        (fetched, has_more)
+    }
+
+    /// Stored-override rows the panel renders for `owner`,
+    /// bounded the same way as the target page.
+    pub(crate) fn override_list_limit(&self, owner: u64) -> usize {
+        self.override_shown(owner, self.override_list_shown)
+    }
+
+    /// Show more: grow one section by a page for this owner.
+    /// A stale page key (selection moved since the counts were
+    /// stored) resets the other section to its first page.
+    pub(crate) fn show_more_overrides(
+        &mut self,
+        owner: u64,
+        targets: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.override_page_key(owner) else {
+            return;
+        };
+        if self.override_page_key != Some(key) {
+            self.override_targets_shown = OVERRIDE_PAGE_SIZE;
+            self.override_list_shown = OVERRIDE_PAGE_SIZE;
+            self.override_page_key = Some(key);
+        }
+        if targets {
+            self.override_targets_shown =
+                self.override_targets_shown.max(OVERRIDE_PAGE_SIZE) + OVERRIDE_PAGE_SIZE;
+        } else {
+            self.override_list_shown =
+                self.override_list_shown.max(OVERRIDE_PAGE_SIZE) + OVERRIDE_PAGE_SIZE;
+        }
+        cx.notify();
+    }
+
+    /// Override list + targets for one instance (Sol PR32):
+    /// both sections are paginated, so the controls built per
+    /// render are bounded by the page size (plus one Show more
+    /// button each) no matter how large the instance expands.
+    /// Target enumeration is likewise limited to the page, and
+    /// override names are resolved per shown row — no
+    /// whole-instance indexes are built while editing a field.
     pub(crate) fn append_override_sections(
         &self,
         panel: Div,
         owner: u64,
         cx: &mut Context<Self>,
     ) -> Div {
-        let targets = self.doc.override_targets(owner);
+        let (targets, targets_has_more) = self.override_targets_page(owner);
         let overrides: &[Override] = self
             .doc
             .find(owner)
             .and_then(|n| n.instance.as_ref())
             .map(|inst| inst.overrides.as_slice())
             .unwrap_or(&[]);
-        let name_by_path: HashMap<&[OverrideSegment], &str> = targets
+        let list_shown = self.override_list_limit(owner).min(overrides.len());
+        let list_has_more = overrides.len() > list_shown;
+        // Dotted-marker membership for the shown targets only:
+        // scan stored overrides against the bounded page paths
+        // instead of indexing every override path.
+        let shown_paths: HashSet<&[OverrideSegment]> =
+            targets.iter().map(|t| t.path.as_slice()).collect();
+        let overridden_paths: HashSet<&[OverrideSegment]> = overrides
             .iter()
-            .map(|t| (t.path.as_slice(), t.name.as_str()))
+            .map(|ov| ov.path.as_slice())
+            .filter(|path| shown_paths.contains(path))
             .collect();
-        let overridden_paths: HashSet<&[OverrideSegment]> =
-            overrides.iter().map(|ov| ov.path.as_slice()).collect();
         panel
-            .child(self.render_override_list(owner, overrides, &name_by_path, cx))
-            .child(self.render_override_targets(&targets, &overridden_paths, cx))
+            .child(self.render_override_list(
+                owner,
+                &overrides[..list_shown],
+                overrides.len(),
+                list_has_more,
+                cx,
+            ))
+            .child(self.render_override_targets(
+                owner,
+                &targets,
+                targets_has_more,
+                &overridden_paths,
+                cx,
+            ))
     }
 
-    /// Stored overrides of an instance with per-override reset
-    /// (§13), labelled by target name + value summary. Data and
-    /// the path index are built once by
+    /// One page of stored overrides with per-override reset
+    /// (§13), labelled by target name + value summary. The
+    /// page slice and totals are computed once by
     /// [`Self::append_override_sections`].
     pub(crate) fn render_override_list(
         &self,
         owner: u64,
         overrides: &[Override],
-        name_by_path: &HashMap<&[OverrideSegment], &str>,
+        total: usize,
+        has_more: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut section = div().flex().flex_col().gap_1();
@@ -496,7 +588,10 @@ impl CraftApp {
             );
         }
         for ov in overrides {
-            let target_name = name_by_path.get(ov.path.as_slice()).copied().unwrap_or("?");
+            let target_name = self
+                .doc
+                .override_target_name(owner, &ov.path)
+                .unwrap_or("?");
             let (kind, summary) = match &ov.value {
                 OverrideValue::Text(s) => {
                     let shown: String = s.chars().take(24).collect();
@@ -543,17 +638,33 @@ impl CraftApp {
                     ),
             );
         }
+        if has_more {
+            section = section.child(
+                self.segmented(
+                    "override-list-show-more".to_string(),
+                    &format!("Show more overrides ({} of {total})", overrides.len()),
+                    false,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.show_more_overrides(owner, false, cx);
+                })),
+            );
+        }
         section
     }
 
-    /// Overridable descendants of an instance (§7.1): clicking one
-    /// selects its cache node (instance context) so the fields
-    /// above edit overrides. Indented by boundary depth, dotted
-    /// when already overridden. Targets and the overridden-path
-    /// set are built once by [`Self::append_override_sections`].
+    /// One page of overridable descendants of an instance
+    /// (§7.1): clicking one selects its cache node (instance
+    /// context) so the fields above edit overrides. Indented
+    /// by boundary depth, dotted when already overridden. The
+    /// page and the overridden-path set are built once by
+    /// [`Self::append_override_sections`].
     pub(crate) fn render_override_targets(
         &self,
+        owner: u64,
         targets: &[OverrideTarget],
+        has_more: bool,
         overridden_paths: &HashSet<&[OverrideSegment]>,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -590,6 +701,19 @@ impl CraftApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_cache_node(cache_id, cx);
                     })),
+            );
+        }
+        if has_more {
+            section = section.child(
+                self.segmented(
+                    "override-targets-show-more".to_string(),
+                    &format!("Show more targets (showing {})", targets.len()),
+                    false,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.show_more_overrides(owner, true, cx);
+                })),
             );
         }
         section
@@ -687,7 +811,12 @@ impl CraftApp {
             return;
         }
         if let Some(sel) = self.single_selection() {
-            if self.doc.is_cache_descendant(sel) {
+            if self.doc.find(sel).map(|n| n.fill) == Some(color) && !self.doc.is_instance(sel) {
+                // Already-effective colour (Sol PR32): no undo
+                // entry, and on a cache node no pinned Fill
+                // override — it keeps tracking the master.
+                self.status = "Unchanged".to_string();
+            } else if self.doc.is_cache_descendant(sel) {
                 // Fill override (§7.1); a nested-instance
                 // boundary refuses in the doc API.
                 self.apply_cache_override(

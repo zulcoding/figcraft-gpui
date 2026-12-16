@@ -3017,3 +3017,204 @@ fn cache_double_click_in_resize_handle_zone_two_clicks(cx: &mut TestAppContext) 
         app.drag = Drag::None;
     });
 }
+
+#[gpui::test]
+fn override_sections_paginate_bounded_and_reset_on_selection_change(cx: &mut TestAppContext) {
+    // Sol PR32: a large instance must not build a Properties
+    // control per override target on every render. The page the
+    // panel renders is bounded by OVERRIDE_PAGE_SIZE until Show
+    // more, and moving selection to another instance resets it.
+    use crate::panels::properties::OVERRIDE_PAGE_SIZE;
+    let mut doc = Document::new();
+    let frame = doc.create(NodeKind::Frame, 100.0, 80.0, 400.0, 400.0);
+    doc.find_mut(frame).unwrap().name = "Grid".into();
+    for i in 0..120 {
+        let x = 110.0 + (i % 10) as f32 * 30.0;
+        let y = 90.0 + (i / 10) as f32 * 30.0;
+        doc.create_child(frame, NodeKind::Rectangle, x, y, 20.0, 20.0)
+            .unwrap();
+    }
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, _window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let comp = app.doc.components[0].id;
+        app.insert_instance_of(comp, cx);
+        let second = app.selection[0];
+        assert_ne!(second, frame);
+        assert_eq!(app.doc.override_targets(frame).len(), 120);
+
+        // First render page is bounded, with more behind it.
+        let (page, has_more) = app.override_targets_page(frame);
+        assert_eq!(page.len(), OVERRIDE_PAGE_SIZE);
+        assert!(has_more);
+        assert_eq!(app.override_list_limit(frame), OVERRIDE_PAGE_SIZE);
+
+        // Show more grows by exactly one page each click.
+        app.show_more_overrides(frame, true, cx);
+        let (page, has_more) = app.override_targets_page(frame);
+        assert_eq!(page.len(), OVERRIDE_PAGE_SIZE * 2);
+        assert!(has_more);
+        app.show_more_overrides(frame, true, cx);
+        let (page, has_more) = app.override_targets_page(frame);
+        assert_eq!(page.len(), 120);
+        assert!(!has_more, "last page reports no more");
+        app.show_more_overrides(frame, false, cx);
+        assert_eq!(app.override_list_limit(frame), OVERRIDE_PAGE_SIZE * 2);
+
+        // Selection change to another instance resets both
+        // sections to the first page, however far the previous
+        // instance was expanded.
+        app.selection = vec![second];
+        let (page, has_more) = app.override_targets_page(second);
+        assert_eq!(page.len(), OVERRIDE_PAGE_SIZE);
+        assert!(has_more);
+        assert_eq!(app.override_list_limit(second), OVERRIDE_PAGE_SIZE);
+    });
+}
+
+#[gpui::test]
+fn numeric_reformat_unchanged_does_not_pin_layout_override(cx: &mut TestAppContext) {
+    // Sol PR32: on an unoverridden cache frame with gap 8,
+    // entering `8.0` (or padding `4.00`) is a reformat, not an
+    // edit — no Layout override, no undo entry, and a later
+    // master padding edit still reaches the instance.
+    let mut doc = Document::new();
+    let outer = doc.create(NodeKind::Frame, 100.0, 80.0, 240.0, 120.0);
+    doc.find_mut(outer).unwrap().name = "Card".into();
+    let inner = doc
+        .create_child(outer, NodeKind::Frame, 112.0, 92.0, 200.0, 80.0)
+        .unwrap();
+    doc.find_mut(inner).unwrap().name = "Stack".into();
+    let label = doc
+        .create_child(inner, NodeKind::Text, 124.0, 104.0, 80.0, 20.0)
+        .unwrap();
+    doc.set_text(label, "Hello");
+    let mut layout = AutoLayout::default();
+    layout.gap = 8.0;
+    layout.padding.left = 4.0;
+    layout.padding.right = 4.0;
+    layout.padding.top = 4.0;
+    layout.padding.bottom = 4.0;
+    assert!(doc.set_auto_layout(inner, layout));
+    assert!(doc.resolve());
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.selection = vec![outer];
+        app.create_component_selection(cx);
+        let comp = app.doc.components[0].id;
+        let variant = app.doc.components[0].default_variant;
+        let overrides = |app: &CraftApp| {
+            app.doc
+                .find(outer)
+                .unwrap()
+                .instance
+                .as_ref()
+                .unwrap()
+                .overrides
+                .len()
+        };
+        let inner_cache = app.doc.find(outer).unwrap().children[0].id;
+        let layout = app.doc.find(inner_cache).unwrap().layout.unwrap();
+        assert_eq!((layout.gap, layout.padding.left), (8.0, 4.0));
+        let depth = app.history.undo_depth();
+
+        app.select_cache_node(inner_cache, cx);
+        assert!(app.field_enabled(FieldId::Gap));
+        app.activate_field(FieldId::Gap, window, cx);
+        type_text(app, window, cx, "8.0");
+        app.field_key_down(FieldId::Gap, &key("enter"), window, cx);
+        assert_eq!(app.active_field, None);
+        assert_eq!(app.status, "Unchanged");
+        assert_eq!(overrides(app), 0, "reformat pins no Layout override");
+        assert_eq!(app.history.undo_depth(), depth, "reformat records no undo");
+
+        app.activate_field(FieldId::PadLeft, window, cx);
+        type_text(app, window, cx, "4.00");
+        app.field_key_down(FieldId::PadLeft, &key("enter"), window, cx);
+        assert_eq!(overrides(app), 0);
+        assert_eq!(app.history.undo_depth(), depth);
+
+        // Master tracking: a master padding edit reaches the
+        // instance because nothing was pinned.
+        let master_inner = app.doc.components[0].variants[0].root.children[0].id;
+        app.enter_master(comp, variant, cx);
+        assert!(app.in_master());
+        app.master_selection = vec![master_inner];
+        app.activate_field(FieldId::PadLeft, window, cx);
+        type_text(app, window, cx, "12");
+        app.field_key_down(FieldId::PadLeft, &key("enter"), window, cx);
+        app.on_key_down(&key("escape"), window, cx);
+        assert!(!app.in_master());
+        let layout = app.doc.find(outer).unwrap().children[0].layout.unwrap();
+        assert_eq!(layout.padding.left, 12.0, "instance follows master padding");
+        assert_eq!(layout.gap, 8.0);
+        assert_eq!(overrides(app), 0);
+    });
+}
+
+#[gpui::test]
+fn double_click_neighbor_cache_does_not_steal_plain_resize_handle(cx: &mut TestAppContext) {
+    // Sol PR32: the cache double-click exception applies only
+    // to cache owned by the selected instance. A plain
+    // rectangle's handle tolerance overlaps a neighboring
+    // instance's cache at (203, 84) — outside the rectangle
+    // (right edge 200), inside its top-right handle tolerance
+    // and inside the neighbor's cache child. Both clicks of
+    // the two-click sequence must capture the resize handle.
+    let mut doc = Document::new();
+    let frame = doc.create(NodeKind::Frame, 202.0, 80.0, 160.0, 48.0);
+    doc.find_mut(frame).unwrap().name = "Card".into();
+    doc.create_child(frame, NodeKind::Rectangle, 202.0, 82.0, 40.0, 20.0)
+        .unwrap();
+    let plain = doc.create(NodeKind::Rectangle, 100.0, 80.0, 100.0, 48.0);
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let cache = app.doc.find(frame).unwrap().children[0].id;
+        let rect = app.doc.find(cache).unwrap();
+        assert_eq!((rect.x, rect.y, rect.w, rect.h), (202.0, 82.0, 40.0, 20.0));
+        assert_eq!(
+            app.doc.outermost_instance_ancestor(cache),
+            Some(frame),
+            "point is in the neighboring instance's cache"
+        );
+        let before = app.doc.clone();
+        let depth = app.history.undo_depth();
+
+        app.selection = vec![plain];
+        // Click 1 captures the plain rectangle's resize handle.
+        app.canvas_mouse_down(&down(203.0, 84.0), window, cx);
+        assert!(
+            matches!(app.drag, Drag::Resize { id, .. } if id == plain),
+            "first click captures the plain handle"
+        );
+        assert_eq!(app.selection, vec![plain]);
+        app.canvas_mouse_up(&up(203.0, 84.0), window, cx);
+
+        // Click 2 must not enter the neighboring instance.
+        let mut dbl = down(203.0, 84.0);
+        dbl.click_count = 2;
+        app.canvas_mouse_down(&dbl, window, cx);
+        assert!(
+            matches!(app.drag, Drag::Resize { id, .. } if id == plain),
+            "second click still resizes, not neighbor cache entry"
+        );
+        assert_eq!(app.selection, vec![plain]);
+        app.canvas_mouse_up(&up(203.0, 84.0), window, cx);
+        assert_eq!(app.doc, before, "handle clicks mutate nothing");
+        assert_eq!(app.history.undo_depth(), depth);
+
+        // Positive control: with the owning instance selected,
+        // the same double-click still enters its cache.
+        app.selection = vec![frame];
+        app.canvas_mouse_down(&dbl, window, cx);
+        assert_eq!(app.selection, vec![cache]);
+        assert!(matches!(app.drag, Drag::None));
+        app.canvas_mouse_up(&up(203.0, 84.0), window, cx);
+    });
+}

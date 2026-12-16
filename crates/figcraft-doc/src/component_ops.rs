@@ -2125,6 +2125,17 @@ impl Document {
     /// their cache descendants are listed with the longer path.
     /// Empty for a non-instance or cache-descendant id.
     pub fn override_targets(&self, instance_id: u64) -> Vec<OverrideTarget> {
+        self.override_targets_limited(instance_id, usize::MAX)
+    }
+
+    /// First `limit` override targets, in the same order as
+    /// [`Document::override_targets`] (Sol PR32): the Properties
+    /// panel pages through a near-cap instance, so enumeration
+    /// stops once the page (plus its has-more probe) is full
+    /// instead of cloning a name/path per expanded target on
+    /// every render. Fetching `limit + 1` tells the caller
+    /// whether another page exists.
+    pub fn override_targets_limited(&self, instance_id: u64, limit: usize) -> Vec<OverrideTarget> {
         let mut out = Vec::new();
         let Some(node) = self.find(instance_id) else {
             return out;
@@ -2193,11 +2204,15 @@ impl Document {
             variant: u64,
             prefix: &[OverrideSegment],
             out: &mut Vec<OverrideTarget>,
+            limit: usize,
         ) {
-            if prefix.len() as u32 >= MAX_REF_DEPTH {
+            if out.len() >= limit || prefix.len() as u32 >= MAX_REF_DEPTH {
                 return;
             }
             for node in nodes {
+                if out.len() >= limit {
+                    return;
+                }
                 match &node.instance {
                     Some(nested) => {
                         // Boundary: the authored nested ref is the
@@ -2231,6 +2246,7 @@ impl Document {
                             next_variant,
                             &path,
                             out,
+                            limit,
                         );
                     }
                     None => {
@@ -2279,6 +2295,7 @@ impl Document {
                             variant,
                             prefix,
                             out,
+                            limit,
                         );
                     }
                 }
@@ -2293,8 +2310,23 @@ impl Document {
             owner_variant,
             &[],
             &mut out,
+            limit,
         );
         out
+    }
+
+    /// Authored name of ONE override target, borrowed (Sol
+    /// PR32): labels a shown override row without enumerating
+    /// every target to build a name index. `None` exactly where
+    /// [`Document::override_target_master`] is `None`.
+    pub fn override_target_name(&self, instance_id: u64, path: &[OverrideSegment]) -> Option<&str> {
+        if self.is_cache_descendant(instance_id) {
+            return None;
+        }
+        let inst = self.find(instance_id)?.instance.as_ref()?;
+        let (authored, _, _) =
+            resolve_override(&self.components, inst.component, inst.variant, path)?;
+        Some(authored.name.as_str())
     }
 
     /// Authored master values for ONE override target of a
@@ -3784,6 +3816,15 @@ mod master_tests {
         // Non-instance and cache ids list nothing.
         assert!(doc.override_targets(999).is_empty());
         assert!(doc.override_targets(label.cache_id).is_empty());
+        // Limited enumeration (Sol PR32 pagination) is an exact
+        // prefix of the full list, so a page + has-more probe
+        // never reorders or skips targets.
+        assert_eq!(doc.override_targets_limited(1, 0), []);
+        assert_eq!(doc.override_targets_limited(1, 2), targets[..2]);
+        assert_eq!(doc.override_targets_limited(1, 99), targets.clone());
+        assert_eq!(doc.override_target_name(1, &label.path), Some("Label"));
+        assert_eq!(doc.override_target_name(1, &[seg(100, 999)]), None);
+        assert_eq!(doc.override_target_name(999, &label.path), None);
     }
 
     #[test]

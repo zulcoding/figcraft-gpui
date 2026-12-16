@@ -356,6 +356,18 @@ pub(crate) struct CraftApp {
     pub(crate) picker_open: bool,
     /// Component awaiting the detach-all-or-cancel choice (D5).
     pub(crate) pending_delete_component: Option<u64>,
+    /// Properties override pagination (Sol PR32): the
+    /// `(owner, component, variant)` the shown counts below
+    /// belong to. A different selection owner — or a swap to
+    /// another component/variant under the same owner — does
+    /// not match, so rendering falls back to the first page
+    /// without every selection site having to reset it.
+    pub(crate) override_page_key: Option<(u64, u64, u64)>,
+    /// Override target rows shown for `override_page_key`
+    /// (0 = first page; grows only via Show more).
+    pub(crate) override_targets_shown: usize,
+    /// Stored-override rows shown for `override_page_key`.
+    pub(crate) override_list_shown: usize,
 }
 
 /// GPUI-backed text measurer (RFC §7): shaped line width with the
@@ -493,6 +505,9 @@ impl CraftApp {
             master_selection: Vec::new(),
             picker_open: true,
             pending_delete_component: None,
+            override_page_key: None,
+            override_targets_shown: 0,
+            override_list_shown: 0,
         }
     }
 
@@ -1232,7 +1247,16 @@ impl CraftApp {
         let Some(mut layout) = self.doc.find(sel).and_then(|n| n.layout) else {
             return;
         };
+        let current = layout;
         edit(&mut layout);
+        if layout == current {
+            // Clicking the already-active direction/align (Sol
+            // PR32): no history, and on a cache frame no pinned
+            // Layout override for an unchanged effective value.
+            self.status = "Unchanged".to_string();
+            cx.notify();
+            return;
+        }
         if self.doc.is_cache_descendant(sel) {
             // Layout override (§7.1): whole AutoLayout value on the
             // owning instance; nested-instance boundaries refuse in
@@ -2016,6 +2040,23 @@ impl CraftApp {
                 return true;
             }
         };
+        // Parsed-vs-effective, not raw-string, equality (Sol
+        // PR32): reformatting an unchanged value (`8` -> `8.0`,
+        // `16` -> `16.0`, hex case) must not pin an override or
+        // record undo — the instance keeps tracking the master.
+        // An already-pinned override with this same effective
+        // value is left in place, also with no history.
+        let unchanged = self.doc.find(sel).is_some_and(|node| match &value {
+            OverrideValue::Text(s) => node.text == *s,
+            OverrideValue::Fill(c) => node.fill == *c,
+            OverrideValue::FontSize(v) => node.font_size == *v,
+            OverrideValue::Layout(l) => node.layout == Some(*l),
+        });
+        if unchanged {
+            self.deactivate_field(id);
+            self.status = "Unchanged".to_string();
+            return true;
+        }
         let label = format!("{id:?} override");
         if self.apply_cache_override(value, &label) {
             self.deactivate_field(id);

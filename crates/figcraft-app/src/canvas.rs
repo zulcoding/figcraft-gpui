@@ -103,10 +103,16 @@ impl CraftApp {
                 // in the handle zone still resize, and a
                 // double-click on the instance's own frame/padding
                 // (no cache owner) still hits the handle first.
+                // The exception is ONLY for cache owned by the
+                // selected instance itself: a neighboring
+                // instance's cache overlapping a plain node's
+                // handle tolerance must not steal its resize.
                 let raw_hit = self.doc.hit_test(wx, wy);
                 let cache_double_click = ev.click_count >= 2
-                    && raw_hit
-                        .is_some_and(|hit| self.doc.outermost_instance_ancestor(hit).is_some());
+                    && self.selection.len() == 1
+                    && raw_hit.is_some_and(|hit| {
+                        self.doc.outermost_instance_ancestor(hit) == Some(self.selection[0])
+                    });
                 // Resize handle next (single selection only).
                 // Cache nodes have no resize handles (§9: geometry is
                 // master intent).
