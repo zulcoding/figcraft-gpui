@@ -4624,6 +4624,17 @@ fn variant_list_window_bounded_paged_and_reset_on_selection(cx: &mut TestAppCont
         ];
         let window = app.variant_list_window(frame, comp, current);
         assert_ne!(window.rows[0].pairs, window.rows[1].pairs);
+
+        // Value selectors page (Sol PR33 turn 4 P2): the
+        // 21st value is reachable, per-axis pages are
+        // independent, deep raw pages clamp.
+        assert_eq!(app.value_page_window("A", 21), (0, 0, 20, true));
+        app.step_value_page("A".to_string(), true, 0, cx);
+        assert_eq!(app.value_page_window("A", 21), (1, 20, 21, false));
+        assert_eq!(app.value_page_window("B", 21), (0, 0, 20, true));
+        app.axis_value_pages.push(("B".to_string(), 99));
+        assert_eq!(app.value_page_window("B", 21), (1, 20, 21, false));
+        assert_eq!(app.value_page_window("A", 0), (0, 0, 0, false));
         assert_eq!(window.rows[0].pairs[0].1, "x, B: y");
         assert_eq!(window.rows[1].pairs[1].1, "y, B: z");
 
@@ -4652,5 +4663,16 @@ fn variant_list_window_bounded_paged_and_reset_on_selection(cx: &mut TestAppCont
         assert_eq!(window.rows[0].pairs[0].0, "A");
         assert_eq!(window.rows[1].pairs[0].0, "A");
         assert_ne!(window.rows[0].pairs, window.rows[1].pairs);
+
+        // Value selectors page (Sol PR33 turn 4 P2): the
+        // 21st value is reachable, per-axis pages are
+        // independent, deep raw pages clamp.
+        assert_eq!(app.value_page_window("A", 21), (0, 0, 20, true));
+        app.step_value_page("A".to_string(), true, 0, cx);
+        assert_eq!(app.value_page_window("A", 21), (1, 20, 21, false));
+        assert_eq!(app.value_page_window("B", 21), (0, 0, 20, true));
+        app.axis_value_pages.push(("B".to_string(), 99));
+        assert_eq!(app.value_page_window("B", 21), (1, 20, 21, false));
+        assert_eq!(app.value_page_window("A", 0), (0, 0, 0, false));
     });
 }

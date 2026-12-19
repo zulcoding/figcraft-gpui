@@ -584,6 +584,7 @@ impl CraftApp {
             self.variant_page_key = variant_key;
             self.variant_page_idx = 0;
             self.axis_page_idx = 0;
+            self.axis_value_pages.clear();
         }
     }
 
@@ -1111,17 +1112,31 @@ impl CraftApp {
                 // Axis declaration order, not stored prop order:
                 // reversed storage rendered identical rows for
                 // distinct combos (Sol PR33 turn 3 P2).
-                pairs: def
-                    .axes
-                    .iter()
-                    .filter_map(|axis| v.props.iter().find(|(name, _)| name == &axis.name).cloned())
-                    .chain(
-                        v.props
-                            .iter()
-                            .filter(|(name, _)| def.axes.iter().all(|axis| &axis.name != name))
-                            .cloned(),
-                    )
-                    .collect(),
+                pairs: {
+                    // Indexed lookup: ordering is linear in
+                    // axes+props per row, not quadratic.
+                    let by_name: std::collections::HashMap<&str, &str> = v
+                        .props
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str()))
+                        .collect();
+                    let declared: std::collections::HashSet<&str> =
+                        def.axes.iter().map(|axis| axis.name.as_str()).collect();
+                    def.axes
+                        .iter()
+                        .filter_map(|axis| {
+                            by_name
+                                .get(axis.name.as_str())
+                                .map(|value| (axis.name.clone(), value.to_string()))
+                        })
+                        .chain(
+                            v.props
+                                .iter()
+                                .filter(|(name, _)| !declared.contains(name.as_str()))
+                                .cloned(),
+                        )
+                        .collect()
+                },
                 is_current: v.id == current,
                 is_default: v.id == def.default_variant,
             })
@@ -1163,6 +1178,51 @@ impl CraftApp {
         } else {
             effective_page.saturating_sub(1)
         };
+        cx.notify();
+    }
+
+    /// Effective value-selector page window for one axis.
+    pub(crate) fn value_page_window(
+        &self,
+        axis: &str,
+        total_values: usize,
+    ) -> (usize, usize, usize, bool) {
+        if total_values == 0 {
+            return (0, 0, 0, false);
+        }
+        let raw = self
+            .axis_value_pages
+            .iter()
+            .find(|(name, _)| name == axis)
+            .map(|(_, page)| *page)
+            .unwrap_or(0);
+        let page = raw.min((total_values - 1) / VARIANT_PAGE_SIZE);
+        let start = page * VARIANT_PAGE_SIZE;
+        let end = (start + VARIANT_PAGE_SIZE).min(total_values);
+        (page, start, end, end < total_values)
+    }
+
+    pub(crate) fn step_value_page(
+        &mut self,
+        axis: String,
+        forward: bool,
+        effective_page: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let page = if forward {
+            effective_page.saturating_add(1)
+        } else {
+            effective_page.saturating_sub(1)
+        };
+        if let Some(entry) = self
+            .axis_value_pages
+            .iter_mut()
+            .find(|(name, _)| name == &axis)
+        {
+            entry.1 = page;
+        } else {
+            self.axis_value_pages.push((axis, page));
+        }
         cx.notify();
     }
 
@@ -1247,20 +1307,13 @@ impl CraftApp {
                     .iter()
                     .find(|(name, _)| name == &axis.name)
                     .map(|(_, value)| value.as_str());
-                section = section.child(self.section_label(&axis.name));
-                let mut value_indices: Vec<usize> =
-                    (0..axis.values.len().min(VARIANT_PAGE_SIZE)).collect();
-                if let Some(current_idx) = axis
-                    .values
-                    .iter()
-                    .position(|value| Some(value.as_str()) == current_value)
-                {
-                    if !value_indices.contains(&current_idx) {
-                        value_indices.push(current_idx);
-                    }
-                }
-                let shown_values = value_indices.len();
-                for value_idx in value_indices {
+                section = section.child(self.section_label(&match current_value {
+                    Some(value) => format!("{} — current: {value}", axis.name),
+                    None => axis.name.clone(),
+                }));
+                let (value_page, value_start, value_end, value_has_more) =
+                    self.value_page_window(&axis.name, axis.values.len());
+                for value_idx in value_start..value_end {
                     let value = &axis.values[value_idx];
                     let active = current_value == Some(value.as_str());
                     let btn = self.wrapped_button(
@@ -1285,12 +1338,54 @@ impl CraftApp {
                         this.add_axis_value_selection(axis_name.clone(), cx);
                     })),
                 );
-                if axis.values.len() > VARIANT_PAGE_SIZE {
-                    section =
-                        section.child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
-                            "+{} more values — switch via the variant list below",
-                            axis.values.len() - shown_values
-                        )));
+                if value_page > 0 || value_has_more {
+                    let prev = self.segmented(
+                        format!("axis-values-prev-{axis_idx}"),
+                        "← Prev values",
+                        false,
+                        value_page > 0,
+                    );
+                    let next = self.segmented(
+                        format!("axis-values-next-{axis_idx}"),
+                        "Next values →",
+                        false,
+                        value_has_more,
+                    );
+                    let axis_name_prev = axis.name.clone();
+                    let axis_name_next = axis.name.clone();
+                    section = section.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(if value_page > 0 {
+                                prev.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.step_value_page(axis_name_prev.clone(), false, value_page, cx);
+                                }))
+                            } else {
+                                prev
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(format!(
+                                        "Values {}–{} of {}",
+                                        value_start + 1,
+                                        value_end,
+                                        axis.values.len()
+                                    )),
+                            )
+                            .child(if value_has_more {
+                                next.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.step_value_page(axis_name_next.clone(), true, value_page, cx);
+                                }))
+                            } else {
+                                next
+                            }),
+                    );
                 }
             }
             if axis_page > 0 || axis_has_more {

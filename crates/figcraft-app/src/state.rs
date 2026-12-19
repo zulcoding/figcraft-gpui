@@ -413,6 +413,10 @@ pub(crate) struct CraftApp {
     /// (PR33): axes beyond the axis selector limit page
     /// instead of losing their selector/Add-value controls.
     pub(crate) axis_page_idx: usize,
+    /// Per-axis value-selector pages (axis name, page) for
+    /// `variant_page_key`: values past one page page instead
+    /// of losing their selector (Sol PR33 turn 4 P2).
+    pub(crate) axis_value_pages: Vec<(String, usize)>,
 }
 
 /// GPUI-backed text measurer (RFC §7): shaped line width with the
@@ -559,6 +563,7 @@ impl CraftApp {
             variant_page_key: None,
             variant_page_idx: 0,
             axis_page_idx: 0,
+            axis_value_pages: Vec::new(),
         }
     }
 
