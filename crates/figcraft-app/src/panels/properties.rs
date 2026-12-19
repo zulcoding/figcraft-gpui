@@ -1123,7 +1123,9 @@ impl CraftApp {
         if total_axes == 0 {
             return (0, 0, 0, false);
         }
-        let page = self.axis_page_idx.min((total_axes - 1) / AXIS_SELECTOR_LIMIT);
+        let page = self
+            .axis_page_idx
+            .min((total_axes - 1) / AXIS_SELECTOR_LIMIT);
         let start = page * AXIS_SELECTOR_LIMIT;
         let end = (start + AXIS_SELECTOR_LIMIT).min(total_axes);
         (page, start, end, end < total_axes)
@@ -1279,39 +1281,36 @@ impl CraftApp {
                     self.segmented("axis-prev".to_string(), "← Prev axes", false, axis_page > 0);
                 let next =
                     self.segmented("axis-next".to_string(), "Next axes →", false, axis_has_more);
-                section = section.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(if axis_page > 0 {
-                            prev.on_click(cx.listener(move |this, _, _, cx| {
-                                this.step_axis_page(false, axis_page, cx);
-                            }))
-                        } else {
-                            prev
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_xs()
-                                .text_color(rgb(TEXT_MUTED))
-                                .child(format!(
+                section =
+                    section.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(if axis_page > 0 {
+                                prev.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.step_axis_page(false, axis_page, cx);
+                                }))
+                            } else {
+                                prev
+                            })
+                            .child(div().flex_1().text_xs().text_color(rgb(TEXT_MUTED)).child(
+                                format!(
                                     "Axes {}–{} of {}",
                                     axis_start + 1,
                                     axis_end,
                                     def.axes.len()
-                                )),
-                        )
-                        .child(if axis_has_more {
-                            next.on_click(cx.listener(move |this, _, _, cx| {
-                                this.step_axis_page(true, axis_page, cx);
-                            }))
-                        } else {
-                            next
-                        }),
-                );
+                                ),
+                            ))
+                            .child(if axis_has_more {
+                                next.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.step_axis_page(true, axis_page, cx);
+                                }))
+                            } else {
+                                next
+                            }),
+                    );
             }
         }
         // Direct list of existing variants (paged window).
