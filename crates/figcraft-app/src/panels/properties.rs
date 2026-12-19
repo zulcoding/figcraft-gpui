@@ -276,11 +276,7 @@ impl CraftApp {
             .px_1()
             .py_1()
             .rounded_md()
-            .bg(if active {
-                rgb(ACCENT)
-            } else {
-                rgb(0x3f3f46)
-            })
+            .bg(if active { rgb(ACCENT) } else { rgb(0x3f3f46) })
             .text_color(rgb(0xffffff))
             .text_xs()
             .child(label.to_string())
@@ -1118,12 +1114,7 @@ impl CraftApp {
                 pairs: def
                     .axes
                     .iter()
-                    .filter_map(|axis| {
-                        v.props
-                            .iter()
-                            .find(|(name, _)| name == &axis.name)
-                            .cloned()
-                    })
+                    .filter_map(|axis| v.props.iter().find(|(name, _)| name == &axis.name).cloned())
                     .chain(
                         v.props
                             .iter()
