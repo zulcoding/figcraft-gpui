@@ -566,6 +566,7 @@ impl CraftApp {
         if self.variant_page_key != variant_key {
             self.variant_page_key = variant_key;
             self.variant_page_idx = 0;
+            self.axis_page_idx = 0;
         }
     }
 
@@ -1115,6 +1116,35 @@ impl CraftApp {
         }
     }
 
+    /// Effective axis-selector page window (PR33): clamps a
+    /// deep raw index to the last valid page, so every axis
+    /// (selector + Add value) stays reachable by paging.
+    pub(crate) fn axis_page_window(&self, total_axes: usize) -> (usize, usize, usize, bool) {
+        if total_axes == 0 {
+            return (0, 0, 0, false);
+        }
+        let page = self.axis_page_idx.min((total_axes - 1) / AXIS_SELECTOR_LIMIT);
+        let start = page * AXIS_SELECTOR_LIMIT;
+        let end = (start + AXIS_SELECTOR_LIMIT).min(total_axes);
+        (page, start, end, end < total_axes)
+    }
+
+    /// Prev/Next for the axis selectors, stepping from the
+    /// effective (clamped) page it was rendered with.
+    pub(crate) fn step_axis_page(
+        &mut self,
+        forward: bool,
+        effective_page: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.axis_page_idx = if forward {
+            effective_page.saturating_add(1)
+        } else {
+            effective_page.saturating_sub(1)
+        };
+        cx.notify();
+    }
+
     /// Prev/Next for the variant list, stepping from the
     /// effective (clamped) page it was rendered with. Only
     /// moves the rendered window — no document or selection
@@ -1177,12 +1207,20 @@ impl CraftApp {
         )));
         // One selector per axis, values stacked full-width so
         // long value names stay readable in the narrow panel.
-        // Rendering is bounded (AXIS_SELECTOR_LIMIT axes,
-        // VARIANT_PAGE_SIZE values per axis, current value
-        // always shown): beyond that a note points at the
-        // direct variant list, which reaches every variant.
+        // Rendering is bounded (AXIS_SELECTOR_LIMIT axes per
+        // page, VARIANT_PAGE_SIZE values per axis, current
+        // value always shown): axes page with Prev/Next so
+        // every axis keeps its selector + Add value control.
         if let Some(current) = def.variants.iter().find(|v| v.id == variant) {
-            for (axis_idx, axis) in def.axes.iter().take(AXIS_SELECTOR_LIMIT).enumerate() {
+            let (axis_page, axis_start, axis_end, axis_has_more) =
+                self.axis_page_window(def.axes.len());
+            for (axis_idx, axis) in def
+                .axes
+                .iter()
+                .enumerate()
+                .skip(axis_start)
+                .take(axis_end - axis_start)
+            {
                 let current_value = current
                     .props
                     .iter()
@@ -1236,12 +1274,44 @@ impl CraftApp {
                         )));
                 }
             }
-            if def.axes.len() > AXIS_SELECTOR_LIMIT {
-                section =
-                    section.child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(format!(
-                        "+{} more axes — switch via the variant list below",
-                        def.axes.len() - AXIS_SELECTOR_LIMIT
-                    )));
+            if axis_page > 0 || axis_has_more {
+                let prev =
+                    self.segmented("axis-prev".to_string(), "← Prev axes", false, axis_page > 0);
+                let next =
+                    self.segmented("axis-next".to_string(), "Next axes →", false, axis_has_more);
+                section = section.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(if axis_page > 0 {
+                            prev.on_click(cx.listener(move |this, _, _, cx| {
+                                this.step_axis_page(false, axis_page, cx);
+                            }))
+                        } else {
+                            prev
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(format!(
+                                    "Axes {}–{} of {}",
+                                    axis_start + 1,
+                                    axis_end,
+                                    def.axes.len()
+                                )),
+                        )
+                        .child(if axis_has_more {
+                            next.on_click(cx.listener(move |this, _, _, cx| {
+                                this.step_axis_page(true, axis_page, cx);
+                            }))
+                        } else {
+                            next
+                        }),
+                );
             }
         }
         // Direct list of existing variants (paged window).
@@ -1259,22 +1329,35 @@ impl CraftApp {
             is_default,
         } in rows
         {
-            let text = if is_default && label != "Default" {
-                format!("{label} · default")
-            } else {
-                label
-            };
-            section = section.child(
-                self.segmented(
-                    format!("variant-{row_variant}"),
-                    &short(&text),
-                    is_current,
-                    true,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.switch_selection_variant(row_variant, cx);
-                })),
-            );
+            // Full combination, wrapped: truncating sparse
+            // labels made distinct variants indistinguishable.
+            // The default marker is its own line, never part
+            // of the (possibly long) combination text.
+            let mut row = div()
+                .id(format!("variant-{row_variant}"))
+                .flex()
+                .flex_col()
+                .px_1()
+                .py_1()
+                .rounded_md()
+                .bg(if is_current {
+                    rgb(ACCENT)
+                } else {
+                    rgb(0x3f3f46)
+                })
+                .text_color(rgb(0xffffff))
+                .text_xs()
+                .child(label);
+            if is_default {
+                row = row.child(
+                    div()
+                        .text_color(rgb(TEXT_MUTED))
+                        .child("default".to_string()),
+                );
+            }
+            section = section.child(row.on_click(cx.listener(move |this, _, _, cx| {
+                this.switch_selection_variant(row_variant, cx);
+            })));
         }
         if page > 0 || has_more {
             let start = page * VARIANT_PAGE_SIZE;

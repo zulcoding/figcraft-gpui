@@ -4599,5 +4599,16 @@ fn variant_list_window_bounded_paged_and_reset_on_selection(cx: &mut TestAppCont
             0,
             "page reset after leaving the instance"
         );
+
+        // Axis selectors page instead of dropping axes past
+        // the limit (Sol PR33 P2): 9 axes -> page 2 holds the
+        // ninth axis with its Add-value control, and a deep
+        // raw index clamps to that last page.
+        assert_eq!(app.axis_page_window(9), (0, 0, 8, true));
+        app.step_axis_page(true, 0, cx);
+        assert_eq!(app.axis_page_window(9), (1, 8, 9, false));
+        app.axis_page_idx = 99;
+        assert_eq!(app.axis_page_window(9), (1, 8, 9, false));
+        assert_eq!(app.axis_page_window(0), (0, 0, 0, false));
     });
 }

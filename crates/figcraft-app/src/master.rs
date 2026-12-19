@@ -1003,7 +1003,8 @@ impl CraftApp {
     /// `Axis N` (first unused N) with values `Value 1` /
     /// `Value 2`, so the flow is immediately usable — existing
     /// variants read `Value 1`, Duplicate variant creates the
-    /// `Value 2` combination and selects it, Edit master
+    /// first unused neighboring combination and selects it,
+    /// Edit master
     /// restyles it. Renaming axes/values is not in v1 scope.
     pub(crate) fn add_axis_selection(&mut self, cx: &mut Context<Self>) {
         let Some((owner, component, _)) = self.variant_action_target(cx) else {
@@ -1034,7 +1035,7 @@ impl CraftApp {
             (AddAxisOutcome::Added, Some(snapshot)) => {
                 let status = format!(
                     "Axis '{name}' added — existing variants are 'Value 1'; \
-                     Duplicate variant creates 'Value 2'"
+                     Duplicate variant creates the first unused neighboring combination"
                 );
                 self.commit_variant_edit(owner, snapshot, status, cx);
             }

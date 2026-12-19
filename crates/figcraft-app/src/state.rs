@@ -409,6 +409,10 @@ pub(crate) struct CraftApp {
     /// (0 = first page). Prev/Next move the ONE rendered
     /// window; earlier pages are never retained.
     pub(crate) variant_page_idx: usize,
+    /// Axis-selector page index for `variant_page_key`
+    /// (PR33): axes beyond the axis selector limit page
+    /// instead of losing their selector/Add-value controls.
+    pub(crate) axis_page_idx: usize,
 }
 
 /// GPUI-backed text measurer (RFC §7): shaped line width with the
@@ -554,6 +558,7 @@ impl CraftApp {
             swap_page_idx: 0,
             variant_page_key: None,
             variant_page_idx: 0,
+            axis_page_idx: 0,
         }
     }
 
