@@ -4562,7 +4562,12 @@ fn variant_list_window_bounded_paged_and_reset_on_selection(cx: &mut TestAppCont
 
         let window = app.variant_list_window(frame, comp, current);
         assert_eq!(
-            (window.total, window.rows.len(), window.page, window.has_more),
+            (
+                window.total,
+                window.rows.len(),
+                window.page,
+                window.has_more
+            ),
             (27, VARIANT_PAGE_SIZE, 0, true)
         );
         assert!(window.rows.iter().any(|row| row.is_current));
@@ -4571,7 +4576,12 @@ fn variant_list_window_bounded_paged_and_reset_on_selection(cx: &mut TestAppCont
         app.step_variant_page(frame, comp, true, window.page, cx);
         let window = app.variant_list_window(frame, comp, current);
         assert_eq!(
-            (window.total, window.rows.len(), window.page, window.has_more),
+            (
+                window.total,
+                window.rows.len(),
+                window.page,
+                window.has_more
+            ),
             (27, 7, 1, false)
         );
 

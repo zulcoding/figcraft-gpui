@@ -1257,7 +1257,8 @@ impl CraftApp {
             label,
             is_current,
             is_default,
-        } in rows {
+        } in rows
+        {
             let text = if is_default && label != "Default" {
                 format!("{label} · default")
             } else {
