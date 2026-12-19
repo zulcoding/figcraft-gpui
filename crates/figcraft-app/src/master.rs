@@ -1087,8 +1087,8 @@ impl CraftApp {
         {
             (AddAxisValueOutcome::Added, Some(snapshot)) => {
                 let status = format!(
-                    "Value '{value}' added to {axis} — Duplicate variant \
-                     creates a variant using it"
+                    "Value '{value}' added to {axis} — no variant created yet; \
+                     Duplicate variant creates the first unused neighboring combination"
                 );
                 self.commit_variant_edit(owner, snapshot, status, cx);
             }

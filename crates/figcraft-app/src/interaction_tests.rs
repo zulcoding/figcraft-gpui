@@ -4610,5 +4610,21 @@ fn variant_list_window_bounded_paged_and_reset_on_selection(cx: &mut TestAppCont
         app.axis_page_idx = 99;
         assert_eq!(app.axis_page_window(9), (1, 8, 9, false));
         assert_eq!(app.axis_page_window(0), (0, 0, 0, false));
+
+        // Delimiter collision (Sol PR33 turn 2 P2): two sparse
+        // combos whose joined labels would be identical keep
+        // distinct structured pairs in the direct list.
+        app.doc.components[0].variants[0].props = vec![
+            ("A".to_string(), "x, B: y".to_string()),
+            ("B".to_string(), "z".to_string()),
+        ];
+        app.doc.components[0].variants[1].props = vec![
+            ("A".to_string(), "x".to_string()),
+            ("B".to_string(), "y, B: z".to_string()),
+        ];
+        let window = app.variant_list_window(frame, comp, current);
+        assert_ne!(window.rows[0].pairs, window.rows[1].pairs);
+        assert_eq!(window.rows[0].pairs[0].1, "x, B: y");
+        assert_eq!(window.rows[1].pairs[1].1, "y, B: z");
     });
 }

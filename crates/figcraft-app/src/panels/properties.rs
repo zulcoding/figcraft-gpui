@@ -53,7 +53,10 @@ pub(crate) const AXIS_SELECTOR_LIMIT: usize = 8;
 /// One row of the direct variant list (PR33).
 pub(crate) struct VariantRow {
     pub(crate) id: u64,
-    pub(crate) label: String,
+    /// Axis/value pairs, rendered one per line: joining with
+    /// ", " made distinct sparse combos collide when a value
+    /// itself contains the delimiter (Sol PR33 turn 2 P2).
+    pub(crate) pairs: Vec<(String, String)>,
     pub(crate) is_current: bool,
     pub(crate) is_default: bool,
 }
@@ -1090,18 +1093,9 @@ impl CraftApp {
             .skip(start)
             .take(VARIANT_PAGE_SIZE)
             .map(|v| {
-                let label = if v.props.is_empty() {
-                    "Default".to_string()
-                } else {
-                    v.props
-                        .iter()
-                        .map(|(axis, value)| format!("{axis}: {value}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
                 VariantRow {
                     id: v.id,
-                    label,
+                    pairs: v.props.clone(),
                     is_current: v.id == current,
                     is_default: v.id == def.default_variant,
                 }
@@ -1323,7 +1317,7 @@ impl CraftApp {
         section = section.child(self.section_label(&format!("Variants ({total})")));
         for VariantRow {
             id: row_variant,
-            label,
+            pairs,
             is_current,
             is_default,
         } in rows
@@ -1345,8 +1339,13 @@ impl CraftApp {
                     rgb(0x3f3f46)
                 })
                 .text_color(rgb(0xffffff))
-                .text_xs()
-                .child(label);
+                .text_xs();
+            if pairs.is_empty() {
+                row = row.child("Default".to_string());
+            }
+            for (axis, value) in pairs {
+                row = row.child(format!("{axis}: {value}"));
+            }
             if is_default {
                 row = row.child(
                     div()
