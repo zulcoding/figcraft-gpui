@@ -4560,29 +4560,32 @@ fn variant_list_window_bounded_paged_and_reset_on_selection(cx: &mut TestAppCont
             .unwrap()
             .variant;
 
-        let (total, rows, page, has_more) = app.variant_list_window(frame, comp, current);
+        let window = app.variant_list_window(frame, comp, current);
         assert_eq!(
-            (total, rows.len(), page, has_more),
+            (window.total, window.rows.len(), window.page, window.has_more),
             (27, VARIANT_PAGE_SIZE, 0, true)
         );
-        assert!(rows.iter().any(|(_, _, is_current, _)| *is_current));
-        assert!(rows.iter().any(|(_, _, _, is_default)| *is_default));
+        assert!(window.rows.iter().any(|row| row.is_current));
+        assert!(window.rows.iter().any(|row| row.is_default));
 
-        app.step_variant_page(frame, comp, true, page, cx);
-        let (total, rows, page, has_more) = app.variant_list_window(frame, comp, current);
-        assert_eq!((total, rows.len(), page, has_more), (27, 7, 1, false));
+        app.step_variant_page(frame, comp, true, window.page, cx);
+        let window = app.variant_list_window(frame, comp, current);
+        assert_eq!(
+            (window.total, window.rows.len(), window.page, window.has_more),
+            (27, 7, 1, false)
+        );
 
         // Rendering Properties with the deep page keeps it
         // (same owner/component), switching variant keeps it
         // too, but deselecting resets it.
         let _ = app.render_properties(cx);
-        assert_eq!(app.variant_list_window(frame, comp, current).2, 1);
+        assert_eq!(app.variant_list_window(frame, comp, current).page, 1);
         app.selection = Vec::new();
         let _ = app.render_properties(cx);
         app.selection = vec![frame];
         let _ = app.render_properties(cx);
         assert_eq!(
-            app.variant_list_window(frame, comp, current).2,
+            app.variant_list_window(frame, comp, current).page,
             0,
             "page reset after leaving the instance"
         );

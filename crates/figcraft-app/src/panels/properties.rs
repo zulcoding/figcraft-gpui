@@ -50,6 +50,24 @@ pub(crate) const VARIANT_PAGE_SIZE: usize = 20;
 /// the §7.5 escape hatch for exactly this case.
 pub(crate) const AXIS_SELECTOR_LIMIT: usize = 8;
 
+/// One row of the direct variant list (PR33).
+pub(crate) struct VariantRow {
+    pub(crate) id: u64,
+    pub(crate) label: String,
+    pub(crate) is_current: bool,
+    pub(crate) is_default: bool,
+}
+
+/// The paged direct variant-list window the panel renders
+/// (PR33): total variant count, the page's rows, the
+/// effective (clamped) page, and whether a later page exists.
+pub(crate) struct VariantListWindow {
+    pub(crate) total: usize,
+    pub(crate) rows: Vec<VariantRow>,
+    pub(crate) page: usize,
+    pub(crate) has_more: bool,
+}
+
 impl CraftApp {
     pub(crate) fn field(
         &self,
@@ -1032,9 +1050,7 @@ impl CraftApp {
     }
 
     /// The direct variant-list window the panel renders
-    /// (PR33): `(total variants, page rows, effective page,
-    /// has_more)` where each row is `(variant id, label,
-    /// is_current, is_default)`. At most [`VARIANT_PAGE_SIZE`]
+    /// (PR33). At most [`VARIANT_PAGE_SIZE`]
     /// labels are built (the page window; earlier variants are
     /// skipped by position, never cloned), and the page clamps
     /// to the last valid window if variants were removed under
@@ -1046,13 +1062,19 @@ impl CraftApp {
         owner: u64,
         component: u64,
         current: u64,
-    ) -> (usize, Vec<(u64, String, bool, bool)>, usize, bool) {
+    ) -> VariantListWindow {
+        let empty = VariantListWindow {
+            total: 0,
+            rows: Vec::new(),
+            page: 0,
+            has_more: false,
+        };
         let Some(def) = self.doc.components.iter().find(|c| c.id == component) else {
-            return (0, Vec::new(), 0, false);
+            return empty;
         };
         let total = def.variants.len();
         if total == 0 {
-            return (0, Vec::new(), 0, false);
+            return empty;
         }
         let raw_page = if self.variant_page_key == Some((owner, component)) {
             self.variant_page_idx
@@ -1061,7 +1083,7 @@ impl CraftApp {
         };
         let page = raw_page.min((total - 1) / VARIANT_PAGE_SIZE);
         let start = page * VARIANT_PAGE_SIZE;
-        let rows: Vec<(u64, String, bool, bool)> = def
+        let rows: Vec<VariantRow> = def
             .variants
             .iter()
             .skip(start)
@@ -1076,11 +1098,21 @@ impl CraftApp {
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                (v.id, label, v.id == current, v.id == def.default_variant)
+                VariantRow {
+                    id: v.id,
+                    label,
+                    is_current: v.id == current,
+                    is_default: v.id == def.default_variant,
+                }
             })
             .collect();
         let has_more = start + rows.len() < total;
-        (total, rows, page, has_more)
+        VariantListWindow {
+            total,
+            rows,
+            page,
+            has_more,
+        }
     }
 
     /// Prev/Next for the variant list, stepping from the
@@ -1213,9 +1245,19 @@ impl CraftApp {
             }
         }
         // Direct list of existing variants (paged window).
-        let (total, rows, page, has_more) = self.variant_list_window(owner, component, variant);
+        let VariantListWindow {
+            total,
+            rows,
+            page,
+            has_more,
+        } = self.variant_list_window(owner, component, variant);
         section = section.child(self.section_label(&format!("Variants ({total})")));
-        for (row_variant, label, is_current, is_default) in rows {
+        for VariantRow {
+            id: row_variant,
+            label,
+            is_current,
+            is_default,
+        } in rows {
             let text = if is_default && label != "Default" {
                 format!("{label} · default")
             } else {
