@@ -1361,26 +1361,32 @@ impl CraftApp {
                             .gap_1()
                             .child(if value_page > 0 {
                                 prev.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.step_value_page(axis_name_prev.clone(), false, value_page, cx);
+                                    this.step_value_page(
+                                        axis_name_prev.clone(),
+                                        false,
+                                        value_page,
+                                        cx,
+                                    );
                                 }))
                             } else {
                                 prev
                             })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(format!(
-                                        "Values {}–{} of {}",
-                                        value_start + 1,
-                                        value_end,
-                                        axis.values.len()
-                                    )),
-                            )
+                            .child(div().flex_1().text_xs().text_color(rgb(TEXT_MUTED)).child(
+                                format!(
+                                    "Values {}–{} of {}",
+                                    value_start + 1,
+                                    value_end,
+                                    axis.values.len()
+                                ),
+                            ))
                             .child(if value_has_more {
                                 next.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.step_value_page(axis_name_next.clone(), true, value_page, cx);
+                                    this.step_value_page(
+                                        axis_name_next.clone(),
+                                        true,
+                                        value_page,
+                                        cx,
+                                    );
                                 }))
                             } else {
                                 next
