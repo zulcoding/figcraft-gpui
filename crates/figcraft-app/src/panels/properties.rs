@@ -267,6 +267,24 @@ impl CraftApp {
             .text_xs()
             .child(label.to_string())
     }
+    /// Full-label wrapped button (PR33): long axis values
+    /// must stay distinguishable, so no truncation/fixed
+    /// height like `segmented`.
+    pub(crate) fn wrapped_button(&self, id: String, label: &str, active: bool) -> Stateful<Div> {
+        div()
+            .id(id)
+            .px_1()
+            .py_1()
+            .rounded_md()
+            .bg(if active {
+                rgb(ACCENT)
+            } else {
+                rgb(0x3f3f46)
+            })
+            .text_color(rgb(0xffffff))
+            .text_xs()
+            .child(label.to_string())
+    }
     pub(crate) fn section_label(&self, label: &str) -> Div {
         div()
             .text_xs()
@@ -1094,7 +1112,25 @@ impl CraftApp {
             .take(VARIANT_PAGE_SIZE)
             .map(|v| VariantRow {
                 id: v.id,
-                pairs: v.props.clone(),
+                // Axis declaration order, not stored prop order:
+                // reversed storage rendered identical rows for
+                // distinct combos (Sol PR33 turn 3 P2).
+                pairs: def
+                    .axes
+                    .iter()
+                    .filter_map(|axis| {
+                        v.props
+                            .iter()
+                            .find(|(name, _)| name == &axis.name)
+                            .cloned()
+                    })
+                    .chain(
+                        v.props
+                            .iter()
+                            .filter(|(name, _)| def.axes.iter().all(|axis| &axis.name != name))
+                            .cloned(),
+                    )
+                    .collect(),
                 is_current: v.id == current,
                 is_default: v.id == def.default_variant,
             })
@@ -1220,7 +1256,7 @@ impl CraftApp {
                     .iter()
                     .find(|(name, _)| name == &axis.name)
                     .map(|(_, value)| value.as_str());
-                section = section.child(self.section_label(&short(&axis.name)));
+                section = section.child(self.section_label(&axis.name));
                 let mut value_indices: Vec<usize> =
                     (0..axis.values.len().min(VARIANT_PAGE_SIZE)).collect();
                 if let Some(current_idx) = axis
@@ -1236,11 +1272,10 @@ impl CraftApp {
                 for value_idx in value_indices {
                     let value = &axis.values[value_idx];
                     let active = current_value == Some(value.as_str());
-                    let btn = self.segmented(
+                    let btn = self.wrapped_button(
                         format!("variant-axis-{axis_idx}-{value_idx}"),
-                        &short(value),
+                        value,
                         active,
-                        true,
                     );
                     let axis_name = axis.name.clone();
                     let axis_value = value.clone();
@@ -1250,11 +1285,10 @@ impl CraftApp {
                 }
                 let axis_name = axis.name.clone();
                 section = section.child(
-                    self.segmented(
+                    self.wrapped_button(
                         format!("variant-add-value-{axis_idx}"),
-                        &format!("+ Add value to {}", short(&axis.name)),
+                        &format!("+ Add value to {}", axis.name),
                         false,
-                        true,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.add_axis_value_selection(axis_name.clone(), cx);
@@ -1342,7 +1376,12 @@ impl CraftApp {
                 row = row.child("Default".to_string());
             }
             for (axis, value) in pairs {
-                row = row.child(format!("{axis}: {value}"));
+                // Name and value as separate elements: a flat
+                // "axis: value" string collides when names or
+                // values contain the delimiter.
+                row = row
+                    .child(div().text_color(rgb(TEXT_MUTED)).child(axis))
+                    .child(div().pl_2().child(value));
             }
             if is_default {
                 row = row.child(

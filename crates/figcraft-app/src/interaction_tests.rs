@@ -4626,5 +4626,31 @@ fn variant_list_window_bounded_paged_and_reset_on_selection(cx: &mut TestAppCont
         assert_ne!(window.rows[0].pairs, window.rows[1].pairs);
         assert_eq!(window.rows[0].pairs[0].1, "x, B: y");
         assert_eq!(window.rows[1].pairs[1].1, "y, B: z");
+
+        // Reverse stored order (Sol PR33 turn 3 P2): rows
+        // render in axis declaration order with name/value
+        // as separate elements, so these stay distinct.
+        app.doc.components[0].axes = vec![
+            figcraft_doc::VariantAxis {
+                name: "A".to_string(),
+                values: vec!["x: y".to_string(), "x: z".to_string()],
+            },
+            figcraft_doc::VariantAxis {
+                name: "A: x".to_string(),
+                values: vec!["z".to_string(), "y".to_string()],
+            },
+        ];
+        app.doc.components[0].variants[0].props = vec![
+            ("A".to_string(), "x: y".to_string()),
+            ("A: x".to_string(), "z".to_string()),
+        ];
+        app.doc.components[0].variants[1].props = vec![
+            ("A: x".to_string(), "y".to_string()),
+            ("A".to_string(), "x: z".to_string()),
+        ];
+        let window = app.variant_list_window(frame, comp, current);
+        assert_eq!(window.rows[0].pairs[0].0, "A");
+        assert_eq!(window.rows[1].pairs[0].0, "A");
+        assert_ne!(window.rows[0].pairs, window.rows[1].pairs);
     });
 }
