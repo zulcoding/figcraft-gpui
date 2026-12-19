@@ -21,11 +21,13 @@ use std::rc::Rc;
 
 use figcraft_doc::{
     clamp_point_to_rect, combine_clip, handle_position, hit_handle, normalize_rect, selection_bbox,
-    snap_move, Align, AutoLayout, Axis, Clipboard, Color, CrossAlign, DeleteComponentOutcome,
-    Distribute, Document, DropDestination, Handle, History, MainAlign, MasterEditOutcome, Node,
-    NodeKind, Override, OverrideKind, OverrideSegment, OverrideTarget, OverrideTargetIndex,
-    OverrideValue, Point as DocPoint, Rect, RectAxis, RectEdit, RenameComponentOutcome,
-    SetOverrideOutcome, SizeMode, SnapGuide, SwapComponentOutcome, TextMeasurer, ZOrder,
+    snap_move, AddAxisOutcome, AddAxisValueOutcome, Align, AutoLayout, Axis, Clipboard, Color,
+    CrossAlign, DeleteComponentOutcome, Distribute, Document, DropDestination,
+    DuplicateVariantOutcome, Handle, History, MainAlign, MasterEditOutcome, Node, NodeKind,
+    Override, OverrideKind, OverrideSegment, OverrideTarget, OverrideTargetIndex, OverrideValue,
+    Point as DocPoint, Rect, RectAxis, RectEdit, RemoveVariantOutcome, RenameComponentOutcome,
+    SetOverrideOutcome, SizeMode, SnapGuide, SwapComponentOutcome, SwitchVariantOutcome,
+    TextMeasurer, ZOrder,
 };
 use gpui::{
     application, assets, div, fill, init, open_window, point, prelude::*, px, quad, rgb, size, App,
