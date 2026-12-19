@@ -1092,13 +1092,11 @@ impl CraftApp {
             .iter()
             .skip(start)
             .take(VARIANT_PAGE_SIZE)
-            .map(|v| {
-                VariantRow {
-                    id: v.id,
-                    pairs: v.props.clone(),
-                    is_current: v.id == current,
-                    is_default: v.id == def.default_variant,
-                }
+            .map(|v| VariantRow {
+                id: v.id,
+                pairs: v.props.clone(),
+                is_current: v.id == current,
+                is_default: v.id == def.default_variant,
             })
             .collect();
         let has_more = start + rows.len() < total;
