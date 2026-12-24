@@ -3340,11 +3340,7 @@ mod tests {
             "outer"
         );
         // The imported B' carries the copy-time label, current B the new one.
-        let imported_b = doc
-            .components
-            .iter()
-            .find(|c| c.id == seg1.0)
-            .unwrap();
+        let imported_b = doc.components.iter().find(|c| c.id == seg1.0).unwrap();
         assert_eq!(imported_b.variants[0].root.children[0].text, "leaf");
         let json = doc.to_json().unwrap();
         assert!(
