@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::{Document, History, NodeKind};
 use proptest::prelude::*;
-use proptest::test_runner::{RngSeed, TestCaseError, TestCaseResult, TestRunner};
+use proptest::test_runner::{RngAlgorithm, RngSeed, TestCaseError, TestCaseResult, TestRunner};
 
 const SEED: u64 = 0xF16C_AAF7;
 const MAX_OPS: usize = 48;
@@ -316,11 +316,13 @@ impl Harness {
 
 #[test]
 fn history_matches_model() {
-    // Unlike proptest!, TestRunner::new uses the explicit cases and seed without
-    // reapplying environment overrides, so there is no need to mutate the test process env.
+    // Pin cases, seed, fork, timeout, and RNG algorithm against environment overrides.
     let mut runner = TestRunner::new(ProptestConfig {
         cases: 500,
         rng_seed: RngSeed::Fixed(SEED),
+        fork: false,
+        timeout: 0,
+        rng_algorithm: RngAlgorithm::ChaCha,
         // The fixed seed reproduces failures; CI need not write regression files.
         failure_persistence: None,
         ..ProptestConfig::default()
