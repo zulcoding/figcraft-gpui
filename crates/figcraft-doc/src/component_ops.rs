@@ -55,9 +55,14 @@ pub enum DeleteComponentOutcome {
 /// of overrides pruned by §7.4 revalidation inside the transaction.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MasterEditOutcome {
-    Changed { pruned: usize },
+    Changed {
+        pruned: usize,
+    },
     Unchanged,
     Refused,
+    /// Paste into a master would close a component dependency
+    /// cycle (RFC 0002 §11); document unchanged.
+    Cycle,
 }
 
 impl MasterEditOutcome {
@@ -341,7 +346,7 @@ impl Document {
 
     /// Resolved preview rects by authored id (approximate measurer;
     /// internal intent-capture for sizing/layout transitions).
-    fn master_preview_rects_with(
+    pub(crate) fn master_preview_rects_with(
         &self,
         component: u64,
         variant: u64,
@@ -1157,6 +1162,187 @@ impl Document {
             (outcome, created)
         } else {
             (outcome, None)
+        }
+    }
+
+    /// Paste a clipboard payload into a master variant under
+    /// authored frame `parent_id` (RFC 0002 §11): definition
+    /// closure is reused/imported exactly as canvas paste, pasted
+    /// authored nodes get fresh ids and fresh template keys from
+    /// the destination family allocator (never reused), nested
+    /// instances keep remapped refs/overrides with caches stripped.
+    /// Rejected atomically when the paste would create a
+    /// dependency cycle — including pasting an instance of A into
+    /// master B while A depends on B, and direct self-reference —
+    /// or break a §6.2 cap. One transaction / one undo step.
+    pub fn paste_into_master(
+        &mut self,
+        component: u64,
+        variant: u64,
+        clipboard: &crate::Clipboard,
+        parent_id: u64,
+    ) -> (MasterEditOutcome, Vec<u64>) {
+        self.paste_into_master_with(
+            component,
+            variant,
+            clipboard,
+            parent_id,
+            &ApproxTextMeasurer,
+        )
+    }
+
+    /// [`Document::paste_into_master`] with the caller's measurer
+    /// for preview geometry and the closing resolve.
+    pub fn paste_into_master_with(
+        &mut self,
+        component: u64,
+        variant: u64,
+        clipboard: &crate::Clipboard,
+        parent_id: u64,
+        measurer: &dyn TextMeasurer,
+    ) -> (MasterEditOutcome, Vec<u64>) {
+        if clipboard.is_empty() {
+            return (MasterEditOutcome::Refused, Vec::new());
+        }
+        let Some(plan) = crate::edit::plan_paste(&self.components, clipboard) else {
+            return (MasterEditOutcome::Refused, Vec::new());
+        };
+        let Some(di) = self.components.iter().position(|c| c.id == component) else {
+            return (MasterEditOutcome::Refused, Vec::new());
+        };
+        let Some(vi) = self.components[di]
+            .variants
+            .iter()
+            .position(|v| v.id == variant)
+        else {
+            return (MasterEditOutcome::Refused, Vec::new());
+        };
+        let parent_auto = {
+            let root = &self.components[di].variants[vi].root;
+            match find_tree(root, parent_id) {
+                Some(parent) if parent.kind == NodeKind::Frame && parent.instance.is_none() => {
+                    parent.layout.is_some()
+                }
+                _ => return (MasterEditOutcome::Refused, Vec::new()),
+            }
+        };
+        let rects = self.master_preview_rects_with(component, variant, measurer);
+        let Some(parent_rect) = rects.get(&parent_id).copied() else {
+            return (MasterEditOutcome::Refused, Vec::new());
+        };
+        let authored: u64 = clipboard
+            .nodes
+            .iter()
+            .map(crate::edit::authored_node_count)
+            .fold(0u64, |acc, n| acc.saturating_add(n));
+        let count = authored.saturating_add(plan.import_id_count);
+        let Some((start, end)) = self.id_reservation(count) else {
+            return (MasterEditOutcome::Refused, Vec::new());
+        };
+        let backup = self.clone();
+        self.next_id = end;
+        let mut cursor = start;
+        let Some((comp_map, variant_map)) =
+            crate::edit::apply_imports(self, clipboard, &plan, &mut cursor)
+        else {
+            *self = backup;
+            return (MasterEditOutcome::Refused, Vec::new());
+        };
+        // Prepare clones: remapped refs, stripped caches, fresh
+        // ids + fresh destination-family keys.
+        let mut clones = clipboard.nodes.clone();
+        let mut new_ids = Vec::new();
+        let mut prepared = true;
+        for clone in &mut clones {
+            if !crate::edit::remap_refs(clone, &comp_map, &variant_map) {
+                prepared = false;
+                break;
+            }
+            fn strip(node: &mut Node) {
+                if node.instance.is_some() {
+                    node.children.clear();
+                    return;
+                }
+                for child in &mut node.children {
+                    strip(child);
+                }
+            }
+            strip(clone);
+            fn rekey(node: &mut Node, next_key: &mut u64, cursor: &mut u64) -> Option<()> {
+                node.id = *cursor;
+                *cursor += 1;
+                node.key = alloc_key(next_key)?;
+                if node.instance.is_none() {
+                    for child in &mut node.children {
+                        rekey(child, next_key, cursor)?;
+                    }
+                }
+                Some(())
+            }
+            let next_key = &mut self.components[di].next_key;
+            if rekey(clone, next_key, &mut cursor).is_none() {
+                prepared = false;
+                break;
+            }
+            new_ids.push(clone.id);
+        }
+        if !prepared {
+            *self = backup;
+            return (MasterEditOutcome::Refused, Vec::new());
+        }
+        // Placement: auto parent appends to flow; freeform parent
+        // lands the payload bbox at parent + (16,16) in preview
+        // coordinates, offset intent recomputed.
+        if parent_auto {
+            for clone in &mut clones {
+                clone.offset = None;
+            }
+        } else {
+            let min_x = clones.iter().map(|n| n.x).fold(f32::MAX, f32::min);
+            let min_y = clones.iter().map(|n| n.y).fold(f32::MAX, f32::min);
+            let dx = parent_rect.0 + 16.0 - min_x;
+            let dy = parent_rect.1 + 16.0 - min_y;
+            for clone in &mut clones {
+                shift_subtree(clone, dx, dy);
+                let offset = Point {
+                    x: clone.x - parent_rect.0,
+                    y: clone.y - parent_rect.1,
+                };
+                if !offset.x.is_finite()
+                    || !offset.y.is_finite()
+                    || offset.x.abs() > 2e6
+                    || offset.y.abs() > 2e6
+                {
+                    *self = backup;
+                    return (MasterEditOutcome::Refused, Vec::new());
+                }
+                clone.offset = Some(offset);
+                let (kind, has_layout) = (clone.kind, clone.layout.is_some());
+                crate::edit::convert_sizing_for_freeform(clone, kind, has_layout);
+            }
+        }
+        {
+            let root = &mut self.components[di].variants[vi].root;
+            let Some(parent) = find_tree_mut(root, parent_id) else {
+                *self = backup;
+                return (MasterEditOutcome::Refused, Vec::new());
+            };
+            parent.children.extend(clones);
+        }
+        let pruned = self.revalidate_overrides();
+        match validate_component_document(self) {
+            Ok(_) if self.resolve_with(measurer) => {
+                self.invalidate_authored_revision();
+                (MasterEditOutcome::Changed { pruned }, new_ids)
+            }
+            Err(e) if e.contains("cycle") => {
+                *self = backup;
+                (MasterEditOutcome::Cycle, Vec::new())
+            }
+            _ => {
+                *self = backup;
+                (MasterEditOutcome::Refused, Vec::new())
+            }
         }
     }
 

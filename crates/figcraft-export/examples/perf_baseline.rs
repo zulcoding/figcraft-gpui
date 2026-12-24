@@ -11,8 +11,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use figcraft_doc::{
-    snap_move, Align, AutoLayout, Axis, AxisSizing, Document, History, Insets, LayoutSizing, Node,
-    NodeKind, Rect,
+    snap_move, Align, AutoLayout, Axis, AxisSizing, ComponentDef, Document, History, Insets,
+    InstanceRef, LayoutSizing, Node, NodeKind, Override, OverrideSegment, OverrideValue, Rect,
+    Variant,
 };
 use figcraft_export::{export_png, PngOptions};
 
@@ -300,6 +301,285 @@ fn layout_benches() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Component resolve/history benches (RFC 0002 §12, PR35)
+// ---------------------------------------------------------------------------
+
+fn master_node(id: u64, kind: NodeKind, key: u64, w: f32, h: f32) -> Node {
+    let mut n = Node::new(id, kind, format!("M{id}"), 0.0, 0.0, w, h);
+    n.key = key;
+    n
+}
+
+/// One component whose master has `master_nodes` authored nodes
+/// (auto root + rect/text children, last child a Hug label),
+/// instantiated `instances` times. Optional per-instance text
+/// override on the label.
+fn component_fixture(instances: usize, master_nodes: usize, overrides: bool) -> Document {
+    let mut children = Vec::new();
+    for i in 0..master_nodes - 1 {
+        let id = 102 + i as u64;
+        let key = 2 + i as u64;
+        if i + 2 == master_nodes {
+            let mut label = master_node(id, NodeKind::Text, key, 60.0, 20.0);
+            label.text = "Label".into();
+            label.sizing = LayoutSizing {
+                width: AxisSizing::hug(),
+                height: AxisSizing::hug(),
+            };
+            children.push(label);
+        } else {
+            children.push(master_node(id, NodeKind::Rectangle, key, 16.0, 16.0));
+        }
+    }
+    let mut root = master_node(101, NodeKind::Frame, 1, 200.0, 40.0);
+    root.layout = Some(AutoLayout {
+        axis: Axis::Horizontal,
+        gap: 4.0,
+        padding: Insets::uniform(8.0),
+        ..Default::default()
+    });
+    root.sizing = LayoutSizing {
+        width: AxisSizing::hug(),
+        height: AxisSizing::hug(),
+    };
+    root.children = children;
+    let label_key = master_nodes as u64;
+    let mut doc = Document::new();
+    doc.schema_version = 2;
+    doc.components = vec![ComponentDef {
+        id: 100,
+        name: "Bench".into(),
+        axes: Vec::new(),
+        variants: vec![Variant {
+            id: 90,
+            props: Vec::new(),
+            root,
+        }],
+        default_variant: 90,
+        next_key: label_key + 1,
+    }];
+    for i in 0..instances {
+        let mut inst = Node::new(
+            1000 + i as u64,
+            NodeKind::Frame,
+            format!("Instance {i}"),
+            (i % 50) as f32 * 220.0,
+            (i / 50) as f32 * 60.0,
+            200.0,
+            40.0,
+        );
+        inst.sizing = LayoutSizing {
+            width: AxisSizing::hug(),
+            height: AxisSizing::hug(),
+        };
+        inst.instance = Some(InstanceRef {
+            component: 100,
+            variant: 90,
+            overrides: if overrides {
+                vec![Override {
+                    path: vec![OverrideSegment {
+                        key: label_key,
+                        component: 100,
+                    }],
+                    value: OverrideValue::Text(format!("Override {i}")),
+                }]
+            } else {
+                Vec::new()
+            },
+        });
+        doc.nodes.push(inst);
+    }
+    doc.next_id = 1000 + instances as u64;
+    assert!(doc.resolve(), "component fixture must resolve within caps");
+    doc
+}
+
+/// Chain of `depth` components, each nesting the next; one canvas
+/// instance of the outermost.
+fn nested_component_fixture(depth: usize) -> Document {
+    let mut doc = Document::new();
+    doc.schema_version = 2;
+    for level in 0..depth {
+        let comp = 100 + level as u64 * 10;
+        let variant = comp + 1;
+        let mut root = master_node(comp + 2, NodeKind::Frame, 1, 120.0, 40.0);
+        root.layout = Some(AutoLayout {
+            axis: Axis::Horizontal,
+            gap: 4.0,
+            padding: Insets::uniform(8.0),
+            ..Default::default()
+        });
+        root.sizing = LayoutSizing {
+            width: AxisSizing::hug(),
+            height: AxisSizing::hug(),
+        };
+        if level + 1 < depth {
+            let mut nested = master_node(comp + 3, NodeKind::Frame, 2, 100.0, 24.0);
+            nested.sizing = LayoutSizing {
+                width: AxisSizing::hug(),
+                height: AxisSizing::hug(),
+            };
+            nested.instance = Some(InstanceRef {
+                component: comp + 10,
+                variant: comp + 11,
+                overrides: Vec::new(),
+            });
+            root.children = vec![nested];
+        } else {
+            let mut label = master_node(comp + 3, NodeKind::Text, 2, 60.0, 20.0);
+            label.text = "Leaf".into();
+            label.sizing = LayoutSizing {
+                width: AxisSizing::hug(),
+                height: AxisSizing::hug(),
+            };
+            root.children = vec![label];
+        }
+        doc.components.push(ComponentDef {
+            id: comp,
+            name: format!("Level {level}"),
+            axes: Vec::new(),
+            variants: vec![Variant {
+                id: variant,
+                props: Vec::new(),
+                root,
+            }],
+            default_variant: variant,
+            next_key: 3,
+        });
+    }
+    let mut inst = Node::new(1, NodeKind::Frame, "Outer".into(), 0.0, 0.0, 120.0, 40.0);
+    inst.sizing = LayoutSizing {
+        width: AxisSizing::hug(),
+        height: AxisSizing::hug(),
+    };
+    inst.instance = Some(InstanceRef {
+        component: 100,
+        variant: 101,
+        overrides: Vec::new(),
+    });
+    doc.nodes = vec![inst];
+    doc.next_id = 1000;
+    assert!(doc.resolve(), "nested fixture must resolve");
+    doc
+}
+
+fn bench_resolve(label: &str, doc: &Document, note: &str) {
+    let mut work = doc.clone();
+    let nodes = work.node_count();
+    let iters = if nodes >= 10_000 { 20 } else { 100 };
+    let (p50, p95) = bench(15, iters, || {
+        black_box(work.resolve());
+        black_box(work.nodes[0].w);
+    });
+    row(label, nodes, p50, p95, note);
+}
+
+fn bench_history(label: &str, doc: &Document, note: &str) {
+    let (p50, p95) = bench(15, 20, || {
+        let mut h = History::new();
+        h.commit(black_box(doc));
+        black_box(h.retained_bytes());
+    });
+    let mut hist = History::new();
+    hist.commit(doc);
+    let one_snap = hist.retained_bytes();
+    for _ in 1..100 {
+        hist.commit(doc);
+    }
+    row(
+        label,
+        doc.node_count(),
+        p50,
+        p95,
+        &format!(
+            "{note}; 1 snap ~{:.2} MiB est; 100 commits retain {} entries / {:.1} MiB est (cap {} MiB)",
+            one_snap as f64 / 1048576.0,
+            hist.undo_depth(),
+            hist.retained_bytes() as f64 / 1048576.0,
+            History::MAX_RETAINED_BYTES / 1048576,
+        ),
+    );
+}
+
+fn component_benches() {
+    let wide = component_fixture(100, 100, false);
+    bench_resolve(
+        "resolve components",
+        &wide,
+        "100 instances x 100-node master",
+    );
+    let many = component_fixture(10_000, 5, false);
+    bench_resolve("resolve components", &many, "10k instances x 5-node master");
+    bench_resolve(
+        "resolve nested",
+        &nested_component_fixture(8),
+        "depth 8 chain",
+    );
+    let overridden = component_fixture(100, 100, true);
+    bench_resolve(
+        "resolve components overrides",
+        &overridden,
+        "100 instances x 100-node master, 1 text override each",
+    );
+    // Hug text-override remeasure: alternate the override text so
+    // every resolve remeasures instead of hitting idempotent cache.
+    let mut hug = component_fixture(100, 5, true);
+    let nodes = hug.node_count();
+    let mut flip = false;
+    let (p50, p95) = bench(15, 20, || {
+        flip = !flip;
+        for node in &mut hug.nodes {
+            if let Some(inst) = &mut node.instance {
+                inst.overrides[0].value = OverrideValue::Text(
+                    if flip {
+                        "Short"
+                    } else {
+                        "A much longer override label"
+                    }
+                    .into(),
+                );
+            }
+        }
+        black_box(hug.resolve());
+        black_box(hug.nodes[0].w);
+    });
+    row(
+        "resolve hug text override",
+        nodes,
+        p50,
+        p95,
+        "100 hug instances, override text alternates",
+    );
+    bench_history("history commit components", &wide, "100 x 100-node master");
+    bench_history("history commit components", &many, "10k x 5-node master");
+    // Definition-heavy / canvas-light: 100 definitions of 100
+    // authored nodes, one instance (§12 eviction check).
+    let mut heavy = component_fixture(1, 100, false);
+    for d in 1..100u64 {
+        let mut def = heavy.components[0].clone();
+        def.id = 100 + d * 1000;
+        def.name = format!("Bench {d}");
+        def.variants[0].id = def.id + 500;
+        def.default_variant = def.id + 500;
+        fn reid(node: &mut Node, base: u64) {
+            node.id += base;
+            for child in &mut node.children {
+                reid(child, base);
+            }
+        }
+        reid(&mut def.variants[0].root, d * 1000);
+        heavy.components.push(def);
+    }
+    heavy.next_id = 200_000;
+    assert!(heavy.resolve(), "definition-heavy fixture must resolve");
+    bench_history(
+        "history commit definitions",
+        &heavy,
+        "100 definitions x 100 nodes, 1 instance",
+    );
+}
+
 fn main() {
     println!("# Figcraft perf baseline");
     println!();
@@ -406,6 +686,7 @@ fn main() {
         row("png export 1x", nodes, p50, p95, "fontdb cached (PR16)");
     }
     layout_benches();
+    component_benches();
     println!();
     println!(
         "Method: release build, warm-up, per-call us from timed batches; p50/p95 over batch means."

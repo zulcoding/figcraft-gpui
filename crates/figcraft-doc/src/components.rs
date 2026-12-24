@@ -3,10 +3,10 @@
 //! PR29 scope: the document model, load validation with the §6.2
 //! transactional caps, and the complete doc-level resolve pass
 //! (expansion + layout solver) that canonicalize runs before writing.
-//! Create/insert/master-edit/override UI land in PR31–PR34; until then
-//! mutation guards in `document.rs`/`edit.rs`/`solver.rs` reject
-//! operations that would corrupt a component document (§14
-//! intermediate-state safety).
+//! Create/insert/master-edit/override UI landed in PR31–PR33 and
+//! clipboard closure in PR35. Mutation guards in
+//! `document.rs`/`edit.rs`/`solver.rs` reject operations that
+//! would corrupt a component document (§9 behavior matrix).
 
 use std::collections::{HashMap, HashSet};
 
@@ -2932,6 +2932,7 @@ mod tests {
             "fixture sits exactly at the cap"
         );
         let clip = crate::Clipboard {
+            components: Vec::new(),
             nodes: vec![Node::new(
                 7,
                 NodeKind::Rectangle,
@@ -3163,14 +3164,25 @@ mod tests {
             .create_child(cache_label, NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0)
             .is_none());
         assert!(doc.duplicate(&[cache_label]).is_empty());
-        assert!(
-            doc.copy(&[1]).is_empty(),
-            "instance copy guarded until closure"
+        let closure = doc.copy(&[1]);
+        assert_eq!(closure.nodes.len(), 1, "instance copy carries node");
+        assert_eq!(closure.components.len(), 1, "instance copy carries closure");
+        assert_eq!(
+            doc.copy(&[cache_label]).nodes[0].id,
+            1,
+            "cache copy normalizes to the instance"
         );
+        // Instance payload without definition closure is dangling
+        // and refused (§11); copy() supplies the closure instead.
         let clip = crate::Clipboard {
             nodes: vec![doc.nodes[0].clone()],
+            components: Vec::new(),
         };
-        assert!(doc.paste(&clip, None).is_empty(), "instance paste guarded");
+        assert!(
+            doc.paste(&clip, None).is_empty(),
+            "dangling instance paste refused"
+        );
+        assert_eq!(doc, before, "refused paste mutates nothing");
         assert!(!doc.enable_auto_layout(1));
         assert!(!doc.disable_auto_layout(1));
         doc.set_fill(1, Color::rgb(1, 1, 1));
@@ -3190,6 +3202,300 @@ mod tests {
         // Plain nodes in a component document still duplicate.
         let plain = doc.create(NodeKind::Rectangle, 500.0, 0.0, 10.0, 10.0);
         assert_eq!(doc.duplicate(&[plain]).len(), 1);
+    }
+
+    #[test]
+    fn clipboard_same_doc_reuse_and_duplicate_override() {
+        let mut doc = button_doc();
+        assert!(doc.resolve());
+        let clip = doc.copy(&[1]);
+        assert_eq!(clip.components.len(), 1);
+        let mut hist = crate::History::new();
+        hist.commit(&doc);
+        let pasted = doc.paste(&clip, None);
+        assert_eq!(pasted.len(), 1);
+        assert_eq!(doc.components.len(), 1, "deep-equal definition reused");
+        assert_eq!(
+            doc.find(pasted[0])
+                .unwrap()
+                .instance
+                .as_ref()
+                .unwrap()
+                .component,
+            100,
+            "pasted instance stays linked to the same definition"
+        );
+        assert!(doc.resolve());
+        assert_eq!(
+            doc.find(pasted[0]).unwrap().children[1].text,
+            "Save changes"
+        );
+        // One undo removes exactly the paste.
+        assert!(hist.undo(&mut doc));
+        assert!(doc.find(pasted[0]).is_none());
+        assert!(hist.redo(&mut doc));
+        assert!(doc.find(pasted[0]).is_some());
+        // Duplicate: same ref, overrides copied, fresh cache ids.
+        let dup = doc.duplicate(&[1]);
+        assert_eq!(dup.len(), 1);
+        let dup_inst = doc.find(dup[0]).unwrap().instance.as_ref().unwrap();
+        assert_eq!(dup_inst.component, 100);
+        assert_eq!(dup_inst.overrides.len(), 1);
+        assert!(doc.resolve());
+        assert_eq!(doc.find(dup[0]).unwrap().children[1].text, "Save changes");
+        assert_ne!(
+            doc.find(dup[0]).unwrap().children[1].id,
+            doc.find(1).unwrap().children[1].id,
+            "fresh cache ids"
+        );
+    }
+
+    #[test]
+    fn clipboard_cross_doc_import_preserves_keys_and_override() {
+        let mut source = button_doc();
+        assert!(source.resolve());
+        let clip = source.copy(&[1]);
+        // Empty target document: definition imported, not dangling.
+        let mut target = Document::new();
+        let pasted = target.paste(&clip, None);
+        assert_eq!(pasted.len(), 1);
+        assert_eq!(target.components.len(), 1);
+        let imported = &target.components[0];
+        assert_ne!(imported.id, 100, "fresh component id on import");
+        assert_eq!(imported.name, "Button");
+        assert_eq!(imported.next_key, 4, "key allocator preserved");
+        assert_eq!(imported.variants.len(), 2);
+        assert!(imported.variants.iter().all(|v| v.id != 101 && v.id != 102));
+        // Template keys preserved across the import.
+        let keys: Vec<u64> = imported.variants[0]
+            .root
+            .children
+            .iter()
+            .map(|n| n.key)
+            .collect();
+        assert_eq!(keys, vec![2, 3]);
+        let inst = target.find(pasted[0]).unwrap().instance.as_ref().unwrap();
+        assert_eq!(inst.component, imported.id);
+        assert_eq!(
+            inst.overrides[0].path[0].component, imported.id,
+            "segment remapped"
+        );
+        assert_eq!(inst.overrides[0].path[0].key, 3, "override key preserved");
+        assert!(target.resolve());
+        assert_eq!(
+            target.find(pasted[0]).unwrap().children[1].text,
+            "Save changes"
+        );
+        // Save/load round-trip of the imported document.
+        let json = target.to_json().unwrap();
+        assert!(Document::from_json(&json).is_ok());
+        // Pasting again into the same target reuses the import only
+        // if deep-equal under the mapping: clipboard ids (100) do
+        // not exist here, so a second import lands suffixed.
+        let pasted2 = target.paste(&clip, None);
+        assert_eq!(pasted2.len(), 1);
+        assert_eq!(target.components.len(), 2);
+        assert_eq!(
+            target.components[1].name, "Button 2",
+            "name collision suffixed"
+        );
+        assert!(target.resolve());
+    }
+
+    #[test]
+    fn clipboard_copy_time_changed_dependency_imports_closure() {
+        // A -> B nested; copy A instance, then change B in the
+        // source. Paste must reflect copy-time B: B imported as
+        // B' and A imported as A' pointing at B' (§11 shallow
+        // equality is insufficient), never reused A -> current B.
+        let mut doc = nested_doc();
+        assert!(doc.resolve());
+        let clip = doc.copy(&[1]);
+        assert_eq!(clip.components.len(), 2, "A + B closure, C excluded");
+        // Change B's label after copying.
+        let b_label = &mut doc.components[1].variants[0].root.children[0];
+        b_label.text = "changed after copy".into();
+        let pasted = doc.paste(&clip, None);
+        assert_eq!(pasted.len(), 1);
+        assert_eq!(doc.components.len(), 5, "A' and B' imported beside A, B, C");
+        // Copy the ids/keys out before resolve() needs &mut doc.
+        let (inst_component, seg0, seg1) = {
+            let inst = doc.find(pasted[0]).unwrap().instance.as_ref().unwrap();
+            let path = &inst.overrides[0].path;
+            (
+                inst.component,
+                (path[0].component, path[0].key),
+                (path[1].component, path[1].key),
+            )
+        };
+        assert_ne!(inst_component, 200, "A imported, not reused");
+        // Outer override segment families remapped to A'/B'.
+        assert_eq!(seg0.0, inst_component);
+        assert_ne!(seg1.0, 210, "B segment remapped to B'");
+        assert_eq!((seg0.1, seg1.1), (7, 4), "keys preserved");
+        assert!(doc.resolve());
+        // Copy-time inner value still wins through the outer override.
+        assert_eq!(
+            doc.find(pasted[0]).unwrap().children[0].children[0].text,
+            "outer"
+        );
+        // The imported B' carries the copy-time label, current B the new one.
+        let imported_b = doc.components.iter().find(|c| c.id == seg1.0).unwrap();
+        assert_eq!(imported_b.variants[0].root.children[0].text, "leaf");
+        let json = doc.to_json().unwrap();
+        assert!(
+            Document::from_json(&json).is_ok(),
+            "save/load after closure import"
+        );
+    }
+
+    #[test]
+    fn clipboard_nested_cross_doc_override_remap() {
+        let mut source = nested_doc();
+        assert!(source.resolve());
+        let clip = source.copy(&[1]);
+        let mut target = Document::new();
+        let pasted = target.paste(&clip, None);
+        assert_eq!(pasted.len(), 1);
+        assert_eq!(target.components.len(), 2, "only A and B travel");
+        assert!(target.resolve());
+        assert_eq!(
+            target.find(pasted[0]).unwrap().children[0].children[0].text,
+            "outer",
+            "nested override survives cross-doc paste"
+        );
+        let json = target.to_json().unwrap();
+        let back = Document::from_json(&json).unwrap();
+        assert_eq!(back.to_json().unwrap(), json);
+    }
+
+    #[test]
+    fn paste_into_master_cycle_and_success() {
+        use crate::MasterEditOutcome;
+        let mut doc = nested_doc();
+        assert!(doc.resolve());
+        // Copy canvas A instance; paste into B's master: A depends
+        // on B, so B -> A -> B would cycle. Atomic refusal.
+        let clip_a = doc.copy(&[1]);
+        let b_root = doc.components[1].variants[0].root.id;
+        let before = doc.clone();
+        let (outcome, ids) = doc.paste_into_master(210, 211, &clip_a, b_root);
+        assert_eq!(outcome, MasterEditOutcome::Cycle);
+        assert!(ids.is_empty());
+        assert_eq!(doc, before, "cycle paste mutates nothing incl. allocators");
+        // Direct self-reference: A instance into A's own master.
+        let a_root = doc.components[0].variants[0].root.id;
+        let (outcome, _) = doc.paste_into_master(200, 201, &clip_a, a_root);
+        assert_eq!(outcome, MasterEditOutcome::Cycle);
+        assert_eq!(doc, before);
+        // Copy B instance out of A's master, paste it back into A:
+        // fresh keys, nested instance stays linked to B.
+        let nested_id = doc.components[0].variants[0].root.children[0].id;
+        let clip_b = doc.copy_from_master(200, 201, &[nested_id]);
+        assert_eq!(clip_b.nodes.len(), 1);
+        assert_eq!(clip_b.components.len(), 1, "B closure only");
+        let next_key_before = doc.components[0].next_key;
+        let (outcome, ids) = doc.paste_into_master(200, 201, &clip_b, a_root);
+        assert!(
+            matches!(outcome, MasterEditOutcome::Changed { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(ids.len(), 1);
+        assert_eq!(doc.components.len(), 3, "B reused, no import");
+        let pasted = doc.components[0].variants[0]
+            .root
+            .children
+            .iter()
+            .find(|n| n.id == ids[0])
+            .unwrap();
+        assert_eq!(pasted.instance.as_ref().unwrap().component, 210);
+        assert!(pasted.children.is_empty(), "authored nested cache stripped");
+        assert!(pasted.key >= next_key_before, "fresh destination key");
+        assert!(doc.components[0].next_key > pasted.key);
+        assert!(doc.resolve());
+        // Master root cannot be copied.
+        assert!(doc.copy_from_master(200, 201, &[a_root]).is_empty());
+    }
+
+    #[test]
+    fn copy_from_master_captures_solved_preview_geometry() {
+        // Auto-layout master: both children authored at x=0 (intent
+        // only); preview solves A at x=0 w=50, Fill B at x=60 w=140
+        // (root 200 - 50 - gap 10). Copying raw authored geometry
+        // would paste both overlapping with B at its stale w=10.
+        let mut root = node(402, NodeKind::Frame, "Row", 200.0, 40.0, 1);
+        root.layout = Some(auto_h(10.0, 0.0));
+        let a = node(403, NodeKind::Rectangle, "A", 50.0, 20.0, 2);
+        let mut b = node(404, NodeKind::Rectangle, "B", 10.0, 20.0, 3);
+        b.sizing.width = AxisSizing::fill(10.0);
+        root.children = vec![a, b];
+        let mut doc = Document::new();
+        doc.schema_version = 2;
+        doc.components = vec![ComponentDef {
+            id: 400,
+            name: "Row".into(),
+            axes: vec![],
+            variants: vec![Variant {
+                id: 401,
+                props: vec![],
+                root,
+            }],
+            default_variant: 401,
+            next_key: 4,
+        }];
+        doc.nodes = vec![instance_node(1, "Row instance", 0.0, 0.0, 400, 401, vec![])];
+        doc.next_id = 500;
+        assert!(doc.resolve());
+
+        let clip = doc.copy_from_master(400, 401, &[403, 404]);
+        assert_eq!(clip.nodes.len(), 2);
+        assert_eq!((clip.nodes[0].x, clip.nodes[0].w), (0.0, 50.0));
+        assert_eq!(
+            (clip.nodes[1].x, clip.nodes[1].w),
+            (60.0, 140.0),
+            "Fill sibling carries solved preview rect, not authored x=0 w=10"
+        );
+        // Source authored geometry untouched.
+        let authored = &doc.components[0].variants[0].root.children;
+        assert_eq!((authored[1].x, authored[1].w), (0.0, 10.0));
+
+        // Paste to freeform root: relative gap preserved, no
+        // overlap, Fill converts to Fixed at the solved width.
+        let pasted = doc.paste(&clip, None);
+        assert_eq!(pasted.len(), 2);
+        let pa = doc.find(pasted[0]).unwrap();
+        let pb = doc.find(pasted[1]).unwrap();
+        assert_eq!(pb.x - (pa.x + pa.w), 10.0, "preview gap preserved");
+        assert_eq!(pb.w, 140.0, "Fill size preserved through freeform paste");
+        assert_eq!(pb.sizing.width.mode, SizeMode::Fixed);
+    }
+
+    #[test]
+    fn clipboard_paste_caps_refused_atomically() {
+        // Allocator exhaustion: import + paste ids do not fit.
+        let mut source = button_doc();
+        assert!(source.resolve());
+        let clip = source.copy(&[1]);
+        let mut target = Document::new();
+        target.next_id = u64::MAX - 2;
+        let before = target.clone();
+        assert!(target.paste(&clip, None).is_empty());
+        assert_eq!(target, before, "allocator refusal mutates nothing");
+        // Cyclic clipboard payload refuses.
+        let mut cyclic = clip.clone();
+        cyclic.components[0].variants[0]
+            .root
+            .children
+            .push(instance_node(900, "self", 0.0, 0.0, 100, 101, Vec::new()));
+        cyclic.components[0].variants[0].root.children[2].key = 9;
+        cyclic.components[0].next_key = 10;
+        let mut target2 = Document::new();
+        assert!(
+            target2.paste(&cyclic, None).is_empty(),
+            "self-cycle payload refused"
+        );
+        assert!(target2.components.is_empty());
+        assert!(target2.nodes.is_empty());
     }
 
     #[test]

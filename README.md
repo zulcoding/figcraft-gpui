@@ -191,8 +191,9 @@ startup claims; do not quote Discord/GPUI marketing numbers for this app.
   (PR #29), app wiring + basic create/insert instance (PR #30),
   component picker + master-edit mode + rename/delete-with-detach-all
   (PR #31), overrides UI + detach/swap/reset (PR #32), and variants
-  axes/duplicate/switch UI (PR #33) done; clipboard closure +
-  perf/history benchmarks next (PR #34).
+  axes/duplicate/switch UI (PR #33), history proptest (PR #34)
+  done; clipboard closure + component perf/history fixtures
+  (PR #35) in progress — perf numbers pending a CI perf run.
 - Next candidates: incremental GPUI Kit chrome, real CJK IME smoke
   (IBus/Fcitx5 manual checklist), publish alpha.
 

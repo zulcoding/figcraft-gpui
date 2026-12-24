@@ -916,7 +916,7 @@ applied bottom-up over the definition DAG (dependencies first):
 
 ## 12. Performance and history
 
-- Expansion cost is O(expanded nodes). Benchmarks (PR34, extending
+- Expansion cost is O(expanded nodes). Benchmarks (PR35, extending
   `BENCHMARKS.md` method): resolve pass for 100 instances × 100-node
   master, 10k instances of a 5-node master, nested depth 8, override
   count effect, Hug text-override remeasure. Report p50/p95 on CI
@@ -927,7 +927,7 @@ applied bottom-up over the definition DAG (dependencies first):
   axes, names, authored trees, override paths/payloads, nested refs,
   and materialized caches, so the 128 MiB cap bounds real retention;
   newest-entry and immediate-inverse guarantees hold even for a
-  single oversized snapshot. PR34 then measures snapshot size for
+  single oversized snapshot. PR35 then measures snapshot size for
   the benchmark documents and confirms eviction under component
   load, including definition-heavy/canvas-light documents. No
   structural sharing in v1; revisit only if measurements demand it.
@@ -962,8 +962,9 @@ applied bottom-up over the definition DAG (dependencies first):
 | PR31 | Create/insert instance, master-edit mode, layers/properties basics (§9, §13) | Interaction tests + visual screenshot |
 | PR32 | Overrides UI + detach/swap/reset (§7, §9.2) | Interaction tests + visual |
 | PR33 | Variants: axes, duplicate variant, switch UI (§7.5, §9.2) | Interaction tests + visual |
-| PR34 | Clipboard closure, perf/history benchmarks (§11, §12) | Perf run recorded in BENCHMARKS.md |
-| PR35 | Stabilization, docs, Astra overall review #5 | Review ≥ 90 or named blocker |
+| PR34 | History proptest (inserted) | Property tests, CI |
+| PR35 | Clipboard closure, perf/history benchmark fixtures (§11, §12) | Perf run recorded in BENCHMARKS.md (pending CI perf run) |
+| PR36 | Stabilization, docs, Astra overall review #5 | Review ≥ 90 or named blocker |
 
 Each PR: Gemini pre-push review of the diff, CI exact-head green,
 Astra High final ≥ 90, merge on gate; publish remains Rizky's call.
@@ -975,7 +976,7 @@ command that would mutate a cache descendant, duplicate/paste an
 instance without closure, or otherwise violate §9 is rejected with a
 status message until its implementation PR lands. No intermediate
 build may silently corrupt a component document or produce edits that
-canonical resolve then overwrites; each PR31–PR34 removes exactly the
+canonical resolve then overwrites; each PR31–PR35 removes exactly the
 guards for the operations it implements, with tests.
 
 ## 15. Decisions for Rizky (defaults proposed)
@@ -1003,7 +1004,7 @@ guards for the operations it implements, with tests.
   cache ids; selection inside an instance may reset. Accepted;
   instance-level selection is stable.
 - **Snapshot memory** with many large instances (§12) — measured in
-  PR34 before any optimization is designed.
+  PR35 before any optimization is designed.
 - **Override discoverability:** double-click-to-enter is a learned
   gesture; PR31 visual review must show the affordance is findable,
   or add a Properties "edit overrides" entry point.

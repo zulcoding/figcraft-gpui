@@ -27,6 +27,14 @@ artifact.
 - Ops: `.craft.json` load, `hit_test` (64 probe points), align all
   frames, `snap_move` against every node rect, `History::commit`
   snapshot clone, PNG export at 1x (fontdb cached since PR16).
+- Component ops (PR35, RFC 0002 §12): resolve pass for
+  100 instances x 100-node master, 10k instances x 5-node master,
+  nested depth 8, per-instance text-override effect, Hug
+  text-override remeasure (override text alternates so remeasure
+  is real), and history commit/retention on component documents
+  including a definition-heavy/canvas-light fixture
+  (100 definitions x 100 authored nodes, 1 instance). Expanded
+  node counts in the nodes column; approximate measurer.
 - Layout ops (PR25, RFC 0001 §11): full `relayout()` of flat auto
   frames (100 / 1k / 10k children, Hug/Fill mix), nested auto
   frames (1k/10k nodes, depth 8/32, mixed axes), mixed
@@ -125,3 +133,12 @@ comparable to the freeform baseline.
 - `snap_move` scans all target rects per mouse-move; fine at 1k,
   watch the 10k row before adding a spatial index.
 - `hit_test` walks the tree; same guidance as snap.
+
+## Component run (PR35)
+
+Not yet recorded: the component fixtures above land with the
+clipboard-closure PR, and numbers must come from an actual CI
+`Perf baseline` workflow run on the exact head — no local or
+estimated figures are recorded here. Until that run exists, there
+is no component resolve/history baseline and no claim about
+scaling or eviction under component load.

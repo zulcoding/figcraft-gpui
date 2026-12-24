@@ -12,21 +12,403 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Axis, AxisSizing, Document, Node, NodeKind, Point, SizeMode};
+use crate::{
+    ApproxTextMeasurer, Axis, AxisSizing, ComponentDef, Document, Node, NodeKind, Point, SizeMode,
+    TextMeasurer,
+};
 
 /// Offset applied to duplicated / pasted nodes, in world points.
 pub const DUPLICATE_OFFSET: f32 = 16.0;
 
-/// Internal clipboard payload: detached cloned subtrees (original ids
-/// retained in the payload; fresh ids are allocated on every paste).
+/// Internal clipboard payload (RFC 0002 §11): detached cloned
+/// subtrees plus the transitive closure of component definitions
+/// they reference, captured at copy time. Original ids are retained
+/// in the payload; paste reuses a definition only when it is
+/// deep-equal in the target (dependencies included) and otherwise
+/// imports it with fresh ids, preserving template keys/`next_key`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Clipboard {
     pub nodes: Vec<Node>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentDef>,
 }
 
 impl Clipboard {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard closure (RFC 0002 §11)
+// ---------------------------------------------------------------------------
+
+use std::collections::{HashMap, HashSet};
+
+/// Instance refs + override-segment families in an authored subtree.
+/// Traversal stops at instance boundaries (children are cache).
+fn authored_refs(node: &Node, refs: &mut Vec<(u64, u64)>, families: &mut Vec<u64>) {
+    if let Some(inst) = &node.instance {
+        refs.push((inst.component, inst.variant));
+        for o in &inst.overrides {
+            for seg in &o.path {
+                families.push(seg.component);
+            }
+        }
+        return;
+    }
+    for child in &node.children {
+        authored_refs(child, refs, families);
+    }
+}
+
+fn def_dependencies(def: &ComponentDef) -> Vec<u64> {
+    let mut refs = Vec::new();
+    let mut families = Vec::new();
+    for variant in &def.variants {
+        authored_refs(&variant.root, &mut refs, &mut families);
+    }
+    let mut out: Vec<u64> = Vec::new();
+    for id in refs.iter().map(|r| r.0).chain(families) {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Dependency-first order over `ids` within `components`.
+/// `None` on a missing definition or a dependency cycle
+/// (self-reference included).
+fn topo_order(components: &[ComponentDef], ids: &[u64]) -> Option<Vec<u64>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        Visiting,
+        Done,
+    }
+    let mut marks: HashMap<u64, Mark> = HashMap::new();
+    let mut order = Vec::new();
+    for &start in ids {
+        if marks.get(&start) == Some(&Mark::Done) {
+            continue;
+        }
+        // Iterative DFS: (id, expanded?)
+        let mut stack = vec![(start, false)];
+        while let Some((id, expanded)) = stack.pop() {
+            if expanded {
+                marks.insert(id, Mark::Done);
+                order.push(id);
+                continue;
+            }
+            match marks.get(&id) {
+                Some(Mark::Done) => continue,
+                Some(Mark::Visiting) => return None,
+                None => {}
+            }
+            let def = components.iter().find(|c| c.id == id)?;
+            marks.insert(id, Mark::Visiting);
+            stack.push((id, true));
+            for dep in def_dependencies(def) {
+                match marks.get(&dep) {
+                    Some(Mark::Done) => {}
+                    Some(Mark::Visiting) => return None,
+                    None => stack.push((dep, false)),
+                }
+            }
+        }
+    }
+    Some(order)
+}
+
+/// Transitive definition closure for copied `nodes`, dependency
+/// first. `None` when a referenced definition is missing or the
+/// source registry contains a cycle: copy refuses rather than
+/// carrying a dangling reference.
+pub(crate) fn closure_components(
+    components: &[ComponentDef],
+    nodes: &[Node],
+) -> Option<Vec<ComponentDef>> {
+    let mut refs = Vec::new();
+    let mut families = Vec::new();
+    for node in nodes {
+        authored_refs(node, &mut refs, &mut families);
+    }
+    let mut roots: Vec<u64> = Vec::new();
+    for id in refs.iter().map(|r| r.0).chain(families) {
+        if !roots.contains(&id) {
+            roots.push(id);
+        }
+    }
+    let order = topo_order(components, &roots)?;
+    Some(
+        order
+            .iter()
+            .filter_map(|id| components.iter().find(|c| c.id == *id).cloned())
+            .collect(),
+    )
+}
+
+/// Authored form of a definition: nested-instance caches stripped
+/// (§5.1). `None` when a variant root is itself an instance.
+fn normalized_def(def: &ComponentDef) -> Option<ComponentDef> {
+    fn strip(node: &mut Node) {
+        if node.instance.is_some() {
+            node.children.clear();
+            return;
+        }
+        for child in &mut node.children {
+            strip(child);
+        }
+    }
+    let mut def = def.clone();
+    for variant in &mut def.variants {
+        if variant.root.instance.is_some() {
+            return None;
+        }
+        strip(&mut variant.root);
+    }
+    Some(def)
+}
+
+/// Remap every instance ref / override segment in a subtree
+/// (authored nodes and cache descendants alike). False when a
+/// referenced family/variant is not in the mapping.
+pub(crate) fn remap_refs(
+    node: &mut Node,
+    comp_map: &HashMap<u64, u64>,
+    variant_map: &HashMap<(u64, u64), u64>,
+) -> bool {
+    if let Some(inst) = &mut node.instance {
+        let Some(&component) = comp_map.get(&inst.component) else {
+            return false;
+        };
+        let Some(&variant) = variant_map.get(&(inst.component, inst.variant)) else {
+            return false;
+        };
+        for o in &mut inst.overrides {
+            for seg in &mut o.path {
+                let Some(&family) = comp_map.get(&seg.component) else {
+                    return false;
+                };
+                seg.component = family;
+            }
+        }
+        inst.component = component;
+        inst.variant = variant;
+    }
+    node.children
+        .iter_mut()
+        .all(|c| remap_refs(c, comp_map, variant_map))
+}
+
+pub(crate) fn authored_node_count(node: &Node) -> u64 {
+    if node.instance.is_some() {
+        return 1;
+    }
+    node.children
+        .iter()
+        .fold(1u64, |acc, c| acc.saturating_add(authored_node_count(c)))
+}
+
+fn def_import_id_count(def: &ComponentDef) -> u64 {
+    // Component id + variant ids + authored node ids.
+    def.variants
+        .iter()
+        .fold(1u64.saturating_add(def.variants.len() as u64), |acc, v| {
+            acc.saturating_add(authored_node_count(&v.root))
+        })
+}
+
+/// Paste plan against a target registry: which clipboard
+/// definitions are reused vs imported, dependency first (§11).
+pub(crate) struct PastePlan {
+    order: Vec<u64>,
+    reuse: HashSet<u64>,
+    pub(crate) import_id_count: u64,
+}
+
+pub(crate) fn plan_paste(target: &[ComponentDef], clipboard: &Clipboard) -> Option<PastePlan> {
+    // Clipboard-internal integrity: unique definitions/variants,
+    // every reference resolvable inside the closure. A payload
+    // instance without its definition is dangling and refused.
+    let mut seen_defs = HashSet::new();
+    for def in &clipboard.components {
+        if !seen_defs.insert(def.id) || def.variants.is_empty() {
+            return None;
+        }
+        let mut seen_variants = HashSet::new();
+        for variant in &def.variants {
+            if !seen_variants.insert(variant.id) {
+                return None;
+            }
+        }
+        if !def.variants.iter().any(|v| v.id == def.default_variant) {
+            return None;
+        }
+        normalized_def(def)?;
+    }
+    let check_refs = |nodes: &[Node]| -> bool {
+        let mut refs = Vec::new();
+        let mut families = Vec::new();
+        for node in nodes {
+            authored_refs(node, &mut refs, &mut families);
+        }
+        refs.iter().all(|&(component, variant)| {
+            clipboard
+                .components
+                .iter()
+                .find(|c| c.id == component)
+                .map(|c| c.variants.iter().any(|v| v.id == variant))
+                .unwrap_or(false)
+        }) && families
+            .iter()
+            .all(|f| clipboard.components.iter().any(|c| c.id == *f))
+    };
+    if !check_refs(&clipboard.nodes) {
+        return None;
+    }
+    for def in &clipboard.components {
+        for variant in &def.variants {
+            if !check_refs(std::slice::from_ref(&variant.root)) {
+                return None;
+            }
+        }
+    }
+    let all_ids: Vec<u64> = clipboard.components.iter().map(|c| c.id).collect();
+    let order = topo_order(&clipboard.components, &all_ids)?;
+
+    // Bottom-up reuse decision. Imported dependencies map to 0,
+    // which no valid target id can equal, so a dependent whose
+    // dependency changed can never compare deep-equal to its
+    // target counterpart (§11).
+    let mut comp_map: HashMap<u64, u64> = HashMap::new();
+    let mut variant_map: HashMap<(u64, u64), u64> = HashMap::new();
+    let mut reuse = HashSet::new();
+    let mut import_id_count = 0u64;
+    for &id in &order {
+        let def = clipboard.components.iter().find(|c| c.id == id)?;
+        let normalized = normalized_def(def)?;
+        // Tentative self-mapping for the equality probe.
+        comp_map.insert(id, id);
+        for variant in &def.variants {
+            variant_map.insert((id, variant.id), variant.id);
+        }
+        let mut probe = normalized.clone();
+        let mut probe_ok = true;
+        for variant in &mut probe.variants {
+            probe_ok &= remap_refs(&mut variant.root, &comp_map, &variant_map);
+        }
+        let reusable = probe_ok
+            && target
+                .iter()
+                .find(|c| c.id == id)
+                .map(|existing| *existing == probe)
+                .unwrap_or(false);
+        if reusable {
+            reuse.insert(id);
+        } else {
+            comp_map.insert(id, 0);
+            for variant in &def.variants {
+                variant_map.insert((id, variant.id), 0);
+            }
+            import_id_count = import_id_count.saturating_add(def_import_id_count(&normalized));
+        }
+    }
+    Some(PastePlan {
+        order,
+        reuse,
+        import_id_count,
+    })
+}
+
+/// Clipboard component id -> document component id.
+type ComponentMap = HashMap<u64, u64>;
+/// (clipboard component id, clipboard variant id) -> document variant id.
+type VariantMap = HashMap<(u64, u64), u64>;
+
+/// Apply a paste plan to `doc`: append imported definitions with
+/// fresh component/variant/authored-node ids from `cursor`
+/// (keys and `next_key` preserved, name collisions suffixed),
+/// returning the actual component/variant mapping. Reused
+/// definitions map to themselves. Caller reserved
+/// `plan.import_id_count` ids and validates the result.
+pub(crate) fn apply_imports(
+    doc: &mut Document,
+    clipboard: &Clipboard,
+    plan: &PastePlan,
+    cursor: &mut u64,
+) -> Option<(ComponentMap, VariantMap)> {
+    let mut comp_map: HashMap<u64, u64> = HashMap::new();
+    let mut variant_map: HashMap<(u64, u64), u64> = HashMap::new();
+    for &id in &plan.order {
+        let def = clipboard.components.iter().find(|c| c.id == id)?;
+        if plan.reuse.contains(&id) {
+            comp_map.insert(id, id);
+            for variant in &def.variants {
+                variant_map.insert((id, variant.id), variant.id);
+            }
+            continue;
+        }
+        let mut imported = normalized_def(def)?;
+        imported.id = *cursor;
+        *cursor += 1;
+        comp_map.insert(id, imported.id);
+        for variant in &mut imported.variants {
+            let fresh = *cursor;
+            *cursor += 1;
+            variant_map.insert((id, variant.id), fresh);
+            if imported.default_variant == variant.id {
+                imported.default_variant = fresh;
+            }
+            variant.id = fresh;
+        }
+        // Fresh authored node ids; template keys travel (§11).
+        fn fresh_authored(node: &mut Node, cursor: &mut u64) {
+            node.id = *cursor;
+            *cursor += 1;
+            if node.instance.is_none() {
+                for child in &mut node.children {
+                    fresh_authored(child, cursor);
+                }
+            }
+        }
+        for variant in &mut imported.variants {
+            fresh_authored(&mut variant.root, cursor);
+            if !remap_refs(&mut variant.root, &comp_map, &variant_map) {
+                return None;
+            }
+        }
+        // Name collision gets a numeric suffix (§9.2/§11).
+        if doc.components.iter().any(|c| c.name == imported.name) {
+            let base = imported.name.clone();
+            let mut n = 2u64;
+            loop {
+                let candidate = format!("{base} {n}");
+                if !doc.components.iter().any(|c| c.name == candidate) {
+                    imported.name = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
+        doc.components.push(imported);
+    }
+    if !plan.reuse.is_empty() || plan.order.len() > plan.reuse.len() {
+        doc.schema_version = 2;
+        doc.invalidate_authored_revision();
+    }
+    Some((comp_map, variant_map))
+}
+
+/// Clear template keys on authored nodes landing on the canvas
+/// (keys belong to masters; cache annotations are kept).
+fn clear_authored_keys(node: &mut Node, inside_cache: bool) {
+    if !inside_cache {
+        node.key = 0;
+    }
+    let child_inside = inside_cache || node.instance.is_some();
+    for child in &mut node.children {
+        clear_authored_keys(child, child_inside);
     }
 }
 
@@ -127,10 +509,8 @@ impl Document {
         }
     }
 
-    /// True when a subtree contains an instance or sits in cache.
-    /// Intermediate guard (RFC 0002 §14): duplicate/copy/paste of
-    /// instances lands with clipboard closure in PR34; until then
-    /// these operations reject rather than corrupt.
+    /// True when a subtree contains an instance (authored or in
+    /// cache).
     fn subtree_has_instance(node: &Node) -> bool {
         node.instance.is_some() || node.children.iter().any(Self::subtree_has_instance)
     }
@@ -143,29 +523,137 @@ impl Document {
         node.key != 0 || node.children.iter().any(Self::subtree_has_key)
     }
 
-    fn roots_blocked_for_clone(&self, roots: &[u64]) -> bool {
-        roots.iter().any(|&id| {
-            self.is_cache_descendant(id)
-                || self
-                    .find(id)
-                    .map(Self::subtree_has_instance)
-                    .unwrap_or(false)
-        })
-    }
-
-    /// Deep-clone the top-level selected subtrees (detached, original
-    /// ids kept). This is the copy payload; see `paste`. Selections
-    /// containing instances/cache copy nothing until PR34 closure.
+    /// Deep-clone the top-level selected subtrees plus the
+    /// transitive closure of definitions they reference, captured
+    /// at copy time (RFC 0002 §11). Cache descendants normalize to
+    /// their outermost instance (§9: copy copies the instance,
+    /// never a cache subtree as plain nodes). A selection whose
+    /// definitions are missing/cyclic copies nothing.
     pub fn copy(&self, ids: &[u64]) -> Clipboard {
-        if self.roots_blocked_for_clone(&self.top_level_ids(ids)) {
-            return Clipboard::default();
-        }
-        let nodes = self
-            .top_level_ids(ids)
+        let normalized: Vec<u64> = ids
+            .iter()
+            .map(|&id| self.outermost_instance_ancestor(id).unwrap_or(id))
+            .collect();
+        let nodes: Vec<Node> = self
+            .top_level_ids(&normalized)
             .iter()
             .filter_map(|&id| self.find(id).cloned())
             .collect();
-        Clipboard { nodes }
+        if nodes.is_empty() {
+            return Clipboard::default();
+        }
+        match closure_components(&self.components, &nodes) {
+            Some(components) => Clipboard { nodes, components },
+            None => Clipboard::default(),
+        }
+    }
+
+    /// Copy authored nodes out of a master variant, with closure
+    /// (approximate measurer; see [`Document::copy_from_master_with`]).
+    pub fn copy_from_master(&self, component: u64, variant: u64, ids: &[u64]) -> Clipboard {
+        self.copy_from_master_with(component, variant, ids, &ApproxTextMeasurer)
+    }
+
+    /// Copy authored nodes out of a master variant, with closure.
+    /// Nested instances keep refs/overrides; their stored children
+    /// are already empty in authored form. Unknown component/
+    /// variant or a missing/cyclic definition copies nothing.
+    ///
+    /// Payload geometry is the *solved preview* rect, not raw
+    /// authored coordinates: managed siblings in an auto-layout
+    /// master share authored x/y (intent only), so copying raw
+    /// values would paste them overlapping at one point and a
+    /// Fill child would keep its stale authored size instead of
+    /// the resolved one. Refs, keys, overrides and sizing intent
+    /// stay authored; only x/y/w/h (and nested offset intent,
+    /// derived from the solved parent) are captured. The source
+    /// document is never mutated.
+    pub fn copy_from_master_with(
+        &self,
+        component: u64,
+        variant: u64,
+        ids: &[u64],
+        measurer: &dyn TextMeasurer,
+    ) -> Clipboard {
+        let Some(root) = self
+            .components
+            .iter()
+            .find(|c| c.id == component)
+            .and_then(|d| d.variants.iter().find(|v| v.id == variant))
+            .map(|v| &v.root)
+        else {
+            return Clipboard::default();
+        };
+        fn find_authored(node: &Node, id: u64) -> Option<&Node> {
+            if node.id == id {
+                return Some(node);
+            }
+            if node.instance.is_some() {
+                return None;
+            }
+            node.children.iter().find_map(|c| find_authored(c, id))
+        }
+        fn is_descendant(node: &Node, id: u64) -> bool {
+            node.instance.is_none()
+                && node
+                    .children
+                    .iter()
+                    .any(|c| c.id == id || is_descendant(c, id))
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut nodes: Vec<Node> = ids
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .filter(|&id| {
+                id != root.id
+                    && find_authored(root, id).is_some()
+                    && !ids.iter().any(|&other| {
+                        other != id
+                            && find_authored(root, other)
+                                .map(|n| is_descendant(n, id))
+                                .unwrap_or(false)
+                    })
+            })
+            .filter_map(|id| find_authored(root, id).cloned())
+            .collect();
+        if nodes.is_empty() {
+            return Clipboard::default();
+        }
+        // Capture solved preview geometry by authored id. Preview
+        // expansion strips cache ids to 0, so authored ids match
+        // exactly and instance cache can never be stamped.
+        let rects = self.master_preview_rects_with(component, variant, measurer);
+        fn apply_rects(
+            node: &mut Node,
+            rects: &HashMap<u64, (f32, f32, f32, f32)>,
+            parent: Option<(f32, f32)>,
+        ) {
+            if let Some(&(x, y, w, h)) = rects.get(&node.id) {
+                node.x = x;
+                node.y = y;
+                node.w = w;
+                node.h = h;
+                if let (Some(offset), Some((px, py))) = (&mut node.offset, parent) {
+                    offset.x = x - px;
+                    offset.y = y - py;
+                }
+            }
+            if node.instance.is_some() {
+                return;
+            }
+            let origin = (node.x, node.y);
+            for child in &mut node.children {
+                apply_rects(child, rects, Some(origin));
+            }
+        }
+        for node in &mut nodes {
+            apply_rects(node, &rects, None);
+        }
+        match closure_components(&self.components, &nodes) {
+            Some(components) => Clipboard { nodes, components },
+            None => Clipboard::default(),
+        }
     }
 
     /// Duplicate the top-level selected nodes. Free nodes clone
@@ -177,7 +665,8 @@ impl Document {
         // RFC 0002 §9: an instance duplicates as a new instance of
         // the same component/variant with overrides copied (fresh
         // cache ids); cache descendants themselves never duplicate.
-        // Copy/paste still needs definition closure (PR34).
+        // Same-document duplicate needs no closure import: the
+        // definition already lives here.
         if roots.iter().any(|&id| self.is_cache_descendant(id)) {
             return Vec::new();
         }
@@ -282,15 +771,18 @@ impl Document {
         if clipboard.is_empty() {
             return Vec::new();
         }
-        // Intermediate guard (§14): no instance payloads (closure is
-        // PR34) and never paste into an instance/cache (§9).
-        if clipboard.nodes.iter().any(Self::subtree_has_instance)
-            || target
-                .map(|id| self.is_instance(id) || self.is_cache_descendant(id))
-                .unwrap_or(false)
+        // Never paste into an instance/cache (§9). Instance
+        // payloads carry their definition closure (§11); a payload
+        // whose closure is missing/cyclic refuses in plan_paste.
+        if target
+            .map(|id| self.is_instance(id) || self.is_cache_descendant(id))
+            .unwrap_or(false)
         {
             return Vec::new();
         }
+        let Some(plan) = plan_paste(&self.components, clipboard) else {
+            return Vec::new();
+        };
         enum Dest {
             Auto(u64),
             FreeFrame(u64, f32, f32),
@@ -345,16 +837,26 @@ impl Document {
             }
         }
         // Transactional growth (Dot PR29 P2), same contract as
-        // `duplicate`: checked reservation for every payload node,
-        // §6.2 cap validation of the tentative document on
-        // component documents (or key-carrying payloads), and an
-        // empty-vec refusal with no mutation at all.
-        let count = count_nodes(&clipboard.nodes);
-        let force_validate = clipboard.nodes.iter().any(Self::subtree_has_key);
+        // `duplicate`: checked reservation for every payload node
+        // plus every imported definition id, §6.2 cap validation
+        // of the tentative document (component payloads always
+        // validate, including import into a legacy document), and
+        // an empty-vec refusal with no mutation at all. Copy-time
+        // semantics (§11): reuse only deep-equal definitions,
+        // otherwise import — one undo step for the whole paste.
+        let count = count_nodes(&clipboard.nodes).saturating_add(plan.import_id_count);
+        let force_validate = !clipboard.components.is_empty()
+            || clipboard.nodes.iter().any(Self::subtree_has_instance)
+            || clipboard.nodes.iter().any(Self::subtree_has_key);
         self.apply_growth(count, force_validate, |doc, start| {
             let mut cursor = start;
+            let (comp_map, variant_map) = apply_imports(doc, clipboard, &plan, &mut cursor)?;
             let mut clones = clipboard.nodes.clone();
             for clone in &mut clones {
+                if !remap_refs(clone, &comp_map, &variant_map) {
+                    return None;
+                }
+                clear_authored_keys(clone, false);
                 Self::fresh_ids(clone, &mut cursor);
                 Self::offset_subtree(clone, dx, dy);
                 // Root-of-clone offset intent follows the destination.
@@ -720,7 +1222,7 @@ pub enum DropDestination {
 /// Sizing conversion when a node lands in freeform/root (RFC §9):
 /// Fill -> Fixed at resolved size, Hug leaf -> Fixed, Hug on
 /// text/auto-frame preserved.
-fn convert_sizing_for_freeform(node: &mut Node, kind: NodeKind, has_layout: bool) {
+pub(crate) fn convert_sizing_for_freeform(node: &mut Node, kind: NodeKind, has_layout: bool) {
     let hug_supported = (kind == NodeKind::Frame && has_layout)
         || kind == NodeKind::Text
         || node.instance.is_some();
