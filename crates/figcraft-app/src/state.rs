@@ -906,9 +906,9 @@ impl CraftApp {
                 None => root,
             };
             let measurer = self.paint_measurer();
-            let (outcome, new_ids) =
-                self.doc
-                    .paste_into_master_with(component, variant, &clip, parent, &measurer);
+            let (outcome, new_ids) = self
+                .doc
+                .paste_into_master_with(component, variant, &clip, parent, &measurer);
             match outcome {
                 MasterEditOutcome::Changed { pruned } => {
                     if self.relayout(cx) {
@@ -934,12 +934,12 @@ impl CraftApp {
                     }
                 }
                 MasterEditOutcome::Cycle => {
-                    self.status =
-                        "Paste refused: would create a component cycle".to_string();
+                    self.status = "Paste refused: would create a component cycle".to_string();
                 }
                 _ => {
-                    self.status = "Paste refused: component caps, id/key allocator, or destination domain"
-                        .to_string();
+                    self.status =
+                        "Paste refused: component caps, id/key allocator, or destination domain"
+                            .to_string();
                 }
             }
             cx.notify();

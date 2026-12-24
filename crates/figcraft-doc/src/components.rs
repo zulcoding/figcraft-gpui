@@ -3168,7 +3168,8 @@ mod tests {
         assert_eq!(closure.nodes.len(), 1, "instance copy carries node");
         assert_eq!(closure.components.len(), 1, "instance copy carries closure");
         assert_eq!(
-            doc.copy(&[cache_label]).nodes[0].id, 1,
+            doc.copy(&[cache_label]).nodes[0].id,
+            1,
             "cache copy normalizes to the instance"
         );
         // Instance payload without definition closure is dangling
@@ -3177,7 +3178,10 @@ mod tests {
             nodes: vec![doc.nodes[0].clone()],
             components: Vec::new(),
         };
-        assert!(doc.paste(&clip, None).is_empty(), "dangling instance paste refused");
+        assert!(
+            doc.paste(&clip, None).is_empty(),
+            "dangling instance paste refused"
+        );
         assert_eq!(doc, before, "refused paste mutates nothing");
         assert!(!doc.enable_auto_layout(1));
         assert!(!doc.disable_auto_layout(1));
@@ -3212,12 +3216,20 @@ mod tests {
         assert_eq!(pasted.len(), 1);
         assert_eq!(doc.components.len(), 1, "deep-equal definition reused");
         assert_eq!(
-            doc.find(pasted[0]).unwrap().instance.as_ref().unwrap().component,
+            doc.find(pasted[0])
+                .unwrap()
+                .instance
+                .as_ref()
+                .unwrap()
+                .component,
             100,
             "pasted instance stays linked to the same definition"
         );
         assert!(doc.resolve());
-        assert_eq!(doc.find(pasted[0]).unwrap().children[1].text, "Save changes");
+        assert_eq!(
+            doc.find(pasted[0]).unwrap().children[1].text,
+            "Save changes"
+        );
         // One undo removes exactly the paste.
         assert!(hist.undo(&mut doc));
         assert!(doc.find(pasted[0]).is_none());
@@ -3264,10 +3276,16 @@ mod tests {
         assert_eq!(keys, vec![2, 3]);
         let inst = target.find(pasted[0]).unwrap().instance.as_ref().unwrap();
         assert_eq!(inst.component, imported.id);
-        assert_eq!(inst.overrides[0].path[0].component, imported.id, "segment remapped");
+        assert_eq!(
+            inst.overrides[0].path[0].component, imported.id,
+            "segment remapped"
+        );
         assert_eq!(inst.overrides[0].path[0].key, 3, "override key preserved");
         assert!(target.resolve());
-        assert_eq!(target.find(pasted[0]).unwrap().children[1].text, "Save changes");
+        assert_eq!(
+            target.find(pasted[0]).unwrap().children[1].text,
+            "Save changes"
+        );
         // Save/load round-trip of the imported document.
         let json = target.to_json().unwrap();
         assert!(Document::from_json(&json).is_ok());
@@ -3277,7 +3295,10 @@ mod tests {
         let pasted2 = target.paste(&clip, None);
         assert_eq!(pasted2.len(), 1);
         assert_eq!(target.components.len(), 2);
-        assert_eq!(target.components[1].name, "Button 2", "name collision suffixed");
+        assert_eq!(
+            target.components[1].name, "Button 2",
+            "name collision suffixed"
+        );
         assert!(target.resolve());
     }
 
@@ -3306,7 +3327,10 @@ mod tests {
         assert_eq!((path[0].key, path[1].key), (7, 4), "keys preserved");
         assert!(doc.resolve());
         // Copy-time inner value still wins through the outer override.
-        assert_eq!(doc.find(pasted[0]).unwrap().children[0].children[0].text, "outer");
+        assert_eq!(
+            doc.find(pasted[0]).unwrap().children[0].children[0].text,
+            "outer"
+        );
         // The imported B' carries the copy-time label, current B the new one.
         let imported_b = doc
             .components
@@ -3315,7 +3339,10 @@ mod tests {
             .unwrap();
         assert_eq!(imported_b.variants[0].root.children[0].text, "leaf");
         let json = doc.to_json().unwrap();
-        assert!(Document::from_json(&json).is_ok(), "save/load after closure import");
+        assert!(
+            Document::from_json(&json).is_ok(),
+            "save/load after closure import"
+        );
     }
 
     #[test]
@@ -3365,12 +3392,13 @@ mod tests {
         assert_eq!(clip_b.components.len(), 1, "B closure only");
         let next_key_before = doc.components[0].next_key;
         let (outcome, ids) = doc.paste_into_master(200, 201, &clip_b, a_root);
-        assert!(matches!(outcome, MasterEditOutcome::Changed { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, MasterEditOutcome::Changed { .. }),
+            "{outcome:?}"
+        );
         assert_eq!(ids.len(), 1);
         assert_eq!(doc.components.len(), 3, "B reused, no import");
-        let pasted = doc
-            .components[0]
-            .variants[0]
+        let pasted = doc.components[0].variants[0]
             .root
             .children
             .iter()
@@ -3398,19 +3426,17 @@ mod tests {
         assert_eq!(target, before, "allocator refusal mutates nothing");
         // Cyclic clipboard payload refuses.
         let mut cyclic = clip.clone();
-        cyclic.components[0].variants[0].root.children.push(instance_node(
-            900,
-            "self",
-            0.0,
-            0.0,
-            100,
-            101,
-            Vec::new(),
-        ));
+        cyclic.components[0].variants[0]
+            .root
+            .children
+            .push(instance_node(900, "self", 0.0, 0.0, 100, 101, Vec::new()));
         cyclic.components[0].variants[0].root.children[2].key = 9;
         cyclic.components[0].next_key = 10;
         let mut target2 = Document::new();
-        assert!(target2.paste(&cyclic, None).is_empty(), "self-cycle payload refused");
+        assert!(
+            target2.paste(&cyclic, None).is_empty(),
+            "self-cycle payload refused"
+        );
         assert!(target2.components.is_empty());
         assert!(target2.nodes.is_empty());
     }

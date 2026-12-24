@@ -2009,7 +2009,11 @@ fn copy_paste_instance_closure_ui(cx: &mut TestAppContext) {
         let pasted = app.selection[0];
         assert_ne!(pasted, frame);
         assert!(app.doc.is_instance(pasted));
-        assert_eq!(app.doc.components.len(), 1, "definition reused, not duplicated");
+        assert_eq!(
+            app.doc.components.len(),
+            1,
+            "definition reused, not duplicated"
+        );
         assert_eq!(app.doc.find(pasted).unwrap().children[0].text, "Hello");
         assert!(app.status.contains("beside the instance"), "{}", app.status);
         assert_eq!(app.history.undo_depth(), 2, "paste is one undo step");
@@ -2022,7 +2026,10 @@ fn copy_paste_instance_closure_ui(cx: &mut TestAppContext) {
         let cache_label = app.doc.find(frame).unwrap().children[0].id;
         app.selection = vec![cache_label];
         app.copy_selection(cx);
-        assert_eq!(app.clipboard.nodes[0].id, frame, "cache normalized to instance");
+        assert_eq!(
+            app.clipboard.nodes[0].id, frame,
+            "cache normalized to instance"
+        );
         assert!(app.status.contains("cache selection"), "{}", app.status);
         assert_eq!(app.selection, vec![frame], "selection normalized");
 

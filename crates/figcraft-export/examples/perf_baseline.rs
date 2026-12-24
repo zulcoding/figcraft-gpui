@@ -504,10 +504,18 @@ fn bench_history(label: &str, doc: &Document, note: &str) {
 
 fn component_benches() {
     let wide = component_fixture(100, 100, false);
-    bench_resolve("resolve components", &wide, "100 instances x 100-node master");
+    bench_resolve(
+        "resolve components",
+        &wide,
+        "100 instances x 100-node master",
+    );
     let many = component_fixture(10_000, 5, false);
     bench_resolve("resolve components", &many, "10k instances x 5-node master");
-    bench_resolve("resolve nested", &nested_component_fixture(8), "depth 8 chain");
+    bench_resolve(
+        "resolve nested",
+        &nested_component_fixture(8),
+        "depth 8 chain",
+    );
     let overridden = component_fixture(100, 100, true);
     bench_resolve(
         "resolve components overrides",
@@ -524,7 +532,12 @@ fn component_benches() {
         for node in &mut hug.nodes {
             if let Some(inst) = &mut node.instance {
                 inst.overrides[0].value = OverrideValue::Text(
-                    if flip { "Short" } else { "A much longer override label" }.into(),
+                    if flip {
+                        "Short"
+                    } else {
+                        "A much longer override label"
+                    }
+                    .into(),
                 );
             }
         }

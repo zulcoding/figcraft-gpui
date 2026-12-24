@@ -55,7 +55,9 @@ pub enum DeleteComponentOutcome {
 /// of overrides pruned by §7.4 revalidation inside the transaction.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MasterEditOutcome {
-    Changed { pruned: usize },
+    Changed {
+        pruned: usize,
+    },
     Unchanged,
     Refused,
     /// Paste into a master would close a component dependency
@@ -1266,11 +1268,7 @@ impl Document {
                 }
             }
             strip(clone);
-            fn rekey(
-                node: &mut Node,
-                next_key: &mut u64,
-                cursor: &mut u64,
-            ) -> Option<()> {
+            fn rekey(node: &mut Node, next_key: &mut u64, cursor: &mut u64) -> Option<()> {
                 node.id = *cursor;
                 *cursor += 1;
                 node.key = alloc_key(next_key)?;

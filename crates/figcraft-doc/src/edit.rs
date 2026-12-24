@@ -209,10 +209,11 @@ pub(crate) fn authored_node_count(node: &Node) -> u64 {
 
 fn def_import_id_count(def: &ComponentDef) -> u64 {
     // Component id + variant ids + authored node ids.
-    def.variants.iter().fold(
-        1u64.saturating_add(def.variants.len() as u64),
-        |acc, v| acc.saturating_add(authored_node_count(&v.root)),
-    )
+    def.variants
+        .iter()
+        .fold(1u64.saturating_add(def.variants.len() as u64), |acc, v| {
+            acc.saturating_add(authored_node_count(&v.root))
+        })
 }
 
 /// Paste plan against a target registry: which clipboard
