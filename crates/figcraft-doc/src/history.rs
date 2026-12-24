@@ -72,7 +72,7 @@ impl History {
     /// start and only recorded if the drag actually changed anything).
     pub fn push_snapshot(&mut self, snapshot: Document) {
         let bytes = estimated_bytes(&snapshot);
-        self.redo_stack.clear();
+        // MUTATION PROOF (temporary): redo invalidation removed
         self.undo_stack.push_back(Entry {
             doc: snapshot,
             bytes,
