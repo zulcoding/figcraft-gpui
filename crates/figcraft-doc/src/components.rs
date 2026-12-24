@@ -3318,13 +3318,21 @@ mod tests {
         let pasted = doc.paste(&clip, None);
         assert_eq!(pasted.len(), 1);
         assert_eq!(doc.components.len(), 5, "A' and B' imported beside A, B, C");
-        let inst = doc.find(pasted[0]).unwrap().instance.as_ref().unwrap();
-        assert_ne!(inst.component, 200, "A imported, not reused");
+        // Copy the ids/keys out before resolve() needs &mut doc.
+        let (inst_component, seg0, seg1) = {
+            let inst = doc.find(pasted[0]).unwrap().instance.as_ref().unwrap();
+            let path = &inst.overrides[0].path;
+            (
+                inst.component,
+                (path[0].component, path[0].key),
+                (path[1].component, path[1].key),
+            )
+        };
+        assert_ne!(inst_component, 200, "A imported, not reused");
         // Outer override segment families remapped to A'/B'.
-        let path = &inst.overrides[0].path;
-        assert_eq!(path[0].component, inst.component);
-        assert_ne!(path[1].component, 210, "B segment remapped to B'");
-        assert_eq!((path[0].key, path[1].key), (7, 4), "keys preserved");
+        assert_eq!(seg0.0, inst_component);
+        assert_ne!(seg1.0, 210, "B segment remapped to B'");
+        assert_eq!((seg0.1, seg1.1), (7, 4), "keys preserved");
         assert!(doc.resolve());
         // Copy-time inner value still wins through the outer override.
         assert_eq!(
@@ -3335,7 +3343,7 @@ mod tests {
         let imported_b = doc
             .components
             .iter()
-            .find(|c| c.id == path[1].component)
+            .find(|c| c.id == seg1.0)
             .unwrap();
         assert_eq!(imported_b.variants[0].root.children[0].text, "leaf");
         let json = doc.to_json().unwrap();
