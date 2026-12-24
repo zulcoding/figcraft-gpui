@@ -3427,7 +3427,7 @@ mod tests {
         root.layout = Some(auto_h(10.0, 0.0));
         let a = node(403, NodeKind::Rectangle, "A", 50.0, 20.0, 2);
         let mut b = node(404, NodeKind::Rectangle, "B", 10.0, 20.0, 3);
-        b.sizing.width = AxisSizing::fill(0.0);
+        b.sizing.width = AxisSizing::fill(10.0);
         root.children = vec![a, b];
         let mut doc = Document::new();
         doc.schema_version = 2;
