@@ -3418,6 +3418,59 @@ mod tests {
     }
 
     #[test]
+    fn copy_from_master_captures_solved_preview_geometry() {
+        // Auto-layout master: both children authored at x=0 (intent
+        // only); preview solves A at x=0 w=50, Fill B at x=60 w=140
+        // (root 200 - 50 - gap 10). Copying raw authored geometry
+        // would paste both overlapping with B at its stale w=10.
+        let mut root = node(402, NodeKind::Frame, "Row", 200.0, 40.0, 1);
+        root.layout = Some(auto_h(10.0, 0.0));
+        let a = node(403, NodeKind::Rectangle, "A", 50.0, 20.0, 2);
+        let mut b = node(404, NodeKind::Rectangle, "B", 10.0, 20.0, 3);
+        b.sizing.width = AxisSizing::fill(0.0);
+        root.children = vec![a, b];
+        let mut doc = Document::new();
+        doc.schema_version = 2;
+        doc.components = vec![ComponentDef {
+            id: 400,
+            name: "Row".into(),
+            axes: vec![],
+            variants: vec![Variant {
+                id: 401,
+                props: vec![],
+                root,
+            }],
+            default_variant: 401,
+            next_key: 4,
+        }];
+        doc.nodes = vec![instance_node(1, "Row instance", 0.0, 0.0, 400, 401, vec![])];
+        doc.next_id = 500;
+        assert!(doc.resolve());
+
+        let clip = doc.copy_from_master(400, 401, &[403, 404]);
+        assert_eq!(clip.nodes.len(), 2);
+        assert_eq!((clip.nodes[0].x, clip.nodes[0].w), (0.0, 50.0));
+        assert_eq!(
+            (clip.nodes[1].x, clip.nodes[1].w),
+            (60.0, 140.0),
+            "Fill sibling carries solved preview rect, not authored x=0 w=10"
+        );
+        // Source authored geometry untouched.
+        let authored = &doc.components[0].variants[0].root.children;
+        assert_eq!((authored[1].x, authored[1].w), (0.0, 10.0));
+
+        // Paste to freeform root: relative gap preserved, no
+        // overlap, Fill converts to Fixed at the solved width.
+        let pasted = doc.paste(&clip, None);
+        assert_eq!(pasted.len(), 2);
+        let pa = doc.find(pasted[0]).unwrap();
+        let pb = doc.find(pasted[1]).unwrap();
+        assert_eq!(pb.x - (pa.x + pa.w), 10.0, "preview gap preserved");
+        assert_eq!(pb.w, 140.0, "Fill size preserved through freeform paste");
+        assert_eq!(pb.sizing.width.mode, SizeMode::Fixed);
+    }
+
+    #[test]
     fn clipboard_paste_caps_refused_atomically() {
         // Allocator exhaustion: import + paste ids do not fit.
         let mut source = button_doc();

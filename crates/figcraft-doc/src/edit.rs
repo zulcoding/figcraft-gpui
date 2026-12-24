@@ -12,7 +12,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Axis, AxisSizing, ComponentDef, Document, Node, NodeKind, Point, SizeMode};
+use crate::{
+    ApproxTextMeasurer, Axis, AxisSizing, ComponentDef, Document, Node, NodeKind, Point, SizeMode,
+    TextMeasurer,
+};
 
 /// Offset applied to duplicated / pasted nodes, in world points.
 pub const DUPLICATE_OFFSET: f32 = 16.0;
@@ -545,11 +548,33 @@ impl Document {
         }
     }
 
+    /// Copy authored nodes out of a master variant, with closure
+    /// (approximate measurer; see [`Document::copy_from_master_with`]).
+    pub fn copy_from_master(&self, component: u64, variant: u64, ids: &[u64]) -> Clipboard {
+        self.copy_from_master_with(component, variant, ids, &ApproxTextMeasurer)
+    }
+
     /// Copy authored nodes out of a master variant, with closure.
     /// Nested instances keep refs/overrides; their stored children
     /// are already empty in authored form. Unknown component/
     /// variant or a missing/cyclic definition copies nothing.
-    pub fn copy_from_master(&self, component: u64, variant: u64, ids: &[u64]) -> Clipboard {
+    ///
+    /// Payload geometry is the *solved preview* rect, not raw
+    /// authored coordinates: managed siblings in an auto-layout
+    /// master share authored x/y (intent only), so copying raw
+    /// values would paste them overlapping at one point and a
+    /// Fill child would keep its stale authored size instead of
+    /// the resolved one. Refs, keys, overrides and sizing intent
+    /// stay authored; only x/y/w/h (and nested offset intent,
+    /// derived from the solved parent) are captured. The source
+    /// document is never mutated.
+    pub fn copy_from_master_with(
+        &self,
+        component: u64,
+        variant: u64,
+        ids: &[u64],
+        measurer: &dyn TextMeasurer,
+    ) -> Clipboard {
         let Some(root) = self
             .components
             .iter()
@@ -576,7 +601,7 @@ impl Document {
                     .any(|c| c.id == id || is_descendant(c, id))
         }
         let mut seen = std::collections::HashSet::new();
-        let nodes: Vec<Node> = ids
+        let mut nodes: Vec<Node> = ids
             .iter()
             .copied()
             .filter(|id| seen.insert(*id))
@@ -594,6 +619,36 @@ impl Document {
             .collect();
         if nodes.is_empty() {
             return Clipboard::default();
+        }
+        // Capture solved preview geometry by authored id. Preview
+        // expansion strips cache ids to 0, so authored ids match
+        // exactly and instance cache can never be stamped.
+        let rects = self.master_preview_rects_with(component, variant, measurer);
+        fn apply_rects(
+            node: &mut Node,
+            rects: &HashMap<u64, (f32, f32, f32, f32)>,
+            parent: Option<(f32, f32)>,
+        ) {
+            if let Some(&(x, y, w, h)) = rects.get(&node.id) {
+                node.x = x;
+                node.y = y;
+                node.w = w;
+                node.h = h;
+                if let (Some(offset), Some((px, py))) = (&mut node.offset, parent) {
+                    offset.x = x - px;
+                    offset.y = y - py;
+                }
+            }
+            if node.instance.is_some() {
+                return;
+            }
+            let origin = (node.x, node.y);
+            for child in &mut node.children {
+                apply_rects(child, rects, Some(origin));
+            }
+        }
+        for node in &mut nodes {
+            apply_rects(node, &rects, None);
         }
         match closure_components(&self.components, &nodes) {
             Some(components) => Clipboard { nodes, components },

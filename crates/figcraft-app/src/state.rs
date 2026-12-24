@@ -858,7 +858,15 @@ impl CraftApp {
                 cx.notify();
                 return;
             }
-            (self.doc.copy_from_master(component, variant, &ids), false)
+            (
+                self.doc.copy_from_master_with(
+                    component,
+                    variant,
+                    &ids,
+                    &self.paint_measurer(),
+                ),
+                false,
+            )
         } else {
             let had_cache = self
                 .selection

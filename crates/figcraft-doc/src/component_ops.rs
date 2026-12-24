@@ -346,7 +346,7 @@ impl Document {
 
     /// Resolved preview rects by authored id (approximate measurer;
     /// internal intent-capture for sizing/layout transitions).
-    fn master_preview_rects_with(
+    pub(crate) fn master_preview_rects_with(
         &self,
         component: u64,
         variant: u64,
