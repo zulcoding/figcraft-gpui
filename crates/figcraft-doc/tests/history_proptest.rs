@@ -1,16 +1,17 @@
 //! Check commit-before-edit history against an independent model over 500 seeded sequences.
-//! The oracle uses a flat map, integer geometry, and its own stacks, without reading from
-//! the document or using production mutation code. Each step checks state, stack depths,
-//! and unaffected node identity; the epilogue checks round trips and divergent edits.
+//! The oracle uses a flat map, a stacking-order list, integer geometry, and its own
+//! stacks, without reading from the document or using production mutation code.
+//! Each step checks state, stack depths, and unaffected node identity; the epilogue
+//! checks round trips and divergent edits.
 //! The standalone trace guards redo invalidation even without generated coverage.
 //! At most 48 generated ops (plus one divergent edit) stay below the 100-entry cap
 //! and far below the byte cap. Eviction has its own unit tests in `history.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::{Document, History, NodeKind};
 use proptest::prelude::*;
-use proptest::test_runner::{RngSeed, TestCaseError, TestCaseResult};
+use proptest::test_runner::{RngSeed, TestCaseError, TestCaseResult, TestRunner};
 
 const SEED: u64 = 0xF16C_AAF7;
 const MAX_OPS: usize = 48;
@@ -65,12 +66,11 @@ fn node_tuple(id: u64, kind: NodeKind, x: f32, y: f32, w: f32, h: f32) -> NodeTu
 }
 
 fn snapshot(doc: &Document) -> Snapshot {
-    let mut nodes: Vec<_> = doc
+    let nodes = doc
         .flatten()
         .into_iter()
         .map(|n| node_tuple(n.id, n.kind, n.x, n.y, n.w, n.h))
         .collect();
-    nodes.sort_unstable_by_key(|n| n.0);
     (doc.next_id, nodes)
 }
 
@@ -86,15 +86,19 @@ struct ModelNode {
 #[derive(Clone)]
 struct ModelState {
     nodes: BTreeMap<u64, ModelNode>,
+    order: Vec<u64>,
     next_id: u64,
 }
 
 impl ModelState {
     fn snapshot(&self) -> Snapshot {
         let nodes = self
-            .nodes
+            .order
             .iter()
-            .map(|(&id, n)| node_tuple(id, n.kind, n.x as f32, n.y as f32, n.w as f32, n.h as f32))
+            .map(|&id| {
+                let n = &self.nodes[&id];
+                node_tuple(id, n.kind, n.x as f32, n.y as f32, n.w as f32, n.h as f32)
+            })
             .collect();
         (self.next_id, nodes)
     }
@@ -111,6 +115,7 @@ impl Model {
         Self {
             state: ModelState {
                 nodes: BTreeMap::new(),
+                order: Vec::new(),
                 next_id: 1,
             },
             undo: Vec::new(),
@@ -189,6 +194,7 @@ impl Harness {
                     .state
                     .nodes
                     .insert(id, ModelNode { kind, x, y, w, h });
+                self.model.state.order.push(id);
                 self.model.state.next_id += 1;
                 true
             }
@@ -212,6 +218,7 @@ impl Harness {
                     self.commit();
                     prop_assert_eq!(self.doc.remove(id).map(|node| node.id), Some(id));
                     self.model.state.nodes.remove(&id);
+                    self.model.state.order.retain(|&node_id| node_id != id);
                 }
                 target.is_some()
             }
@@ -239,11 +246,12 @@ impl Harness {
             let unaffected_after = after.1.iter().filter(|n| n.0 != id);
             prop_assert!(
                 unaffected_before.eq(unaffected_after),
-                "unaffected node tuples changed while editing id {}",
+                "unaffected node tuples or their order changed while editing id {}",
                 id
             );
         }
-        prop_assert!(after.1.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        let ids: BTreeSet<_> = after.1.iter().map(|n| n.0).collect();
+        prop_assert_eq!(ids.len(), after.1.len(), "duplicate node ids");
         prop_assert_eq!(after, self.model.state.snapshot());
         prop_assert_eq!(
             self.depths(),
@@ -306,24 +314,30 @@ impl Harness {
     }
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig {
+#[test]
+fn history_matches_model() {
+    // Unlike proptest!, TestRunner::new uses the explicit cases and seed without
+    // reapplying environment overrides, so there is no need to mutate the test process env.
+    let mut runner = TestRunner::new(ProptestConfig {
         cases: 500,
         rng_seed: RngSeed::Fixed(SEED),
         // The fixed seed reproduces failures; CI need not write regression files.
         failure_persistence: None,
         ..ProptestConfig::default()
-    })]
-
-    #[test]
-    fn history_matches_model(ops in prop::collection::vec(op_strategy(), 0..=MAX_OPS)) {
-        let mut harness = Harness::new();
-        let initial = harness.doc.clone();
-        for op in ops {
-            harness.step(op)?;
-        }
-        harness.check_round_trip_and_diverge(&initial)?;
-    }
+    });
+    runner
+        .run(
+            &prop::collection::vec(op_strategy(), 0..=MAX_OPS),
+            |ops| -> TestCaseResult {
+                let mut harness = Harness::new();
+                let initial = harness.doc.clone();
+                for op in ops {
+                    harness.step(op)?;
+                }
+                harness.check_round_trip_and_diverge(&initial)
+            },
+        )
+        .expect("history should match the model");
 }
 
 #[test]
