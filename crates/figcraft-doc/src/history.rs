@@ -72,7 +72,7 @@ impl History {
     /// start and only recorded if the drag actually changed anything).
     pub fn push_snapshot(&mut self, snapshot: Document) {
         let bytes = estimated_bytes(&snapshot);
-        // MUTATION PROOF (temporary): redo invalidation removed
+        self.redo_stack.clear();
         self.undo_stack.push_back(Entry {
             doc: snapshot,
             bytes,
@@ -277,7 +277,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "temporary mutation proof: let history_proptest binary run"]
     fn undo_redo_round_trip() {
         let mut doc = Document::new();
         let mut hist = History::new();
