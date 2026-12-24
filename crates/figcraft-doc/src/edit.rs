@@ -318,6 +318,11 @@ pub(crate) fn plan_paste(target: &[ComponentDef], clipboard: &Clipboard) -> Opti
     })
 }
 
+/// Clipboard component id -> document component id.
+type ComponentMap = HashMap<u64, u64>;
+/// (clipboard component id, clipboard variant id) -> document variant id.
+type VariantMap = HashMap<(u64, u64), u64>;
+
 /// Apply a paste plan to `doc`: append imported definitions with
 /// fresh component/variant/authored-node ids from `cursor`
 /// (keys and `next_key` preserved, name collisions suffixed),
@@ -329,7 +334,7 @@ pub(crate) fn apply_imports(
     clipboard: &Clipboard,
     plan: &PastePlan,
     cursor: &mut u64,
-) -> Option<(HashMap<u64, u64>, HashMap<(u64, u64), u64>)> {
+) -> Option<(ComponentMap, VariantMap)> {
     let mut comp_map: HashMap<u64, u64> = HashMap::new();
     let mut variant_map: HashMap<(u64, u64), u64> = HashMap::new();
     for &id in &plan.order {
@@ -554,7 +559,7 @@ impl Document {
         else {
             return Clipboard::default();
         };
-        fn find_authored<'a>(node: &'a Node, id: u64) -> Option<&'a Node> {
+        fn find_authored(node: &Node, id: u64) -> Option<&Node> {
             if node.id == id {
                 return Some(node);
             }
