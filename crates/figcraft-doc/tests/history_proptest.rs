@@ -291,13 +291,14 @@ impl Harness {
             prop_assert!(self.step(Op::Undo)?);
             // x=100 cannot be a generated create. The create check in step()
             // uses the restored next_id, including reuse after undoing a create.
-            prop_assert!(self.step(Op::Create {
+            let divergent = Op::Create {
                 kind: 1,
                 x: 100,
                 y: 0,
                 w: 1,
                 h: 1,
-            })?);
+            };
+            prop_assert!(self.step(divergent)?);
             prop_assert!(!self.hist.can_redo());
             prop_assert!(!self.step(Op::Redo)?); // Also checks no mutation on failure.
         }
