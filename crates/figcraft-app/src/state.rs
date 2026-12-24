@@ -859,12 +859,8 @@ impl CraftApp {
                 return;
             }
             (
-                self.doc.copy_from_master_with(
-                    component,
-                    variant,
-                    &ids,
-                    &self.paint_measurer(),
-                ),
+                self.doc
+                    .copy_from_master_with(component, variant, &ids, &self.paint_measurer()),
                 false,
             )
         } else {
