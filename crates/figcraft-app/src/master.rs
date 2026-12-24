@@ -367,7 +367,7 @@ impl CraftApp {
                 self.status = "Unchanged".to_string();
                 false
             }
-            MasterEditOutcome::Refused => {
+            MasterEditOutcome::Refused | MasterEditOutcome::Cycle => {
                 self.status = format!("{label} refused: component caps or invalid target");
                 false
             }

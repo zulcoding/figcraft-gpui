@@ -1983,6 +1983,71 @@ fn create_component_and_insert_instance_ui(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn copy_paste_instance_closure_ui(cx: &mut TestAppContext) {
+    // PR35 clipboard closure: copy instance (and cache selection),
+    // paste beside it with definition reuse, one undo per paste;
+    // copy/paste inside master with fresh keys.
+    let (doc, frame, _label) = component_doc();
+    let (app, cx) = cx.add_window_view(|_window, cx| CraftApp::with_document(cx, doc, "test"));
+    app.update_in(cx, |app, _window, cx| {
+        reset_viewport(app);
+        app.selection = vec![frame];
+        app.create_component_selection(cx);
+        let comp = app.doc.components[0].id;
+        let variant = app.doc.components[0].default_variant;
+        assert_eq!(app.history.undo_depth(), 1);
+
+        // Copy the instance; paste with it selected redirects to
+        // its parent (root) with a hint, reusing the definition.
+        app.selection = vec![frame];
+        app.copy_selection(cx);
+        assert_eq!(app.clipboard.nodes.len(), 1);
+        assert_eq!(app.clipboard.components.len(), 1, "closure captured");
+        app.paste_clipboard(cx);
+        assert_eq!(app.selection.len(), 1);
+        let pasted = app.selection[0];
+        assert_ne!(pasted, frame);
+        assert!(app.doc.is_instance(pasted));
+        assert_eq!(app.doc.components.len(), 1, "definition reused, not duplicated");
+        assert_eq!(app.doc.find(pasted).unwrap().children[0].text, "Hello");
+        assert!(app.status.contains("beside the instance"), "{}", app.status);
+        assert_eq!(app.history.undo_depth(), 2, "paste is one undo step");
+        app.undo(cx);
+        assert!(app.doc.find(pasted).is_none());
+        app.redo(cx);
+        assert!(app.doc.find(pasted).is_some());
+
+        // Cache selection copies its instance.
+        let cache_label = app.doc.find(frame).unwrap().children[0].id;
+        app.selection = vec![cache_label];
+        app.copy_selection(cx);
+        assert_eq!(app.clipboard.nodes[0].id, frame, "cache normalized to instance");
+        assert!(app.status.contains("cache selection"), "{}", app.status);
+        assert_eq!(app.selection, vec![frame], "selection normalized");
+
+        // Copy/paste inside the master: label clones with a fresh key.
+        app.enter_master(comp, variant, cx);
+        let label_id = app.doc.components[0].variants[0].root.children[0].id;
+        let label_key = app.doc.master_node(comp, variant, label_id).unwrap().key;
+        app.master_selection = vec![label_id];
+        app.copy_selection(cx);
+        assert_eq!(app.clipboard.nodes.len(), 1);
+        app.paste_clipboard(cx);
+        assert_eq!(app.master_selection.len(), 1);
+        let pasted_label = app.master_selection[0];
+        assert_ne!(pasted_label, label_id);
+        let pasted_node = app.doc.master_node(comp, variant, pasted_label).unwrap();
+        assert_ne!(pasted_node.key, label_key, "fresh destination key");
+        assert_eq!(pasted_node.text, "Hello");
+        assert!(app.status.contains("in master"), "{}", app.status);
+        let depth = app.history.undo_depth();
+        app.undo(cx);
+        assert_eq!(app.history.undo_depth(), depth - 1, "master paste one undo");
+        assert!(app.doc.master_node(comp, variant, pasted_label).is_none());
+    });
+}
+
 fn component_doc() -> (Document, u64, u64) {
     // Frame + label; caller creates the component through the UI.
     let mut doc = Document::new();

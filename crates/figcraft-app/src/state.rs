@@ -849,59 +849,142 @@ impl CraftApp {
     }
 
     pub(crate) fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        if self.in_master() {
-            self.status = "Copy inside a master lands with clipboard closure (PR34)".to_string();
-            cx.notify();
-            return;
-        }
-        let clip = self.doc.copy(&self.selection);
-        if clip.is_empty() {
-            self.status = if self
+        // Clipboard closure (RFC 0002 §11): canvas instances and
+        // master authored nodes copy with their definition closure.
+        let (clip, had_cache) = if let Some((component, variant)) = self.master_target() {
+            let ids = self.master_top_level_selection();
+            if ids.contains(&self.master_root_id().unwrap_or(0)) {
+                self.status = "Master root cannot be copied (copy its children)".to_string();
+                cx.notify();
+                return;
+            }
+            (self.doc.copy_from_master(component, variant, &ids), false)
+        } else {
+            let had_cache = self
                 .selection
                 .iter()
-                .any(|&id| self.doc.is_instance(id) || self.doc.is_cache_descendant(id))
-            {
-                "Component instances cannot be copied yet (clipboard closure, PR34)".to_string()
-            } else {
-                "Nothing to copy".to_string()
-            };
+                .any(|&id| self.doc.is_cache_descendant(id));
+            self.normalize_selection_to_authored();
+            (self.doc.copy(&self.selection), had_cache)
+        };
+        if clip.is_empty() {
+            self.status = "Nothing to copy".to_string();
         } else {
-            self.status = format!("Copied {} node(s)", clip.nodes.len());
+            self.status = format!(
+                "Copied {} node(s){}",
+                clip.nodes.len(),
+                if had_cache {
+                    " (cache selection copied as its instance)"
+                } else {
+                    ""
+                }
+            );
             self.clipboard = clip;
         }
         cx.notify();
     }
     pub(crate) fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
-        if self.in_master() {
-            self.status = "Paste inside a master lands with clipboard closure (PR34)".to_string();
-            cx.notify();
-            return;
-        }
         if self.clipboard.is_empty() {
             self.status = "Clipboard is empty".to_string();
             cx.notify();
             return;
         }
-        // Paste into a single selected Frame; a single non-frame
-        // selection pastes as its sibling; otherwise root.
-        let target = self.single_selection();
         let snapshot = self.doc.clone();
         let clip = self.clipboard.clone();
+        let components_before = self.doc.components.len();
+        if let Some((component, variant)) = self.master_target() {
+            // Destination: single plain-frame/root selection pastes
+            // into it; instance/non-frame pastes beside it under
+            // its authored parent; otherwise the variant root.
+            // Never into a nested instance (§9).
+            let root = self.master_root_id().unwrap_or(0);
+            let parent = match self.master_single_selection() {
+                Some(sel) => match self.doc.master_node_ref(component, variant, sel) {
+                    Some(n) if n.kind == NodeKind::Frame && n.instance.is_none() => sel,
+                    _ => self.master_parent_id(sel).unwrap_or(root),
+                },
+                None => root,
+            };
+            let measurer = self.paint_measurer();
+            let (outcome, new_ids) =
+                self.doc
+                    .paste_into_master_with(component, variant, &clip, parent, &measurer);
+            match outcome {
+                MasterEditOutcome::Changed { pruned } => {
+                    if self.relayout(cx) {
+                        self.history.push_snapshot(snapshot);
+                        let imported = self.doc.components.len() - components_before;
+                        self.master_selection = new_ids.clone();
+                        self.status = format!(
+                            "Pasted {} node(s) in master{}{}",
+                            new_ids.len(),
+                            if imported > 0 {
+                                format!(", imported {imported} component(s)")
+                            } else {
+                                String::new()
+                            },
+                            if pruned > 0 {
+                                format!(" — {pruned} override(s) pruned")
+                            } else {
+                                String::new()
+                            }
+                        );
+                    } else {
+                        self.doc = snapshot;
+                    }
+                }
+                MasterEditOutcome::Cycle => {
+                    self.status =
+                        "Paste refused: would create a component cycle".to_string();
+                }
+                _ => {
+                    self.status = "Paste refused: component caps, id/key allocator, or destination domain"
+                        .to_string();
+                }
+            }
+            cx.notify();
+            return;
+        }
+        // Paste into a single selected Frame; a single non-frame
+        // selection pastes as its sibling; otherwise root. An
+        // instance/cache selection redirects to the instance's
+        // parent with a hint (§9: structure is the master's).
+        let mut hint = false;
+        let target = match self.single_selection() {
+            Some(sel) => {
+                let owner = self.doc.outermost_instance_ancestor(sel).unwrap_or(sel);
+                if self.doc.is_instance(owner) {
+                    hint = true;
+                    self.doc.parent_id(owner)
+                } else {
+                    Some(sel)
+                }
+            }
+            None => None,
+        };
         let new_ids = self.doc.paste(&clip, target);
         if new_ids.is_empty() {
-            self.status = if target
-                .map(|id| self.doc.is_instance(id) || self.doc.is_cache_descendant(id))
-                .unwrap_or(false)
-            {
-                "Cannot paste into a component instance".to_string()
-            } else {
-                "Paste refused: component caps, id allocator, or destination domain".to_string()
-            };
+            self.status =
+                "Paste refused: component caps, id allocator, or destination domain".to_string();
         } else if !self.relayout(cx) {
             self.doc = snapshot;
         } else {
             self.history.push_snapshot(snapshot);
-            self.status = format!("Pasted {} node(s)", new_ids.len());
+            let imported = self.doc.components.len() - components_before;
+            self.status = format!(
+                "Pasted {} node(s){}{}",
+                new_ids.len(),
+                if imported > 0 {
+                    format!(", imported {imported} component(s)")
+                } else {
+                    String::new()
+                },
+                if hint {
+                    " (pasted beside the instance — its structure is the master's)"
+                } else {
+                    ""
+                }
+            );
             self.selection = new_ids;
         }
         cx.notify();
@@ -2332,7 +2415,7 @@ impl CraftApp {
             MasterEditOutcome::Unchanged => {
                 self.status = "Unchanged".to_string();
             }
-            MasterEditOutcome::Refused => {
+            MasterEditOutcome::Refused | MasterEditOutcome::Cycle => {
                 return invalid(self, "Edit refused: component caps or value out of domain");
             }
         }
