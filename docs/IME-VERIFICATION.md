@@ -71,14 +71,23 @@ order above: `canvas-candidate-at-caret`, `canvas-commit-once`,
 Validate before committing evidence (CI also validates every
 committed pair):
 
-    figcraft-gpui --validate-ime-evidence docs/ime-evidence/<name>.manifest docs/ime-evidence/<name>.trace
+    figcraft-gpui --validate-ime-evidence docs/ime-evidence/<name>.manifest docs/ime-evidence/<name>.trace [path/to/tested-binary]
 
-Exit 0 = `VERIFIED-REAL` (complete IBus/Fcitx5 session, every row
-`pass`, trace hash/count match, no synthetic marker); exit 3 =
-`SYNTHETIC-ONLY` (well-formed synthetic record such as
-`synthetic-example.*` — explicitly not verification); exit 2 =
+Exit 0 = `REAL-CLAIM STRUCTURALLY VALID` (complete record, every
+row `pass`, trace hash/count match, no synthetic marker, artifact
+bytes present beside the manifest and hash-matching, binary
+hash-matching when given); exit 3 = `SYNTHETIC-ONLY` (well-formed
+synthetic record such as `synthetic-example.*`); exit 2 =
 rejected, with every problem listed (missing session metadata,
-synthetic labelled as real, placeholder/mismatched hashes,
-missing or failed checklist rows, bad timestamps, tampered
-trace). Only a `VERIFIED-REAL` pair for each of IBus and Fcitx5
-may change the status line at the top.
+synthetic labelled as real, placeholder/mismatched/missing
+artifact or binary hashes, missing or failed checklist rows, bad
+timestamps, tampered trace).
+
+A manifest is self-authored data and can never prove its own
+provenance: exit 0 is **not** verification and not a release
+gate. The status line at the top may change only after an
+independent reviewer attests, per IBus and per Fcitx5, that the
+recorded session actually happened on the named binary (watching
+the session or its unedited recording, checking artifacts against
+the checklist rows) — the validator only keeps incomplete or
+mislabelled records out.

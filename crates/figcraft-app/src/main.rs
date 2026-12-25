@@ -175,11 +175,15 @@ pub(crate) const GIT_SHA: &str = match option_env!("FIGCRAFT_GIT_SHA") {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // IME evidence validator (docs/IME-VERIFICATION.md): exit 0 =
-    // verified real IBus/Fcitx5 session, 3 = synthetic only (NOT
-    // real verification), 2 = rejected/unreadable.
+    // real claim structurally valid (provenance UNVERIFIED; a
+    // self-authored manifest cannot prove a session happened),
+    // 3 = synthetic only, 2 = rejected/unreadable. Artifacts are
+    // read from the manifest's directory (contained: canonical
+    // path must stay inside it) and hash-checked; an optional
+    // BINARY argument is hash-checked against binary_sha256.
     if args.first().map(String::as_str) == Some("--validate-ime-evidence") {
         let (Some(manifest_path), Some(trace_path)) = (args.get(1), args.get(2)) else {
-            eprintln!("usage: figcraft-gpui --validate-ime-evidence MANIFEST TRACE");
+            eprintln!("usage: figcraft-gpui --validate-ime-evidence MANIFEST TRACE [BINARY]");
             std::process::exit(2);
         };
         let read = |path: &str| {
@@ -188,9 +192,34 @@ fn main() {
                 std::process::exit(2);
             })
         };
-        match ime_evidence::validate_evidence(&read(manifest_path), &read(trace_path)) {
-            ime_evidence::Verdict::VerifiedReal => {
-                println!("VERIFIED-REAL: complete IBus/Fcitx5 session evidence");
+        let manifest_dir = std::path::Path::new(manifest_path)
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let contained_dir = std::fs::canonicalize(&manifest_dir).ok();
+        let resolve_artifact = |name: &str| -> Option<Vec<u8>> {
+            let dir = contained_dir.as_ref()?;
+            let path = std::fs::canonicalize(dir.join(name)).ok()?;
+            if !path.starts_with(dir) {
+                return None;
+            }
+            std::fs::read(path).ok()
+        };
+        let binary_bytes = args.get(3).map(|path| {
+            std::fs::read(path).unwrap_or_else(|e| {
+                eprintln!("cannot read {path}: {e}");
+                std::process::exit(2);
+            })
+        });
+        match ime_evidence::validate_evidence_with_artifacts(
+            &read(manifest_path),
+            &read(trace_path),
+            Some(&resolve_artifact),
+            binary_bytes.as_deref(),
+        ) {
+            ime_evidence::Verdict::RealClaimStructurallyValid => {
+                println!("REAL-CLAIM STRUCTURALLY VALID: record complete, artifact/binary hashes match where checked; session provenance UNVERIFIED - independent reviewer attestation of the actual IBus/Fcitx5 session is still required");
             }
             ime_evidence::Verdict::SyntheticOnly => {
                 println!("SYNTHETIC-ONLY: well-formed synthetic evidence; real IBus/Fcitx5 remains UNVERIFIED");
@@ -213,7 +242,7 @@ fn main() {
                 return;
             }
             "--help" | "-h" => {
-                println!("figcraft-gpui {VERSION} ({GIT_SHA})\n\nUsage: figcraft-gpui [FILE.craft.json]\n       figcraft-gpui --version\n       figcraft-gpui --validate-ime-evidence MANIFEST TRACE");
+                println!("figcraft-gpui {VERSION} ({GIT_SHA})\n\nUsage: figcraft-gpui [FILE.craft.json]\n       figcraft-gpui --version\n       figcraft-gpui --validate-ime-evidence MANIFEST TRACE [BINARY]");
                 return;
             }
             flag if flag.starts_with('-') => {

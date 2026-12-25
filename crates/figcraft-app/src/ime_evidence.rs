@@ -15,12 +15,22 @@
 //!   UTC timestamps, every checklist row `pass`, at least one hashed
 //!   artifact) and the trace hash/event count match the trace bytes
 //!   and the trace carries no synthetic marker. Honest synthetic
-//!   evidence validates as [`Verdict::SyntheticOnly`] — never as
-//!   real verification.
+//!   evidence validates as [`Verdict::SyntheticOnly`].
+//!
+//! A manifest is self-authored data: it can never prove its own
+//! provenance. The strongest verdict is therefore
+//! [`Verdict::RealClaimStructurallyValid`] — the record is complete
+//! and internally consistent (and, via
+//! [`validate_evidence_with_artifacts`], its artifact/binary bytes
+//! match their hashes), but whether a real session actually
+//! happened stays **UNVERIFIED** until an independent reviewer
+//! attests the session and artifacts. Nothing here is a release
+//! gate or a substitute for that attestation.
 //!
 //! The binary exposes this as
-//! `figcraft-gpui --validate-ime-evidence MANIFEST TRACE`
-//! (exit 0 = verified real, 3 = synthetic only, 2 = rejected).
+//! `figcraft-gpui --validate-ime-evidence MANIFEST TRACE [BINARY]`
+//! (exit 0 = real claim structurally valid, provenance unverified;
+//! 3 = synthetic only; 2 = rejected).
 
 /// Checklist row ids, mirroring `docs/IME-VERIFICATION.md`. Every
 /// row must be present exactly once in an evidence manifest.
@@ -68,9 +78,12 @@ const EVENT_KINDS: [&str; 8] = [
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    /// Complete, internally consistent evidence of a real
-    /// IBus/Fcitx5 session with every checklist row passing.
-    VerifiedReal,
+    /// Complete, internally consistent *claim* of a real
+    /// IBus/Fcitx5 session. Provenance is NOT verified by this
+    /// verdict: self-authored data cannot prove a session
+    /// happened. Independent reviewer attestation of the actual
+    /// session/artifacts is still required.
+    RealClaimStructurallyValid,
     /// Well-formed evidence that is explicitly synthetic. This is
     /// NOT real CJK IME verification.
     SyntheticOnly,
@@ -218,10 +231,31 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
 }
 
 /// Validate an evidence manifest (`key: value` lines, `#` comments)
-/// against its trace text. Collects every problem instead of
-/// failing on the first, so a recorder can fix a session record in
-/// one pass.
+/// against its trace text, structurally only (artifact/binary
+/// bytes not checked). Collects every problem instead of failing
+/// on the first, so a recorder can fix a session record in one
+/// pass.
+/// Resolves an artifact name from a manifest to its actual bytes.
+pub(crate) type ArtifactResolver<'a> = dyn Fn(&str) -> Option<Vec<u8>> + 'a;
+
 pub(crate) fn validate_evidence(manifest: &str, trace: &str) -> Verdict {
+    validate_evidence_with_artifacts(manifest, trace, None, None)
+}
+
+/// As [`validate_evidence`], plus integrity of the actual bytes:
+/// when `artifact_bytes` is given, every artifact named by a real
+/// claim must resolve to bytes whose SHA-256 matches the manifest
+/// (missing/mismatched artifact = rejected); when `binary_bytes`
+/// is given, its SHA-256 must match `binary_sha256`. Even with
+/// bytes matching, the verdict is only
+/// [`Verdict::RealClaimStructurallyValid`] — provenance of the
+/// session itself remains unverified without attestation.
+pub(crate) fn validate_evidence_with_artifacts(
+    manifest: &str,
+    trace: &str,
+    artifact_bytes: Option<&ArtifactResolver<'_>>,
+    binary_bytes: Option<&[u8]>,
+) -> Verdict {
     let mut errors: Vec<String> = Vec::new();
     let mut fields: Vec<(&str, &str)> = Vec::new();
     for (n, line) in manifest.lines().enumerate() {
@@ -400,7 +434,23 @@ pub(crate) fn validate_evidence(manifest: &str, trace: &str) -> Verdict {
                             && !name.starts_with('/')
                             && !name.split('/').any(|p| p == "..")
                             && is_sha256_hex(hash)
-                            && !is_placeholder_hash(hash) => {}
+                            && !is_placeholder_hash(hash) =>
+                    {
+                        if real {
+                            if let Some(resolve) = artifact_bytes {
+                                match resolve(name) {
+                                    Some(bytes)
+                                        if sha256_hex(&bytes).eq_ignore_ascii_case(hash) => {}
+                                    Some(_) => errors.push(format!(
+                                        "artifact `{name}` bytes do not match manifest SHA-256"
+                                    )),
+                                    None => errors.push(format!(
+                                        "artifact `{name}` missing/unreadable: a real claim needs the actual artifact bytes"
+                                    )),
+                                }
+                            }
+                        }
+                    }
                     _ => errors.push(format!(
                         "artifact `{item}` is not `relative-name:sha256hex`"
                     )),
@@ -485,9 +535,15 @@ pub(crate) fn validate_evidence(manifest: &str, trace: &str) -> Verdict {
         errors.push("synthetic trace must carry a `source: synthetic...` header".into());
     }
 
+    if let (true, Some(bytes), Some(claimed)) = (real, binary_bytes, get("binary_sha256")) {
+        if !sha256_hex(bytes).eq_ignore_ascii_case(claimed) {
+            errors.push("binary bytes do not match binary_sha256".into());
+        }
+    }
+
     if errors.is_empty() {
         if real {
-            Verdict::VerifiedReal
+            Verdict::RealClaimStructurallyValid
         } else {
             Verdict::SyntheticOnly
         }
@@ -592,13 +648,15 @@ pub(crate) mod fixtures {
             expected_marked: false,
         },
         Fixture {
-            name: "focus-loss-flush-once",
+            name: "focus-loss-simulated-flush",
             initial: "x",
             events: &[
                 ImeEvent::CompositionStart("中文"),
-                // Blur flushes the preedit exactly once (state.rs
-                // field/canvas flush: marked cleared, text kept);
-                // focus gain must not resurrect or duplicate it.
+                // Simulated TextInput-level blur transition only:
+                // marked cleared, text kept. This does NOT execute
+                // the production state.rs flush (covered by the
+                // interaction tests); focus gain must not
+                // resurrect or duplicate the flushed preedit.
                 ImeEvent::FocusLoss,
                 ImeEvent::FocusGain,
                 ImeEvent::CompositionStart("文"),
@@ -705,7 +763,10 @@ pub(crate) mod fixtures {
                     input.marked = None;
                     false
                 }
-                ImeEvent::FocusGain => input.marked.is_some(),
+                // Gain never creates/resurrects a marked range;
+                // in this sequence it follows a flush, so the
+                // preedit must stay unmarked, kept exactly once.
+                ImeEvent::FocusGain => false,
             };
             if input.marked.is_some() != expect_marked {
                 return Err(format!(
@@ -913,11 +974,63 @@ mod tests {
     }
 
     #[test]
-    fn complete_real_evidence_verifies() {
+    fn complete_real_claim_is_structurally_valid_not_verified() {
+        // Even a complete, consistent real claim is only
+        // structurally valid: self-authored data cannot verify
+        // that a session happened (Dot #37 R1 P1). There is no
+        // verified-real verdict to reach.
         let trace = real_trace();
         assert_eq!(
             validate_evidence(&real_manifest(&trace), &trace),
-            Verdict::VerifiedReal
+            Verdict::RealClaimStructurallyValid
+        );
+    }
+
+    #[test]
+    fn real_claim_artifact_and_binary_bytes_must_match() {
+        let trace = real_trace();
+        let artifact = b"fake-png-bytes".to_vec();
+        let manifest = real_manifest(&trace).replace(&"b2".repeat(32), &sha256_hex(&artifact));
+        let resolve = |name: &str| (name == "candidate-window.png").then(|| artifact.clone());
+        // Matching artifact bytes: structurally valid claim.
+        assert_eq!(
+            super::validate_evidence_with_artifacts(&manifest, &trace, Some(&resolve), None),
+            Verdict::RealClaimStructurallyValid
+        );
+        // Missing artifact bytes: rejected (a nonexistent artifact
+        // must not pass).
+        let missing = |_: &str| None;
+        assert!(matches!(
+            super::validate_evidence_with_artifacts(&manifest, &trace, Some(&missing), None),
+            Verdict::Rejected(ref e) if e.iter().any(|e| e.contains("missing/unreadable"))
+        ));
+        // Tampered artifact bytes: rejected.
+        let tampered = |_: &str| Some(b"other-bytes".to_vec());
+        assert!(matches!(
+            super::validate_evidence_with_artifacts(&manifest, &trace, Some(&tampered), None),
+            Verdict::Rejected(ref e) if e.iter().any(|e| e.contains("do not match"))
+        ));
+        // Binary bytes not matching binary_sha256: rejected.
+        assert!(matches!(
+            super::validate_evidence_with_artifacts(
+                &manifest,
+                &trace,
+                Some(&resolve),
+                Some(b"not-the-binary")
+            ),
+            Verdict::Rejected(ref e) if e.iter().any(|e| e.contains("binary bytes"))
+        ));
+        // Matching binary bytes (hash pinned in manifest): valid.
+        let binary = b"figcraft-binary".to_vec();
+        let manifest = manifest.replace(&"a1".repeat(32), &sha256_hex(&binary));
+        assert_eq!(
+            super::validate_evidence_with_artifacts(
+                &manifest,
+                &trace,
+                Some(&resolve),
+                Some(&binary)
+            ),
+            Verdict::RealClaimStructurallyValid
         );
     }
 
@@ -1046,9 +1159,10 @@ mod tests {
     #[test]
     fn committed_evidence_examples_validate() {
         // Every manifest committed under docs/ime-evidence/ must
-        // validate with its paired trace; a synthetic example must
-        // stay SyntheticOnly, a real one must be VerifiedReal.
-        // This is the CI gate that keeps fake real evidence out.
+        // validate with its paired trace AND its actual artifact
+        // bytes; a synthetic example must stay SyntheticOnly, a
+        // real claim at most RealClaimStructurallyValid (CI checks
+        // structure/integrity, never provenance).
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/ime-evidence");
         let mut manifests: Vec<_> = std::fs::read_dir(&dir)
             .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
@@ -1065,9 +1179,17 @@ mod tests {
             let trace_path = path.with_extension("trace");
             let trace = std::fs::read_to_string(&trace_path)
                 .unwrap_or_else(|e| panic!("read {}: {e}", trace_path.display()));
-            let verdict = validate_evidence(&manifest, &trace);
+            let artifact_dir = dir.clone();
+            let resolve = move |name: &str| std::fs::read(artifact_dir.join(name)).ok();
+            let verdict =
+                super::validate_evidence_with_artifacts(&manifest, &trace, Some(&resolve), None);
             if manifest.contains("kind: real") {
-                assert_eq!(verdict, Verdict::VerifiedReal, "{}", path.display());
+                assert_eq!(
+                    verdict,
+                    Verdict::RealClaimStructurallyValid,
+                    "{}",
+                    path.display()
+                );
             } else {
                 assert_eq!(verdict, Verdict::SyntheticOnly, "{}", path.display());
             }
