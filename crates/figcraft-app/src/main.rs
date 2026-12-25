@@ -197,15 +197,9 @@ fn main() {
             .filter(|d| !d.as_os_str().is_empty())
             .map(|d| d.to_path_buf())
             .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let contained_dir = std::fs::canonicalize(&manifest_dir).ok();
-        let resolve_artifact = |name: &str| -> Option<Vec<u8>> {
-            let dir = contained_dir.as_ref()?;
-            let path = std::fs::canonicalize(dir.join(name)).ok()?;
-            if !path.starts_with(dir) {
-                return None;
-            }
-            std::fs::read(path).ok()
-        };
+        // Same contained resolver as the committed-evidence CI
+        // test, so CI and CLI accept exactly the same bundles.
+        let resolve_artifact = ime_evidence::contained_artifact_resolver(&manifest_dir);
         let binary_bytes = args.get(3).map(|path| {
             std::fs::read(path).unwrap_or_else(|e| {
                 eprintln!("cannot read {path}: {e}");

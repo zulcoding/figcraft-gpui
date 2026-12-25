@@ -233,6 +233,27 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
 /// Resolves an artifact name from a manifest to its actual bytes.
 pub(crate) type ArtifactResolver<'a> = dyn Fn(&str) -> Option<Vec<u8>> + 'a;
 
+/// The one contained artifact resolver shared by the CLI and the
+/// committed-evidence CI test (Dot #37 R2 P2: CI must not bless a
+/// bundle the CLI refuses). Artifacts live beside the manifest:
+/// the candidate's canonical path must stay inside the manifest
+/// directory's canonical path and be a regular file, so `..`,
+/// absolute paths, and symlinks pointing outside resolve to
+/// `None` (missing) instead of escaping.
+pub(crate) fn contained_artifact_resolver(
+    manifest_dir: &std::path::Path,
+) -> impl Fn(&str) -> Option<Vec<u8>> {
+    let contained_dir = std::fs::canonicalize(manifest_dir).ok();
+    move |name: &str| {
+        let dir = contained_dir.as_ref()?;
+        let path = std::fs::canonicalize(dir.join(name)).ok()?;
+        if !path.starts_with(dir) || !path.is_file() {
+            return None;
+        }
+        std::fs::read(path).ok()
+    }
+}
+
 /// Validate an evidence manifest (`key: value` lines, `#` comments)
 /// against its trace text, structurally only (artifact/binary
 /// bytes not checked). Test-only convenience; the CLI always
@@ -1157,6 +1178,34 @@ mod tests {
     }
 
     #[test]
+    fn contained_resolver_rejects_symlink_and_escape() {
+        // Shared CLI/CI resolver (Dot #37 R2 P2): local regular
+        // file resolves; missing, `..` escape, and a symlink to a
+        // sibling outside the manifest dir do not.
+        let base =
+            std::env::temp_dir().join(format!("figcraft-ime-resolver-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let manifest_dir = base.join("evidence");
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(manifest_dir.join("shot.png"), b"png-bytes").unwrap();
+        std::fs::write(base.join("outside.png"), b"outside-bytes").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(base.join("outside.png"), manifest_dir.join("link.png"))
+            .unwrap();
+        let resolve = super::contained_artifact_resolver(&manifest_dir);
+        assert_eq!(resolve("shot.png").as_deref(), Some(&b"png-bytes"[..]));
+        assert_eq!(resolve("missing.png"), None);
+        assert_eq!(resolve("../outside.png"), None);
+        #[cfg(unix)]
+        assert_eq!(
+            resolve("link.png"),
+            None,
+            "symlink outside must not resolve"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn committed_evidence_examples_validate() {
         // Every manifest committed under docs/ime-evidence/ must
         // validate with its paired trace AND its actual artifact
@@ -1179,8 +1228,7 @@ mod tests {
             let trace_path = path.with_extension("trace");
             let trace = std::fs::read_to_string(&trace_path)
                 .unwrap_or_else(|e| panic!("read {}: {e}", trace_path.display()));
-            let artifact_dir = dir.clone();
-            let resolve = move |name: &str| std::fs::read(artifact_dir.join(name)).ok();
+            let resolve = super::contained_artifact_resolver(&dir);
             let verdict =
                 super::validate_evidence_with_artifacts(&manifest, &trace, Some(&resolve), None);
             if manifest.contains("kind: real") {
