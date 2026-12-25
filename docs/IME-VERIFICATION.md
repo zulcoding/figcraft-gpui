@@ -7,7 +7,10 @@ matrix that calls the handler exactly as a platform IME would
 marked cancel/commit, UTF-16 surrogate ranges, reversed/clamped
 selection, inner composition selection, unmark, empty mark,
 numeric-field sanitisation, multiline candidate bounds, hug-text
-resize on commit = one undo).
+resize on commit = one undo, and focus transitions mid-composition:
+Properties Tab / field switch and canvas <-> Properties flush the
+preedit exactly once with no marked state leaking into the next
+input).
 
 Synthetic tests do **not** prove a real input-method session works.
 No real IBus or Fcitx5 smoke test has been run yet; do not claim
