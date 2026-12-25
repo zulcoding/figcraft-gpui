@@ -1,0 +1,9 @@
+# figcraft-ime-trace/1
+source: synthetic-fixture
+fixture: jp-candidate-commit
+event: t_ms=0 kind=composition-start preedit=に
+event: t_ms=100 kind=composition-update preedit=にほ
+event: t_ms=200 kind=composition-update preedit=にほんご
+event: t_ms=300 kind=candidate-select index=0 candidates=日本語|二本語 text=日本語
+final-buffer: 日本語
+final-marked: none

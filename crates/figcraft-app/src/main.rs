@@ -5,6 +5,7 @@
 //! The document model lives in the `figcraft-doc` crate (pure Rust).
 
 mod canvas;
+mod ime_evidence;
 mod input;
 #[cfg(test)]
 mod interaction_tests;
@@ -173,6 +174,37 @@ pub(crate) const GIT_SHA: &str = match option_env!("FIGCRAFT_GIT_SHA") {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // IME evidence validator (docs/IME-VERIFICATION.md): exit 0 =
+    // verified real IBus/Fcitx5 session, 3 = synthetic only (NOT
+    // real verification), 2 = rejected/unreadable.
+    if args.first().map(String::as_str) == Some("--validate-ime-evidence") {
+        let (Some(manifest_path), Some(trace_path)) = (args.get(1), args.get(2)) else {
+            eprintln!("usage: figcraft-gpui --validate-ime-evidence MANIFEST TRACE");
+            std::process::exit(2);
+        };
+        let read = |path: &str| {
+            std::fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("cannot read {path}: {e}");
+                std::process::exit(2);
+            })
+        };
+        match ime_evidence::validate_evidence(&read(manifest_path), &read(trace_path)) {
+            ime_evidence::Verdict::VerifiedReal => {
+                println!("VERIFIED-REAL: complete IBus/Fcitx5 session evidence");
+            }
+            ime_evidence::Verdict::SyntheticOnly => {
+                println!("SYNTHETIC-ONLY: well-formed synthetic evidence; real IBus/Fcitx5 remains UNVERIFIED");
+                std::process::exit(3);
+            }
+            ime_evidence::Verdict::Rejected(errors) => {
+                for error in &errors {
+                    eprintln!("rejected: {error}");
+                }
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     let mut initial: Option<(figcraft_doc::Document, String)> = None;
     for arg in &args {
         match arg.as_str() {
@@ -181,7 +213,7 @@ fn main() {
                 return;
             }
             "--help" | "-h" => {
-                println!("figcraft-gpui {VERSION} ({GIT_SHA})\n\nUsage: figcraft-gpui [FILE.craft.json]\n       figcraft-gpui --version");
+                println!("figcraft-gpui {VERSION} ({GIT_SHA})\n\nUsage: figcraft-gpui [FILE.craft.json]\n       figcraft-gpui --version\n       figcraft-gpui --validate-ime-evidence MANIFEST TRACE");
                 return;
             }
             flag if flag.starts_with('-') => {

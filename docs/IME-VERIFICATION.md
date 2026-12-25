@@ -44,3 +44,41 @@ Wayland (not XWayland):
 
 Until a filled-in copy of this checklist exists in evidence, the
 status line at the top stays UNVERIFIED.
+
+## Evidence format + validator (synthetic fixtures are not evidence)
+
+Deterministic synthetic IME event fixtures (composition
+start/update, candidate selection, commit, cancel, unmark, focus
+loss/gain) replay against the text-input handler in
+`crates/figcraft-app/src/ime_evidence.rs` and render canonical
+traces headed `source: synthetic-fixture`. They prove handler
+behaviour only.
+
+A recorded session is a pair of files in `docs/ime-evidence/`:
+`<name>.manifest` (`key: value` lines: format, kind, ime, engine,
+engine/ime versions, distro, compositor, display_server
+`x11|wayland` — XWayland does not count, binary version +
+SHA-256, UTC `started_at`/`ended_at`, trace SHA-256 + event
+count, checklist rows, hashed artifacts) and `<name>.trace`
+(`event: t_ms=<ms> kind=<composition-start|composition-update|
+candidate-select|commit|cancel|unmark|focus-loss|focus-gain> ...`
+lines, non-decreasing `t_ms`). Checklist row ids, in checklist
+order above: `canvas-candidate-at-caret`, `canvas-commit-once`,
+`canvas-escape-cancel`, `canvas-click-elsewhere`,
+`canvas-hug-resize`, `properties-name`, `properties-numeric`,
+`switch-ime-focus`.
+
+Validate before committing evidence (CI also validates every
+committed pair):
+
+    figcraft-gpui --validate-ime-evidence docs/ime-evidence/<name>.manifest docs/ime-evidence/<name>.trace
+
+Exit 0 = `VERIFIED-REAL` (complete IBus/Fcitx5 session, every row
+`pass`, trace hash/count match, no synthetic marker); exit 3 =
+`SYNTHETIC-ONLY` (well-formed synthetic record such as
+`synthetic-example.*` — explicitly not verification); exit 2 =
+rejected, with every problem listed (missing session metadata,
+synthetic labelled as real, placeholder/mismatched hashes,
+missing or failed checklist rows, bad timestamps, tampered
+trace). Only a `VERIFIED-REAL` pair for each of IBus and Fcitx5
+may change the status line at the top.
