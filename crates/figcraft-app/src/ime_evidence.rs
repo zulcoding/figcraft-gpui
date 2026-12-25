@@ -230,14 +230,14 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     h.iter().map(|v| format!("{v:08x}")).collect()
 }
 
-/// Validate an evidence manifest (`key: value` lines, `#` comments)
-/// against its trace text, structurally only (artifact/binary
-/// bytes not checked). Collects every problem instead of failing
-/// on the first, so a recorder can fix a session record in one
-/// pass.
 /// Resolves an artifact name from a manifest to its actual bytes.
 pub(crate) type ArtifactResolver<'a> = dyn Fn(&str) -> Option<Vec<u8>> + 'a;
 
+/// Validate an evidence manifest (`key: value` lines, `#` comments)
+/// against its trace text, structurally only (artifact/binary
+/// bytes not checked). Test-only convenience; the CLI always
+/// checks artifact bytes via [`validate_evidence_with_artifacts`].
+#[cfg(test)]
 pub(crate) fn validate_evidence(manifest: &str, trace: &str) -> Verdict {
     validate_evidence_with_artifacts(manifest, trace, None, None)
 }
