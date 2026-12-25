@@ -1103,6 +1103,82 @@ fn properties_name_ime_commit_one_undo(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn properties_ime_tab_and_field_switch_flush_once(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let rect = id_of_kind(app, NodeKind::Rectangle);
+        app.selection = vec![rect];
+
+        // Tab is a focus transition, not an IME commit key: the live
+        // preedit must flush into Name exactly once, then X activates
+        // with no marked state leaked from Name.
+        app.activate_field(FieldId::Name, window, cx);
+        app.replace_and_mark_text_in_range(None, "にほ", None, window, cx);
+        assert!(app.fields[FieldId::Name.idx()].input.marked.is_some());
+        app.field_key_down(FieldId::Name, &key("tab"), window, cx);
+        assert_eq!(app.doc.find(rect).unwrap().name, "にほ");
+        assert_eq!(app.active_field, Some(FieldId::X));
+        assert!(app.fields[FieldId::Name.idx()].input.marked.is_none());
+        assert!(app.fields[FieldId::X.idx()].input.marked.is_none());
+        assert_eq!(app.history.undo_depth(), 1);
+
+        // Clicking/activating another field mid-composition follows
+        // the same blur rule: numeric preedit is sanitised, applied
+        // once, and Y starts clean.
+        app.replace_and_mark_text_in_range(None, "1a2", None, window, cx);
+        assert_eq!(app.fields[FieldId::X.idx()].input.buffer, "12");
+        assert!(app.fields[FieldId::X.idx()].input.marked.is_some());
+        app.activate_field(FieldId::Y, window, cx);
+        assert_eq!(app.doc.find(rect).unwrap().x, 12.0);
+        assert_eq!(app.active_field, Some(FieldId::Y));
+        assert!(app.fields[FieldId::X.idx()].input.marked.is_none());
+        assert!(app.fields[FieldId::Y.idx()].input.marked.is_none());
+        assert_eq!(app.history.undo_depth(), 2);
+    });
+}
+
+#[gpui::test]
+fn ime_focus_transition_canvas_properties_both_ways(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    app.update_in(cx, |app, window, cx| {
+        reset_viewport(app);
+        let text = id_of_kind(app, NodeKind::Text);
+        let snap = app.doc.clone();
+        app.begin_text_edit(text, false, snap, cx);
+        app.on_key_down(&key("end"), window, cx);
+        app.replace_and_mark_text_in_range(None, "日本", None, window, cx);
+        assert!(app.text_edit.as_ref().unwrap().marked.is_some());
+
+        // Canvas -> Properties: activating Name first commits the
+        // canvas session (preedit kept once), then Name starts with
+        // no composition of its own.
+        app.activate_field(FieldId::Name, window, cx);
+        assert!(app.text_edit.is_none());
+        assert_eq!(app.doc.find(text).unwrap().text, "Hello, Figcraft GPUI日本");
+        assert_eq!(app.active_field, Some(FieldId::Name));
+        assert!(app.fields[FieldId::Name.idx()].input.marked.is_none());
+        assert_eq!(app.history.undo_depth(), 1);
+
+        // Properties -> canvas: a canvas press flushes the field's
+        // live preedit exactly once and clears the active field.
+        app.replace_and_mark_text_in_range(None, "名前", None, window, cx);
+        assert!(app.fields[FieldId::Name.idx()].input.marked.is_some());
+        app.canvas_mouse_down(&down(50.0, 50.0), window, cx);
+        app.canvas_mouse_up(&up(50.0, 50.0), window, cx);
+        assert_eq!(app.doc.find(text).unwrap().name, "名前");
+        assert_eq!(
+            app.doc.find(text).unwrap().text,
+            "Hello, Figcraft GPUI日本",
+            "canvas preedit must not be applied twice"
+        );
+        assert_eq!(app.active_field, None);
+        assert!(app.fields[FieldId::Name.idx()].input.marked.is_none());
+        assert_eq!(app.history.undo_depth(), 2);
+    });
+}
+
+#[gpui::test]
 fn properties_numeric_and_hex_validation(cx: &mut TestAppContext) {
     let (app, cx) = setup(cx);
     app.update_in(cx, |app, window, cx| {
