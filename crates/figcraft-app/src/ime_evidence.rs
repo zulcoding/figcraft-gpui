@@ -242,7 +242,7 @@ pub(crate) fn validate_evidence(manifest: &str, trace: &str) -> Verdict {
     validate_evidence_with_artifacts(manifest, trace, None, None)
 }
 
-/// As [`validate_evidence`], plus integrity of the actual bytes:
+/// Structural validation plus integrity of the actual bytes:
 /// when `artifact_bytes` is given, every artifact named by a real
 /// claim must resolve to bytes whose SHA-256 matches the manifest
 /// (missing/mismatched artifact = rejected); when `binary_bytes`
