@@ -1,0 +1,20 @@
+# Synthetic example ONLY. This is not a real IBus/Fcitx5 session
+# and must never be cited as CJK IME verification. It exists so the
+# evidence format + validator have a committed, CI-checked example.
+format: figcraft-ime-evidence/1
+kind: synthetic
+ime: synthetic
+engine: synthetic-fixture
+engine_version: synthetic-1
+ime_version: synthetic-1
+distro: synthetic-none
+compositor: synthetic-none
+display_server: none
+binary_version: synthetic-fixture
+binary_sha256: none
+started_at: 2026-12-26T03:50:00Z
+ended_at: 2026-12-26T03:50:01Z
+trace_sha256: 56b54aa9f6b6c576f6a6060b26113c5c62074f44d82259a83ed26e69cc7649bf
+trace_events: 4
+checklist: canvas-candidate-at-caret=not-run, canvas-commit-once=not-run, canvas-escape-cancel=not-run, canvas-click-elsewhere=not-run, canvas-hug-resize=not-run, properties-name=not-run, properties-numeric=not-run, switch-ime-focus=not-run
+artifacts: none

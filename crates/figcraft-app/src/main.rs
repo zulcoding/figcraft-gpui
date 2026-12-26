@@ -5,6 +5,7 @@
 //! The document model lives in the `figcraft-doc` crate (pure Rust).
 
 mod canvas;
+mod ime_evidence;
 mod input;
 #[cfg(test)]
 mod interaction_tests;
@@ -173,6 +174,60 @@ pub(crate) const GIT_SHA: &str = match option_env!("FIGCRAFT_GIT_SHA") {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // IME evidence validator (docs/IME-VERIFICATION.md): exit 0 =
+    // real claim structurally valid (provenance UNVERIFIED; a
+    // self-authored manifest cannot prove a session happened),
+    // 3 = synthetic only, 2 = rejected/unreadable. Artifacts are
+    // read from the manifest's directory (contained: canonical
+    // path must stay inside it) and hash-checked; an optional
+    // BINARY argument is hash-checked against binary_sha256.
+    if args.first().map(String::as_str) == Some("--validate-ime-evidence") {
+        let (Some(manifest_path), Some(trace_path)) = (args.get(1), args.get(2)) else {
+            eprintln!("usage: figcraft-gpui --validate-ime-evidence MANIFEST TRACE [BINARY]");
+            std::process::exit(2);
+        };
+        let read = |path: &str| {
+            std::fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("cannot read {path}: {e}");
+                std::process::exit(2);
+            })
+        };
+        let manifest_dir = std::path::Path::new(manifest_path)
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        // Same contained resolver as the committed-evidence CI
+        // test, so CI and CLI accept exactly the same bundles.
+        let resolve_artifact = ime_evidence::contained_artifact_resolver(&manifest_dir);
+        let binary_bytes = args.get(3).map(|path| {
+            std::fs::read(path).unwrap_or_else(|e| {
+                eprintln!("cannot read {path}: {e}");
+                std::process::exit(2);
+            })
+        });
+        match ime_evidence::validate_evidence_with_artifacts(
+            &read(manifest_path),
+            &read(trace_path),
+            Some(&resolve_artifact),
+            binary_bytes.as_deref(),
+        ) {
+            ime_evidence::Verdict::RealClaimStructurallyValid => {
+                println!("REAL-CLAIM STRUCTURALLY VALID: record complete, artifact/binary hashes match where checked; session provenance UNVERIFIED - independent reviewer attestation of the actual IBus/Fcitx5 session is still required");
+            }
+            ime_evidence::Verdict::SyntheticOnly => {
+                println!("SYNTHETIC-ONLY: well-formed synthetic evidence; real IBus/Fcitx5 remains UNVERIFIED");
+                std::process::exit(3);
+            }
+            ime_evidence::Verdict::Rejected(errors) => {
+                for error in &errors {
+                    eprintln!("rejected: {error}");
+                }
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     let mut initial: Option<(figcraft_doc::Document, String)> = None;
     for arg in &args {
         match arg.as_str() {
@@ -181,7 +236,7 @@ fn main() {
                 return;
             }
             "--help" | "-h" => {
-                println!("figcraft-gpui {VERSION} ({GIT_SHA})\n\nUsage: figcraft-gpui [FILE.craft.json]\n       figcraft-gpui --version");
+                println!("figcraft-gpui {VERSION} ({GIT_SHA})\n\nUsage: figcraft-gpui [FILE.craft.json]\n       figcraft-gpui --version\n       figcraft-gpui --validate-ime-evidence MANIFEST TRACE [BINARY]");
                 return;
             }
             flag if flag.starts_with('-') => {
