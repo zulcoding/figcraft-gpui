@@ -112,6 +112,16 @@ fn validate_inner(doc: &mut Document, rebuild_cache: bool) -> Result<(), String>
             }
             check(n.w, 1.0, SIZE_MAX, "w", n.id)?;
             check(n.h, 1.0, SIZE_MAX, "h", n.id)?;
+            // Same domain as Document::set_font_size. Component
+            // documents enforce this in their validator; plain and
+            // legacy documents must not load/save a font size the
+            // editor itself would refuse (zero/negative/huge).
+            if !n.font_size.is_finite() || n.font_size <= 0.0 || n.font_size > SIZE_MAX {
+                return Err(format!(
+                    "node {}: font_size {} outside supported domain (0, {SIZE_MAX}]",
+                    n.id, n.font_size
+                ));
+            }
             for axis in [&n.sizing.width, &n.sizing.height] {
                 if axis.mode == SizeMode::Fill {
                     check(axis.basis, 1.0, SIZE_MAX, "fill basis", n.id)?;
@@ -230,6 +240,22 @@ mod tests {
         assert_eq!(back.find(f).unwrap().layout.unwrap().gap, 12.0);
         assert_eq!(back.find(c).unwrap().sizing.width.basis, 100.0);
         assert!(back.find(c).unwrap().offset.is_none());
+    }
+
+    #[test]
+    fn font_size_domain_enforced_on_load_and_save() {
+        for bad in ["0.0", "-1.0", "1000000.1"] {
+            let json = legacy().replacen("\"font_size\":16.0", &format!("\"font_size\":{bad}"), 1);
+            let err = Document::from_json(&json).unwrap_err();
+            assert!(err.contains("font_size"), "{bad}: {err}");
+        }
+        // Boundary accepted, matching set_font_size's (0, 1e6].
+        let json = legacy().replacen("\"font_size\":16.0", "\"font_size\":1000000.0", 1);
+        assert!(Document::from_json(&json).is_ok());
+        // Save path refuses too: never write a file that cannot reopen.
+        let mut doc = Document::from_json(legacy()).unwrap();
+        doc.find_mut(1).unwrap().font_size = 0.0;
+        assert!(doc.to_json().unwrap_err().contains("font_size"));
     }
 
     #[test]
