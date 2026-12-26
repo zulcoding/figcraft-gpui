@@ -112,6 +112,18 @@ fn validate_inner(doc: &mut Document, rebuild_cache: bool) -> Result<(), String>
             }
             check(n.w, 1.0, SIZE_MAX, "w", n.id)?;
             check(n.h, 1.0, SIZE_MAX, "h", n.id)?;
+            // Same domain as Document::set_font_size, Text nodes
+            // only (font_size is meaningless elsewhere; component
+            // validator scopes it the same way, and legacy files
+            // may carry an unused value on non-Text nodes).
+            if n.kind == NodeKind::Text
+                && (!n.font_size.is_finite() || n.font_size <= 0.0 || n.font_size > SIZE_MAX)
+            {
+                return Err(format!(
+                    "node {}: font_size {} outside supported domain (0, {SIZE_MAX}]",
+                    n.id, n.font_size
+                ));
+            }
             for axis in [&n.sizing.width, &n.sizing.height] {
                 if axis.mode == SizeMode::Fill {
                     check(axis.basis, 1.0, SIZE_MAX, "fill basis", n.id)?;
@@ -230,6 +242,34 @@ mod tests {
         assert_eq!(back.find(f).unwrap().layout.unwrap().gap, 12.0);
         assert_eq!(back.find(c).unwrap().sizing.width.basis, 100.0);
         assert!(back.find(c).unwrap().offset.is_none());
+    }
+
+    #[test]
+    fn font_size_domain_enforced_on_load_and_save() {
+        // Nested Text child (id 2) carries the meaningful font_size.
+        let text_legacy = legacy().replace("\"kind\":\"Rectangle\"", "\"kind\":\"Text\"");
+        for bad in ["0.0", "-1.0", "1000000.1"] {
+            let json = text_legacy.replace(
+                "\"id\":2,\"kind\":\"Text\",\"name\":\"R\",\"x\":130.0,\"y\":90.0,\"w\":50.0,\"h\":40.0,\"fill\":{\"r\":1,\"g\":2,\"b\":3,\"a\":255},\"text\":\"\",\"font_size\":16.0",
+                &format!("\"id\":2,\"kind\":\"Text\",\"name\":\"R\",\"x\":130.0,\"y\":90.0,\"w\":50.0,\"h\":40.0,\"fill\":{{\"r\":1,\"g\":2,\"b\":3,\"a\":255}},\"text\":\"\",\"font_size\":{bad}"),
+            );
+            let err = Document::from_json(&json).unwrap_err();
+            assert!(err.contains("font_size"), "{bad}: {err}");
+        }
+        // Boundary accepted, matching set_font_size's (0, 1e6].
+        let json = text_legacy.replace(
+            "\"text\":\"\",\"font_size\":16.0,\"children\":[]",
+            "\"text\":\"\",\"font_size\":1000000.0,\"children\":[]",
+        );
+        assert!(Document::from_json(&json).is_ok());
+        // Save path refuses too: never write a file that cannot reopen.
+        let mut doc = Document::from_json(&text_legacy).unwrap();
+        doc.find_mut(2).unwrap().font_size = 0.0;
+        assert!(doc.to_json().unwrap_err().contains("font_size"));
+        // Non-Text font_size is unused: legacy zero still round-trips.
+        let json = legacy().replacen("\"font_size\":16.0", "\"font_size\":0.0", 1);
+        let doc = Document::from_json(&json).unwrap();
+        assert_eq!(Document::from_json(&doc.to_json().unwrap()).unwrap(), doc);
     }
 
     #[test]
