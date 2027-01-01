@@ -1,7 +1,7 @@
 ---
 name: Feature request
 about: Propose a new capability
-title: "[feature] "
+title: "[task] "
 labels: enhancement
 ---
 
@@ -27,7 +27,7 @@ labels: enhancement
   "kind": "issue",
   "project": "figcraft-gpui",
   "stack": "rust-gpui",
-  "type": "feature",
+  "type": "task",
   "refs": []
 }
 ```
