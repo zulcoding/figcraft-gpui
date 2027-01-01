@@ -1,6 +1,7 @@
 ---
 name: Feature request
 about: Propose a new capability
+title: "[feature] "
 labels: enhancement
 ---
 
@@ -18,3 +19,15 @@ labels: enhancement
 
 - [ ]
 - [ ]
+
+## Metadata
+```json
+{
+  "format": "dot/1",
+  "kind": "issue",
+  "project": "figcraft-gpui",
+  "stack": "rust-gpui",
+  "type": "feature",
+  "refs": []
+}
+```
